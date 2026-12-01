@@ -11,7 +11,7 @@ The `sbx` command: build a project's sandbox image, publish it under a pin, and 
 | `deploy.go` | `deploy`: the project directory of the last commit as a gzip tar through `git archive`, carried to the guest agent over the provider's route to port 19080 through a loopback forward. |
 | `ingress.go` | `ingress`: serves the shared ingress for the project's ports with the configured certificate, resolving public names through the provider, until it is idle. |
 | `fake_test.go` | A provider kept in a JSON file, registered as `fake`, whose capabilities come from its config table. |
-| `main_test.go` | Every command end to end through `run` against the fake provider under two sets of capabilities, an in-process registry, a fake build CLI, a file pin store and the real guest agent; setup from one config file; config path precedence; ids by prefix; missing pins, secrets and commits; unsupported architectures; config errors; usage; the ingress. |
+| `main_test.go` | Every command end to end through `run` against the fake provider under two sets of capabilities, an in-process registry, a fake build CLI, a file pin store and the real guest agent; setup from one config file; config path precedence; ids by prefix; missing pins, secrets and commits; config errors; usage; the ingress. |
 
 ## Setup
 
@@ -31,8 +31,7 @@ listen = ":443"                          # default :443; tls ports listen on the
 idle = "15m"                             # default 15m; 0 never stops
 cert = "/etc/sbx/wildcard.pem"           # PEM chain; key defaults to the same file
 key = "/etc/sbx/wildcard.key"
-# acme_dir = "/var/lib/sbx/acme"         # instead of cert: obtain *.<domain> by ACME DNS-01
-# acme_directory = ""                    # default Let's Encrypt production
+# acme_dir = "/var/lib/sbx/acme"         # instead of cert: obtain *.<domain> from Let's Encrypt by DNS-01
 
 [providers.lambda-microvm]
 region = "us-east-1"
@@ -53,11 +52,11 @@ Every command takes `--config`, `--spec` and `--provider` before its arguments. 
 
 | Command | What it does | stdout |
 | :--- | :--- | :--- |
-| `sbx build [--arch <arch>]...` | Builds the spec's image for each architecture the provider runs, or only the ones given, which must be among them; an image already in the registry is a cache hit. | `{"image": "<key>", "archs": ["arm64"]}` |
+| `sbx build` | Builds the spec's image for each architecture the provider runs; an image already in the registry is a cache hit. | `{"image": "<key>", "archs": ["arm64"]}` |
 | `sbx publish [--pin <name>]` | Builds as `build` does for every architecture the provider runs, publishes the key to the provider for each, then points the pin (default the spec's `name`) at the key. | `{"image": "<key>", "archs": ["arm64"], "pin": "demo"}` |
-| `sbx new [--pin <name> \| --image <key>]` | Reads the spec's secrets from environment variables of the same names, refusing with the missing names; resolves the pin (default the spec's `name`), a missing pin naming the pin and its store; logs the provider's maximum lifetime when it has one; publishes the key for the provider's first architecture (a cache hit when published) and launches, returning once the sandbox is ready. | `{"id": "<id>", "state": "running", "image": "<key>", "arch": "arm64", "expires": "<RFC 3339>", "urls": {"web": "https://web-<id>.<domain>", "mqtt": "tls://mqtt-<id>.<domain>:8883"}}` |
+| `sbx new [--pin <name>]` | Reads the spec's secrets from environment variables of the same names, refusing with the missing names; resolves the pin (default the spec's `name`), a missing pin naming the pin and its store; logs the provider's maximum lifetime when it has one; publishes the key for the provider's first architecture (a cache hit when published) and launches, returning once the sandbox is ready. | `{"id": "<id>", "state": "running", "image": "<key>", "arch": "arm64", "expires": "<RFC 3339>", "urls": {"web": "https://web-<id>.<domain>", "mqtt": "tls://mqtt-<id>.<domain>:8883"}}` |
 | `sbx ls` | Lists the provider's live sandboxes. | `[{"id", "state", "image", "arch", "expires"}]` |
-| `sbx url <id> [<port>]` | The public URLs of the spec's ports, or of one port. | `{"id": "<id>", "urls": {"web": "https://web-<id>.<domain>"}}` |
+| `sbx url <id>` | The public URLs of the spec's ports. | `{"id": "<id>", "urls": {"web": "https://web-<id>.<domain>"}}` |
 | `sbx exec <id> -- <command>...` | Runs the command in the sandbox and exits with its exit code. | the command's own stdout |
 | `sbx deploy <id>` | Sends the project directory as of the last commit (`git archive HEAD`; uncommitted changes are not sent) to the guest agent, which runs the deploy hook and waits for ready; progress goes to stderr. | `{"id": "<id>", "revision": "<commit>"}` |
 | `sbx rm <id>` | Terminates the sandbox; removing one that is already gone succeeds. | `{"id": "<id>"}` |

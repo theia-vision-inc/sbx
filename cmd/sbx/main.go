@@ -43,11 +43,11 @@ type command struct {
 }
 
 var commands = map[string]command{
-	"build":   {"build [--arch <arch>]...", buildCommand},
+	"build":   {"build", buildCommand},
 	"publish": {"publish [--pin <name>]", publishCommand},
-	"new":     {"new [--pin <name> | --image <key>]", newCommand},
+	"new":     {"new [--pin <name>]", newCommand},
 	"ls":      {"ls", lsCommand},
-	"url":     {"url <id> [<port>]", urlCommand},
+	"url":     {"url <id>", urlCommand},
 	"exec":    {"exec <id> -- <command>...", execCommand},
 	"deploy":  {"deploy <id>", deployCommand},
 	"rm":      {"rm <id>", rmCommand},
@@ -74,9 +74,7 @@ func run(ctx context.Context, args []string, sys system) int {
 	err := cmd.run(ctx, s, args[1:])
 	var code exitCode
 	switch {
-	case err == nil:
-		return 0
-	case errors.Is(err, flag.ErrHelp):
+	case err == nil, errors.Is(err, flag.ErrHelp):
 		return 0
 	case errors.As(err, new(usageError)):
 		return 2
@@ -139,12 +137,6 @@ func (s *session) parse(args []string, min, max int) ([]string, error) {
 		}
 	}
 	return rest, nil
-}
-
-func (s *session) refuse(format string, args ...any) error {
-	fmt.Fprintf(s.sys.stderr, "sbx: "+format+"\n", args...)
-	s.flags.Usage()
-	return usageError{}
 }
 
 func (s *session) config() (*config, error) {

@@ -47,7 +47,7 @@ func ingressCommand(ctx context.Context, s *session, args []string) error {
 		}
 		certs, err = ingress.FileCerts(c.Ingress.Cert, key)
 	case c.Ingress.ACMEDir != "":
-		certs, err = ingress.ACMECerts(ingress.ACMEConfig{Domain: c.Domain, Dir: c.Ingress.ACMEDir, DirectoryURL: c.Ingress.ACMEDirectory})
+		certs, err = ingress.ACMECerts(ingress.ACMEConfig{Domain: c.Domain, Dir: c.Ingress.ACMEDir})
 	default:
 		err = c.need("ingress.cert", "", "names the wildcard certificate's PEM file; or set ingress.acme_dir to obtain one by ACME")
 	}

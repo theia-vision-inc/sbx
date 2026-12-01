@@ -4,19 +4,7 @@ sbx turns a project's dev stack into a sandbox image, builds it fast with cachin
 
 ## The CLI
 
-Setup is one provider login and one config file, `~/.config/sbx/config.toml`, naming the default provider, the public domain, the pin store, the image repository and each provider's settings. Every command prints its result as one line of JSON on stdout and logs to stderr, and takes a sandbox id by any unique prefix. The config file, each command's flags and JSON, and setup are in [cmd/sbx/README.md](cmd/sbx/README.md), and why in [ADR 0010](docs/decisions/0010-cli.md).
-
-| Command | What it does |
-| :--- | :--- |
-| `sbx build` | Builds the image for the architectures the provider runs. |
-| `sbx publish [--pin <name>]` | Builds, publishes to the provider and moves the pin. |
-| `sbx new [--pin <name> \| --image <key>] [--provider <name>]` | Launches a sandbox and prints its id and URLs once it is ready. |
-| `sbx ls` | Lists live sandboxes. |
-| `sbx url <id> [<port>]` | Prints a sandbox's public URLs. |
-| `sbx exec <id> -- <command>...` | Runs a command in the sandbox and exits with its code. |
-| `sbx deploy <id>` | Puts the project's last commit live in a running sandbox. |
-| `sbx rm <id>` | Removes a sandbox. |
-| `sbx ingress` | Serves the shared ingress until it is idle. |
+Setup is one provider login and one config file, `~/.config/sbx/config.toml`, naming the default provider, the public domain, the pin store, the image repository and each provider's settings. Every command prints its result as one line of JSON on stdout and logs to stderr, and takes a sandbox id by any unique prefix. The commands are `build`, `publish`, `new`, `ls`, `url`, `exec`, `deploy`, `rm` and `ingress`. The config file, each command's flags and JSON, and setup are in [cmd/sbx/README.md](cmd/sbx/README.md), and why in [ADR 0010](docs/decisions/0010-cli.md).
 
 ## The project spec
 

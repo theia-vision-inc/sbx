@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -17,25 +15,18 @@ import (
 	"github.com/theia-vision-inc/sbx/spec"
 )
 
-var imageKey = regexp.MustCompile(`^[0-9a-f]{64}$`)
-
 // sandboxJSON is how every command prints a sandbox; empty fields are left out.
 type sandboxJSON struct {
 	ID      string            `json:"id"`
 	State   string            `json:"state,omitempty"`
 	Image   build.ImageKey    `json:"image,omitempty"`
 	Arch    string            `json:"arch,omitempty"`
-	Expires *time.Time        `json:"expires,omitempty"`
+	Expires time.Time         `json:"expires,omitzero"`
 	URLs    map[string]string `json:"urls,omitempty"`
 }
 
 func sandboxOf(sb provider.Sandbox) sandboxJSON {
-	out := sandboxJSON{ID: sb.ID, State: sb.State, Image: sb.Image, Arch: sb.Arch}
-	if !sb.Expires.IsZero() {
-		expires := sb.Expires.UTC()
-		out.Expires = &expires
-	}
-	return out
+	return sandboxJSON{ID: sb.ID, State: sb.State, Image: sb.Image, Arch: sb.Arch, Expires: sb.Expires.UTC()}
 }
 
 type imageJSON struct {
@@ -49,48 +40,38 @@ func (s *session) print(v any) error {
 }
 
 func buildCommand(ctx context.Context, s *session, args []string) error {
-	var asked []string
-	s.flagSet().Func("arch", "an architecture to build, one of the provider's (repeatable; default all of them)", func(arch string) error {
-		asked = append(asked, arch)
-		return nil
-	})
+	s.flagSet()
 	if _, err := s.parse(args, 0, 0); err != nil {
 		return err
 	}
-	c, name, p, err := s.load(ctx)
+	c, _, p, err := s.load(ctx)
 	if err != nil {
 		return err
 	}
 	archs := p.Capabilities().Archs
-	for _, arch := range asked {
-		if !slices.Contains(archs, arch) {
-			return fmt.Errorf("%s runs %s, not %s", name, strings.Join(archs, " and "), arch)
-		}
-	}
-	if len(asked) > 0 {
-		archs = asked
-	}
-	key, err := s.build(ctx, c, archs)
+	_, key, err := s.build(ctx, c, archs)
 	if err != nil {
 		return err
 	}
 	return s.print(imageJSON{Image: key, Archs: archs})
 }
 
-func (s *session) build(ctx context.Context, c *config, archs []string) (build.ImageKey, error) {
+// build builds the spec's image for archs and returns the spec with the key.
+func (s *session) build(ctx context.Context, c *config, archs []string) (*spec.Spec, build.ImageKey, error) {
 	if err := c.need("build.repo", c.Build.Repo, "names the OCI repository images are pushed to"); err != nil {
-		return "", err
+		return nil, "", err
 	}
 	sp, dir, err := s.spec()
 	if err != nil {
-		return "", err
+		return nil, "", err
 	}
 	b := build.Builder{Repo: c.Build.Repo, CLI: s.sys.build}
 	if cache := c.Build.S3Cache; cache != nil {
 		b.S3 = &build.S3Cache{Bucket: cache.Bucket, Region: cache.Region}
 	}
 	s.log.Info("Building the sandbox image", "spec", s.specFile, "archs", archs)
-	return b.Build(ctx, dir, sp, archs)
+	key, err := b.Build(ctx, dir, sp, archs)
+	return sp, key, err
 }
 
 func publishCommand(ctx context.Context, s *session, args []string) error {
@@ -102,11 +83,12 @@ func publishCommand(ctx context.Context, s *session, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := c.need("pins", c.Pins, "names the pin store"); err != nil {
+	store, err := openPins(ctx, c)
+	if err != nil {
 		return err
 	}
 	archs := p.Capabilities().Archs
-	key, err := s.build(ctx, c, archs)
+	sp, key, err := s.build(ctx, c, archs)
 	if err != nil {
 		return err
 	}
@@ -116,16 +98,8 @@ func publishCommand(ctx context.Context, s *session, args []string) error {
 			return err
 		}
 	}
-	sp, _, err := s.spec()
-	if err != nil {
-		return err
-	}
 	if *pinName == "" {
 		*pinName = sp.Name
-	}
-	store, err := pin.Open(ctx, c.Pins)
-	if err != nil {
-		return err
 	}
 	if err := store.Pin(ctx, *pinName, key); err != nil {
 		return err
@@ -135,17 +109,9 @@ func publishCommand(ctx context.Context, s *session, args []string) error {
 }
 
 func newCommand(ctx context.Context, s *session, args []string) error {
-	flags := s.flagSet()
-	pinName := flags.String("pin", "", "the pin to launch (default the spec's name)")
-	image := flags.String("image", "", "an image key to launch instead of a pin")
+	pinName := s.flagSet().String("pin", "", "the pin to launch (default the spec's name)")
 	if _, err := s.parse(args, 0, 0); err != nil {
 		return err
-	}
-	switch {
-	case *pinName != "" && *image != "":
-		return s.refuse("new takes --pin or --image, not both")
-	case *image != "" && !imageKey.MatchString(*image):
-		return s.refuse("--image takes an image key: 64 lowercase hex digits")
 	}
 	sp, _, err := s.spec()
 	if err != nil {
@@ -162,14 +128,12 @@ func newCommand(ctx context.Context, s *session, args []string) error {
 	if err := c.need("domain", c.Domain, "names the public domain sandboxes are named under"); err != nil {
 		return err
 	}
-	key := build.ImageKey(*image)
-	if key == "" {
-		if *pinName == "" {
-			*pinName = sp.Name
-		}
-		if key, err = s.resolvePin(ctx, c, *pinName); err != nil {
-			return err
-		}
+	if *pinName == "" {
+		*pinName = sp.Name
+	}
+	key, err := resolvePin(ctx, c, *pinName)
+	if err != nil {
+		return err
 	}
 	caps := p.Capabilities()
 	if len(caps.Archs) == 0 {
@@ -208,17 +172,21 @@ func (s *session) secrets(sp *spec.Spec) (map[string]string, error) {
 	return values, nil
 }
 
-func (s *session) resolvePin(ctx context.Context, c *config, name string) (build.ImageKey, error) {
+func openPins(ctx context.Context, c *config) (*pin.Store, error) {
 	if err := c.need("pins", c.Pins, "names the pin store"); err != nil {
-		return "", err
+		return nil, err
 	}
-	store, err := pin.Open(ctx, c.Pins)
+	return pin.Open(ctx, c.Pins)
+}
+
+func resolvePin(ctx context.Context, c *config, name string) (build.ImageKey, error) {
+	store, err := openPins(ctx, c)
 	if err != nil {
 		return "", err
 	}
 	key, err := store.Resolve(ctx, name)
 	if errors.Is(err, pin.ErrNotFound) {
-		return "", fmt.Errorf("%w; run sbx publish --pin %s, or pass --image", err, name)
+		return "", fmt.Errorf("%w; run sbx publish --pin %s", err, name)
 	}
 	return key, err
 }
@@ -283,7 +251,7 @@ func lsCommand(ctx context.Context, s *session, args []string) error {
 
 func urlCommand(ctx context.Context, s *session, args []string) error {
 	s.flagSet()
-	rest, err := s.parse(args, 1, 2)
+	rest, err := s.parse(args, 1, 1)
 	if err != nil {
 		return err
 	}
@@ -302,15 +270,7 @@ func urlCommand(ctx context.Context, s *session, args []string) error {
 	if err != nil {
 		return err
 	}
-	all := urls(sp, c.Domain, id)
-	if len(rest) == 2 {
-		u, ok := all[rest[1]]
-		if !ok {
-			return fmt.Errorf("the spec has no port %s; it has %s", rest[1], strings.Join(slices.Sorted(maps.Keys(all)), ", "))
-		}
-		all = map[string]string{rest[1]: u}
-	}
-	return s.print(sandboxJSON{ID: id, URLs: all})
+	return s.print(sandboxJSON{ID: id, URLs: urls(sp, c.Domain, id)})
 }
 
 func execCommand(ctx context.Context, s *session, args []string) error {

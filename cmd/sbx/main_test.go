@@ -68,6 +68,7 @@ type world struct {
 	project string
 	specArg string
 	config  string
+	state   string
 	env     map[string]string
 	builds  [][]string
 }
@@ -84,6 +85,7 @@ func newWorld(t *testing.T, providerTable string) *world {
 	t.Cleanup(reg.Close)
 	repo := strings.TrimPrefix(reg.URL, "http://") + "/sbx/demo"
 	config := filepath.Join(root, "config.toml")
+	state := filepath.Join(root, "fake.json")
 	writeFile(t, config, fmt.Sprintf(`provider = "fake"
 domain = "sbx.test"
 pins = %q
@@ -94,12 +96,13 @@ repo = %q
 [providers.fake]
 state = %q
 %s
-`, filepath.Join(root, "pins"), repo, filepath.Join(root, "fake.json"), providerTable))
+`, filepath.Join(root, "pins"), repo, state, providerTable))
 	return &world{
 		t:       t,
 		project: project,
 		specArg: filepath.Join(project, "sbx.toml"),
 		config:  config,
+		state:   state,
 		env:     map[string]string{"API_KEY": "secret-value"},
 	}
 }
@@ -319,9 +322,6 @@ func TestEveryCommandWorksWithAnyProvider(t *testing.T) {
 			if got := decode[sandboxOut](t, w.ok("url", prefix)); fmt.Sprint(got.URLs) != fmt.Sprint(wantURLs) || got.ID != created.ID {
 				t.Errorf("url %s = %+v", prefix, got)
 			}
-			if got := decode[sandboxOut](t, w.ok("url", prefix, "web")); len(got.URLs) != 1 || got.URLs["web"] != wantURLs["web"] {
-				t.Errorf("url %s web = %+v", prefix, got)
-			}
 
 			r = w.sbx("exec", prefix, "--", "sh", "-c", "echo out; echo err >&2; exit 3")
 			if r.code != 3 || r.stdout != "out\n" || !strings.Contains(r.stderr, "err\n") {
@@ -389,7 +389,10 @@ func TestSetupIsOneConfigFile(t *testing.T) {
 	}
 	run("rm", created.ID)
 
-	state := decode[struct{ Launched []map[string]string }](t, result{stdout: mustRead(t, filepath.Join(filepath.Dir(w.config), "fake.json")) + "\n"})
+	var state struct{ Launched []map[string]string }
+	if err := json.Unmarshal([]byte(mustRead(t, w.state)), &state); err != nil {
+		t.Fatal(err)
+	}
 	if len(state.Launched) != 1 || state.Launched[0]["API_KEY"] != "secret-value" {
 		t.Errorf("launched with secrets %v; want API_KEY from the environment", state.Launched)
 	}
@@ -433,8 +436,7 @@ func mustRead(t *testing.T, path string) string {
 
 func TestIDsByUniquePrefix(t *testing.T) {
 	w := newWorld(t, "archs = [\"arm64\"]\n")
-	writeFile(t, filepath.Join(filepath.Dir(w.config), "fake.json"),
-		`{"sandboxes":[{"ID":"abc","State":"running"},{"ID":"abc111","State":"running"},{"ID":"abc222","State":"running"},{"ID":"def333","State":"running"}]}`)
+	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"},{"ID":"abc111","State":"running"},{"ID":"abc222","State":"running"},{"ID":"def333","State":"running"}]}`)
 
 	if got := decode[sandboxOut](t, w.ok("url", "def")); got.ID != "def333" {
 		t.Errorf("url def = %+v; want def333", got)
@@ -475,31 +477,6 @@ func TestNewRefusesMissingSecrets(t *testing.T) {
 	if stderr := w.fails("new"); !strings.Contains(stderr, "API_KEY") {
 		t.Errorf("missing secrets = %q; want API_KEY named", stderr)
 	}
-}
-
-func TestNewTakesAnImageKey(t *testing.T) {
-	w := newWorld(t, "archs = [\"arm64\"]\n")
-	key := decode[struct{ Image string }](t, w.ok("build")).Image
-	if got := decode[sandboxOut](t, w.ok("new", "--image", key)); got.ID == "" {
-		t.Errorf("new --image = %+v", got)
-	}
-	if stderr := w.fails("new", "--image", "nope"); !strings.Contains(stderr, "--image") {
-		t.Errorf("a malformed key = %q", stderr)
-	}
-	if stderr := w.fails("new", "--image", key, "--pin", "demo"); !strings.Contains(stderr, "--pin") {
-		t.Errorf("--image with --pin = %q", stderr)
-	}
-}
-
-func TestBuildRefusesAnArchTheProviderCannotRun(t *testing.T) {
-	w := newWorld(t, "archs = [\"arm64\"]\n")
-	if stderr := w.fails("build", "--arch", "amd64"); !strings.Contains(stderr, "amd64") || !strings.Contains(stderr, "arm64") {
-		t.Errorf("build --arch amd64 = %q; want both archs named", stderr)
-	}
-	if len(w.builds) != 0 {
-		t.Errorf("build ran %v", w.builds)
-	}
-	w.ok("build", "--arch", "arm64")
 }
 
 func TestConfigErrorsNameTheField(t *testing.T) {
@@ -550,7 +527,7 @@ func TestUsage(t *testing.T) {
 
 func TestDeployNeedsACommit(t *testing.T) {
 	w := newWorld(t, "archs = [\"arm64\"]\nroute = \"tcp://127.0.0.1:1\"\n")
-	writeFile(t, filepath.Join(filepath.Dir(w.config), "fake.json"), `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
+	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
 	if stderr := w.fails("deploy", "abc"); !strings.Contains(stderr, "git") {
 		t.Errorf("deploy outside a repository = %q; want git's refusal", stderr)
 	}
@@ -564,7 +541,7 @@ func TestIngressRoutesPublicNamesAndStopsWhenIdle(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "hello from the guest") }))
 	t.Cleanup(upstream.Close)
 	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\nroute = %q\n", "tcp://"+strings.TrimPrefix(upstream.URL, "http://")))
-	writeFile(t, filepath.Join(filepath.Dir(w.config), "fake.json"), `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
+	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
 	certFile := selfSigned(t)
 	front := freeAddress(t)
 	writeFile(t, w.specArg, strings.Replace(sbxToml, "[ports.mqtt]\nprotocol = \"tls\"\nguest = 8883\npublic = 8883\n", "", 1))

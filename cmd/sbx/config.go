@@ -25,12 +25,11 @@ type config struct {
 		} `toml:"s3_cache"`
 	} `toml:"build"`
 	Ingress struct {
-		Listen        string `toml:"listen"`
-		Idle          string `toml:"idle"`
-		Cert          string `toml:"cert"`
-		Key           string `toml:"key"`
-		ACMEDir       string `toml:"acme_dir"`
-		ACMEDirectory string `toml:"acme_directory"`
+		Listen  string `toml:"listen"`
+		Idle    string `toml:"idle"`
+		Cert    string `toml:"cert"`
+		Key     string `toml:"key"`
+		ACMEDir string `toml:"acme_dir"`
 	} `toml:"ingress"`
 	Providers map[string]map[string]any `toml:"providers"`
 
