@@ -360,14 +360,18 @@ func TestTheiaCasesThroughTheInterface(t *testing.T) {
 	if !reflect.DeepEqual(params.Command, wantCommand) {
 		t.Errorf("Command = %q, want %q", params.Command, wantCommand)
 	}
+	if params.Runtime != sdk.SandboxRuntimeVM {
+		t.Errorf("Runtime = %q, want Modal's VM runtime", params.Runtime)
+	}
 	if params.Timeout != 8*time.Hour || params.IdleTimeout != 15*time.Minute || params.MemoryMiB != 8192 {
 		t.Errorf("Timeout, IdleTimeout, MemoryMiB = %s, %s, %d; want 8h, 15m, 8192", params.Timeout, params.IdleTimeout, params.MemoryMiB)
 	}
 	if !reflect.DeepEqual(params.EncryptedPorts, []int{19080}) || !reflect.DeepEqual(params.UnencryptedPorts, []int{4443, 4444, 4446, 8883}) {
 		t.Errorf("ports = encrypted %v, unencrypted %v; want the agent encrypted and each spec guest port once, raw", params.EncryptedPorts, params.UnencryptedPorts)
 	}
-	if params.OutboundDomainAllowlist == nil || !reflect.DeepEqual(params.OutboundDomainAllowlist.Entries, p.cfg.Egress) {
-		t.Errorf("outbound allowlist = %+v, want %v", params.OutboundDomainAllowlist, p.cfg.Egress)
+	wantPolicy := &sdk.OutboundPolicy{Routes: []sdk.OutboundRoute{sdk.OutboundRouteTLS{Domains: p.cfg.Egress}, sdk.OutboundRouteAny{Redirect: sdk.OutboundBlock{}}}}
+	if !reflect.DeepEqual(params.OutboundPolicy, wantPolicy) {
+		t.Errorf("outbound policy = %+v, want TLS to %v and everything else blocked", params.OutboundPolicy, p.cfg.Egress)
 	}
 	if len(params.Env) != 0 || len(params.Secrets) != 0 {
 		t.Errorf("Env %v and Secrets %v carry values, want the launch config on stdin only", params.Env, params.Secrets)
@@ -494,16 +498,49 @@ func TestPolicyDefaultsAndLifetimeCap(t *testing.T) {
 
 func TestGetRefusesMissingAndForeignSandboxes(t *testing.T) {
 	p, fake, _ := harness(t)
-	fake.tagsOf["sb-foreign"] = map[string]string{"sbx-app": "someone-else", "sbx-image": string(key)}
-	for _, id := range []string{"sb-missing", "sb-foreign"} {
+	missingID, foreign := sandboxID(98), sandboxID(97)
+	fake.tagsOf[foreign] = map[string]string{"sbx-app": "someone-else", "sbx-image": string(key)}
+	for _, id := range []string{missingID, foreign} {
 		_, err := p.Get(context.Background(), id)
 		var missing *provider.NotFoundError
 		if !errors.As(err, &missing) || missing.ID != id {
 			t.Errorf("Get(%s) error = %v, want a *provider.NotFoundError", id, err)
 		}
 	}
-	if err := p.Terminate(context.Background(), "sb-foreign"); err != nil || len(fake.terminated) != 0 {
+	if err := p.Terminate(context.Background(), foreign); err != nil || len(fake.terminated) != 0 {
 		t.Errorf("Terminate of a foreign sandbox = %v, terminated %v; want it left alone", err, fake.terminated)
+	}
+}
+
+// invalidIDs is Modal's control plane answering every tags lookup the way it answers an id it cannot parse.
+type invalidIDs struct {
+	pb.ModalClientClient
+}
+
+func (invalidIDs) SandboxTagsGet(context.Context, *pb.SandboxTagsGetRequest, ...grpc.CallOption) (*pb.SandboxTagsGetResponse, error) {
+	return nil, status.Error(codes.InvalidArgument, "Invalid Sandbox ID")
+}
+
+func (invalidIDs) SandboxTagsGetV2(context.Context, *pb.SandboxTagsGetRequest, ...grpc.CallOption) (*pb.SandboxTagsGetResponse, error) {
+	return nil, status.Error(codes.InvalidArgument, "Invalid Sandbox ID")
+}
+
+func TestAnIdModalCannotParseIsMissing(t *testing.T) {
+	client, err := sdk.NewClientWithOptions(&sdk.ClientParams{TokenID: "ak-test", TokenSecret: "as-test", ControlPlaneClient: invalidIDs{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &Provider{cfg: Config{App: "sbx-theia"}, api: &modalSDK{client: client, name: "sbx-theia"}}
+	for _, id := range []string{"0a1b2c", sandboxID(1)} {
+		if _, err := p.Get(context.Background(), id); !isNotFound(err) {
+			t.Errorf("Get(%s) = %v, want a *provider.NotFoundError", id, err)
+		}
+		if err := p.Terminate(context.Background(), id); err != nil {
+			t.Errorf("Terminate(%s) = %v, want a missing sandbox left as it is", id, err)
+		}
+		if _, err := p.Route(context.Background(), id, 8883); !isNotFound(err) {
+			t.Errorf("Route(%s) = %v, want a *provider.NotFoundError", id, err)
+		}
 	}
 }
 
@@ -701,33 +738,5 @@ func TestNewRefusesAnIncompleteConfig(t *testing.T) {
 		if _, err := New(cfg); err == nil {
 			t.Errorf("New with a bad %s succeeded", name)
 		}
-	}
-}
-
-//----//
-// TESTS FOR vmRuntime (the gRPC interceptor that asks Modal for the VM runtime)
-//----//
-
-func TestVMRuntimeSetsTheRuntimeOnSandboxCreateOnly(t *testing.T) {
-	var invoked []any
-	invoker := func(_ context.Context, _ string, req, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
-		invoked = append(invoked, req)
-		return nil
-	}
-	create := pb.SandboxCreateRequest_builder{AppId: "ap-1", Definition: pb.Sandbox_builder{ImageId: "im-1"}.Build()}.Build()
-	if err := vmRuntime(context.Background(), "/modal.client.ModalClient/SandboxCreate", create, nil, nil, invoker); err != nil {
-		t.Fatal(err)
-	}
-	if create.GetDefinition().GetRuntime() != "vm" || len(invoked) != 1 {
-		t.Fatalf("runtime = %q after %d invocations, want vm and one", create.GetDefinition().GetRuntime(), len(invoked))
-	}
-	other := pb.SandboxListRequest_builder{AppId: "ap-1"}.Build()
-	if err := vmRuntime(context.Background(), "/modal.client.ModalClient/SandboxList", other, nil, nil, invoker); err != nil || len(invoked) != 2 || invoked[1] != other {
-		t.Fatalf("other calls = %v, %v; want them passed through", err, invoked)
-	}
-	failed := errors.New("unavailable")
-	fail := func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error { return failed }
-	if err := vmRuntime(context.Background(), "/modal.client.ModalClient/SandboxCreate", create, nil, nil, fail); err != failed {
-		t.Fatalf("error = %v, want the call's own", err)
 	}
 }

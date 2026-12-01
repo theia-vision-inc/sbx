@@ -18,7 +18,6 @@ import (
 	sdk "github.com/modal-labs/modal-client/go"
 	"github.com/theia-vision-inc/sbx/build"
 	"github.com/theia-vision-inc/sbx/provider"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -82,7 +81,7 @@ func New(cfg Config) (*Provider, error) {
 	case len(cfg.Agent) == 0:
 		return nil, refuse("config", "", "needs the image's command that starts the guest agent")
 	}
-	client, err := sdk.NewClientWithOptions(&sdk.ClientParams{GRPCUnaryInterceptors: []grpc.UnaryClientInterceptor{vmRuntime}})
+	client, err := sdk.NewClient()
 	if err != nil {
 		return nil, fail("config", "", err)
 	}
@@ -216,6 +215,7 @@ func (p *Provider) Launch(ctx context.Context, opts provider.LaunchOptions) (*pr
 	slices.Sort(guestPorts)
 	guestPorts = slices.Compact(guestPorts)
 	params := &sdk.SandboxCreateParams{
+		Runtime:          sdk.SandboxRuntimeVM,
 		Command:          append([]string{"/bin/sh", "-c", bootScript, "sbx-boot"}, p.cfg.Agent...),
 		Timeout:          lifetime,
 		IdleTimeout:      policy.Idle.Truncate(time.Second),
@@ -230,7 +230,7 @@ func (p *Provider) Launch(ctx context.Context, opts provider.LaunchOptions) (*pr
 		},
 	}
 	if len(p.cfg.Egress) > 0 {
-		params.OutboundDomainAllowlist = &sdk.Allowlist{Entries: p.cfg.Egress}
+		params.OutboundPolicy = &sdk.OutboundPolicy{Routes: []sdk.OutboundRoute{sdk.OutboundRouteTLS{Domains: p.cfg.Egress}, sdk.OutboundRouteAny{Redirect: sdk.OutboundBlock{}}}}
 	}
 	image := p.image(opts.Image)
 	id, err := p.api.create(ctx, image, params)

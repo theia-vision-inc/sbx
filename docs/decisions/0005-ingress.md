@@ -22,7 +22,7 @@ Every sandbox gets a public HTTPS name, `<port>-<id>.<domain>`, that a browser o
 - One certificate covers every sandbox, so launching one needs no issuance and no per-name rate limit applies; the wildcard covers one label, which the `<port>-<id>` scheme keeps.
 - The front does not add `X-Forwarded-*` headers or check a request's `Host` against the server name; the guest sees the browser's own request.
 - ACME DNS-01 works with Route 53 only. Another DNS host is one more lego provider import, or a wildcard issued by any ACME client and served through `FileCerts`.
-- lego v4.33.0 is the last release whose module declares Go 1.24; a later one needs the module's Go version raised.
+- lego is pinned at v4.33.0; later releases declare Go 1.25, which the module meets, so moving to one needs no Go version change.
 - Renewal is driven by handshakes, with no timer: a run that serves no browser handshake past the two-thirds mark renews on the next one, which still has the rest of the certificate's life to succeed.
 - A connection in its handshake or route lookup when the idle time passes is closed with the process, and its client retries against the next start.
 - With one issuance every two thirds of a certificate's life, a new ACME account each time costs nothing, so no account key is kept. A failing renewal retried every 30 minutes creates at most 6 accounts in 3 hours, under Let's Encrypt's limit of 10 per IP address.
@@ -34,6 +34,6 @@ Every sandbox gets a public HTTPS name, `<port>-<id>.<domain>`, that a browser o
 - **An HTTP reverse proxy for the front.** `httputil.ReverseProxy` over a bridge dialer resolves per request and adds forwarding headers, but needs a dialer keyed by request, special handling for upgrades, and a second path beside the router's splice; with one route per connection the splice does the same job.
 - **Parsing the ClientHello record by hand or with `cryptobyte`.** It avoids the hook, but `crypto/tls` already parses every extension and version correctly.
 - **`autocert`.** It obtains certificates by TLS-ALPN-01 or HTTP-01 only, which cannot issue a wildcard.
-- **`certmagic`.** It caches and renews on its own, but its DNS-01 needs a libdns provider, and the Route 53 one that matches certmagic's libdns version needs Go 1.25.
+- **`certmagic`.** It caches and renews on its own, but its DNS-01 needs a libdns provider beside it, and when lego was chosen the Route 53 one that matches certmagic's libdns version needed Go 1.25, above the module's Go 1.24.
 - **lego's whole provider registry (`providers/dns`).** It selects any of lego's DNS hosts by name, but grows the binary from about 11 MB to over 80 MB and go.mod by some 180 modules.
 - **`gorilla/websocket` or `nhooyr.io/websocket`.** Gorilla has no `net.Conn` adapter, and `nhooyr.io/websocket` moved to `coder/websocket`.

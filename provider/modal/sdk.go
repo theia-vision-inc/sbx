@@ -7,8 +7,6 @@ import (
 	"time"
 
 	sdk "github.com/modal-labs/modal-client/go"
-	pb "github.com/modal-labs/modal-client/go/proto/modal_proto"
-	"google.golang.org/grpc"
 )
 
 // modalSDK is modalAPI over Modal's Go SDK, under one App it creates on first use.
@@ -100,7 +98,13 @@ func (m *modalSDK) tags(ctx context.Context, id string) (map[string]string, erro
 	if err != nil {
 		return nil, err
 	}
-	return sandbox.GetTags(ctx, nil)
+	tags, err := sandbox.GetTags(ctx, nil)
+	var invalid sdk.InvalidError
+	if errors.As(err, &invalid) {
+		// Modal answers an id it cannot parse as invalid; no sandbox has that id.
+		return nil, sdk.NotFoundError(invalid)
+	}
+	return tags, err
 }
 
 func (m *modalSDK) poll(ctx context.Context, id string) (*int, error) {
@@ -145,12 +149,4 @@ func (m *modalSDK) terminate(ctx context.Context, id string) error {
 	}
 	_, err = sandbox.Terminate(ctx, nil)
 	return err
-}
-
-// vmRuntime asks Modal for the VM runtime on every sandbox create, which this SDK release has no parameter for.
-func vmRuntime(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-	if create, ok := req.(*pb.SandboxCreateRequest); ok {
-		create.GetDefinition().SetRuntime("vm")
-	}
-	return invoker(ctx, method, req, reply, cc, opts...)
 }

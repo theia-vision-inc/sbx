@@ -5,9 +5,9 @@ The `modal` provider: each sandbox is a Modal Sandbox on Modal's VM runtime, whi
 | File | What it does |
 | :--- | :--- |
 | `modal.go` | `Config`, `New` and `Provider`: the provider interface over Modal, with the launch config on stdin, exec and logs through the guest agent, and raw TCP routes; every Modal failure becomes a `provider.Error` with Modal's code and message. |
-| `sdk.go` | The SDK adapter behind the provider's narrow `modalAPI` interface, under one Modal App it creates on first use, and `vmRuntime`, the gRPC interceptor that asks Modal for the VM runtime on each sandbox create. |
+| `sdk.go` | The SDK adapter behind the provider's narrow `modalAPI` interface, under one Modal App it creates on first use; an id Modal cannot parse reads as a missing sandbox. |
 | `agent.go` | The guest agent's HTTP API as the provider calls it through the encrypted tunnel with the agent token: `/healthz`, `/exec` and `/logs`, reading their NDJSON streams. |
-| `modal_test.go` | The Acceptance cases through the `provider.Provider` interface against a fake Modal and an `httptest` TLS agent, the device port through `provider.Resolver`, each refusal, Modal's code and message kept, cleanup of a launch that never gets ready, and the VM runtime interceptor. |
+| `modal_test.go` | The Acceptance cases through the `provider.Provider` interface against a fake Modal and an `httptest` TLS agent, the device port through `provider.Resolver`, each refusal, Modal's code and message kept, cleanup of a launch that never gets ready, and an id Modal cannot parse through the real SDK adapter against a stub control plane. |
 
 ## What you set up on Modal
 
@@ -19,7 +19,7 @@ The `modal` provider: each sandbox is a Modal Sandbox on Modal's VM runtime, whi
 | The guest agent command in the image | launch | `Agent`, the image's command that starts the guest, ending in `sbx-agent <path to sbx.toml>`; it also starts `dockerd` when the spec has container services, since Modal runs this command instead of the image's own entrypoint. |
 | A DNS zone | the ingress | `Domain`; `*.<domain>` points at the shared ingress, which dials each port's raw TCP tunnel. |
 
-`Repo` is the builder's repository, and `Egress`, when set, is the list of domains the guest may reach; empty leaves egress open. `MemoryMiB` sets each sandbox's memory request. Running sandboxes are bounded by the workspace's plan limits on concurrent Sandboxes, CPU and memory, and a launch past them fails with Modal's code and reason.
+`Repo` is the builder's repository, and `Egress`, when set, is the list of domains the guest may reach over TLS on port 443, matched by SNI, with everything else blocked; `*.example.com` matches subdomains but not `example.com`, and an empty list leaves egress open. `MemoryMiB` sets each sandbox's memory request. Running sandboxes are bounded by the workspace's plan limits on concurrent Sandboxes, CPU and memory, and a launch past them fails with Modal's code and reason.
 
 ## What the guest receives
 
