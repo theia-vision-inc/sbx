@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# The preview action: publish the project's pin on push; per pull request, one sandbox and one comment of its URLs,
-# replaced on every push and removed on close, with the sandbox id in the comment's marker.
+# The preview action: publish the project's pin on push; per pull request and spec, one sandbox and one comment of
+# its URLs, replaced on every push and removed on close, with the spec's name and the sandbox id in the comment's marker.
 set -euo pipefail
 
-marker='<!-- sbx-preview id='
 export SBX_CONFIG="$RUNNER_TEMP/sbx-config.toml"
-printf '%s' "$SBX_CONFIG_TOML" >"$SBX_CONFIG"
+printf "%s\n[build.agent]\narm64 = '%s'\namd64 = '%s'\n" "$SBX_CONFIG_TOML" \
+  "$RUNNER_TEMP/sbx-agent/sbx-agent-linux-arm64" "$RUNNER_TEMP/sbx-agent/sbx-agent-linux-amd64" >"$SBX_CONFIG"
 
 flags=()
 if [ -n "${SBX_SPEC:-}" ]; then flags+=(--spec "$SBX_SPEC"); fi
@@ -16,6 +16,8 @@ if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
   exit 0
 fi
 
+name=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["name"])' "${SBX_SPEC:-sbx.toml}")
+marker="<!-- sbx-preview $name id="
 action=$(jq -r '.action' "$GITHUB_EVENT_PATH")
 number=$(jq -r '.pull_request.number' "$GITHUB_EVENT_PATH")
 comments=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$number/comments")
@@ -54,12 +56,13 @@ failed() {
   exit 1
 }
 
-pin="pr-$number"
+pin="$name/pr-$number"
 sbx publish ${flags[@]+"${flags[@]}"} --pin "$pin" || failed publish
 out=$(sbx new ${flags[@]+"${flags[@]}"} --pin "$pin") || failed new
 echo "$out"
 new_id=$(jq -r '.id' <<<"$out")
 rows=$(jq -r '.urls | to_entries[] | "| \(.key) | \(.value) |"' <<<"$out")
+lapse=$(jq -r 'if .expires then " It stops at \(.expires), the provider\u0027s lifetime limit, until the next push launches another." else "" end' <<<"$out")
 write_comment "$marker$new_id -->
 ### Sandbox
 
@@ -67,7 +70,7 @@ write_comment "$marker$new_id -->
 | :--- | :--- |
 $rows
 
-Sandbox \`$new_id\` is replaced on every push and removed when the pull request closes."
+Sandbox \`$new_id\` is replaced on every push and removed when the pull request closes.$lapse"
 if [ -n "$old_id" ]; then
   sbx rm ${flags[@]+"${flags[@]}"} "$old_id"
 fi

@@ -25,6 +25,11 @@ func TestMain(m *testing.M) {
 
 const config = "provider = \"fake\"\ndomain = \"example.com\"\n"
 
+// agentTable is what the script appends to the config: the guest agents action.yml builds.
+func agentTable(runnerTemp string) string {
+	return fmt.Sprintf("\n[build.agent]\narm64 = '%[1]s/sbx-agent/sbx-agent-linux-arm64'\namd64 = '%[1]s/sbx-agent/sbx-agent-linux-amd64'\n", runnerTemp)
+}
+
 type comment struct {
 	ID   int    `json:"id"`
 	Body string `json:"body"`
@@ -63,7 +68,7 @@ func fakeSbx(args []string) int {
 	}
 	fmt.Fprintln(f, "sbx "+strings.Join(args, " "))
 	f.Close()
-	if got, err := os.ReadFile(os.Getenv("SBX_CONFIG")); err != nil || string(got) != config {
+	if got, err := os.ReadFile(os.Getenv("SBX_CONFIG")); err != nil || string(got) != config+agentTable(os.Getenv("RUNNER_TEMP")) {
 		fmt.Fprintf(os.Stderr, "sbx: config file holds %q (%v)\n", got, err)
 		return 1
 	}
@@ -80,7 +85,7 @@ func fakeSbx(args []string) int {
 			panic(err)
 		}
 		id := fmt.Sprintf("sbx-%d", n)
-		fmt.Printf(`{"id": %q, "urls": {"web": "https://web-%s.example.com", "mqtt": "tls://mqtt-%s.example.com:8883"}}`+"\n", id, id, id)
+		fmt.Printf(`{"id": %q, "expires": "2026-12-02T08:00:00Z", "urls": {"web": "https://web-%s.example.com", "mqtt": "tls://mqtt-%s.example.com:8883"}}`+"\n", id, id, id)
 	}
 	return 0
 }
@@ -134,15 +139,20 @@ func fakeGh(args []string) int {
 	return 0
 }
 
-// repo is one repository's CI: fake sbx and gh on PATH, and their state.
+// repo is one repository's CI: its checkout with two specs, fake sbx and gh on PATH, and their state.
 type repo struct {
-	t        *testing.T
-	dir, bin string
+	t              *testing.T
+	work, dir, bin string
 }
 
 func newRepo(t *testing.T) *repo {
 	t.Helper()
-	r := &repo{t: t, dir: t.TempDir(), bin: t.TempDir()}
+	r := &repo{t: t, work: t.TempDir(), dir: t.TempDir(), bin: t.TempDir()}
+	for file, name := range map[string]string{"sbx.toml": "demo", "other.toml": "other"} {
+		if err := os.WriteFile(filepath.Join(r.work, file), []byte("name = \""+name+"\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -171,7 +181,7 @@ func (r *repo) run(event string, payload string, env ...string) int {
 		r.t.Fatal(err)
 	}
 	cmd := exec.Command("bash", script)
-	cmd.Dir = r.t.TempDir()
+	cmd.Dir = r.work
 	cmd.Env = append([]string{
 		"PATH=" + r.bin + string(os.PathListSeparator) + os.Getenv("PATH"),
 		"HOME=" + r.t.TempDir(),
@@ -247,15 +257,15 @@ func TestPullRequestLife(t *testing.T) {
 	if code := r.run("pull_request", pr("opened")); code != 0 {
 		t.Fatalf("opened exited %d", code)
 	}
-	r.wantCalls("sbx publish --pin pr-7", "sbx new --pin pr-7")
-	wantIn(t, r.onlyComment(), "<!-- sbx-preview id=sbx-1 -->", "https://web-sbx-1.example.com", "tls://mqtt-sbx-1.example.com:8883")
+	r.wantCalls("sbx publish --pin demo/pr-7", "sbx new --pin demo/pr-7")
+	wantIn(t, r.onlyComment(), "<!-- sbx-preview demo id=sbx-1 -->", "https://web-sbx-1.example.com", "tls://mqtt-sbx-1.example.com:8883", "2026-12-02T08:00:00Z")
 
 	if code := r.run("pull_request", pr("synchronize")); code != 0 {
 		t.Fatalf("synchronize exited %d", code)
 	}
-	r.wantCalls("sbx publish --pin pr-7", "sbx new --pin pr-7", "sbx rm sbx-1")
+	r.wantCalls("sbx publish --pin demo/pr-7", "sbx new --pin demo/pr-7", "sbx rm sbx-1")
 	body := r.onlyComment()
-	wantIn(t, body, "<!-- sbx-preview id=sbx-2 -->", "https://web-sbx-2.example.com")
+	wantIn(t, body, "<!-- sbx-preview demo id=sbx-2 -->", "https://web-sbx-2.example.com")
 	wantNotIn(t, body, "sbx-1")
 
 	if code := r.run("pull_request", pr("closed")); code != 0 {
@@ -263,7 +273,7 @@ func TestPullRequestLife(t *testing.T) {
 	}
 	r.wantCalls("sbx rm sbx-2")
 	body = r.onlyComment()
-	wantIn(t, body, "<!-- sbx-preview id= -->", "removed")
+	wantIn(t, body, "<!-- sbx-preview demo id= -->", "removed")
 	wantNotIn(t, body, "https://")
 
 	if code := r.run("pull_request", pr("closed")); code != 0 {
@@ -293,13 +303,38 @@ func TestNewFailure(t *testing.T) {
 	if code := r.run("pull_request", pr("synchronize"), "PREVIEW_FAKE_FAIL=new"); code == 0 {
 		t.Fatal("a failed sbx new exited 0")
 	}
-	r.wantCalls("sbx publish --pin pr-7", "sbx new --pin pr-7")
+	r.wantCalls("sbx publish --pin demo/pr-7", "sbx new --pin demo/pr-7")
 	body := r.onlyComment()
-	wantIn(t, body, "<!-- sbx-preview id=sbx-1 -->", "`sbx new` failed", "https://github.com/acme/app/actions/runs/42")
+	wantIn(t, body, "<!-- sbx-preview demo id=sbx-1 -->", "`sbx new` failed", "https://github.com/acme/app/actions/runs/42")
 	wantNotIn(t, body, "https://web-")
 
 	if code := r.run("pull_request", pr("closed")); code != 0 {
 		t.Fatalf("closed exited %d", code)
+	}
+	r.wantCalls("sbx rm sbx-1")
+}
+
+func TestPublishFailure(t *testing.T) {
+	r := newRepo(t)
+	if code := r.run("pull_request", pr("opened"), "PREVIEW_FAKE_FAIL=publish"); code == 0 {
+		t.Fatal("a failed sbx publish exited 0")
+	}
+	r.wantCalls("sbx publish --pin demo/pr-7")
+	wantIn(t, r.onlyComment(), "<!-- sbx-preview demo id= -->", "`sbx publish` failed", "https://github.com/acme/app/actions/runs/42")
+}
+
+func TestClosingFailsToRemove(t *testing.T) {
+	r := newRepo(t)
+	if code := r.run("pull_request", pr("opened")); code != 0 {
+		t.Fatalf("opened exited %d", code)
+	}
+	if code := r.run("pull_request", pr("closed"), "PREVIEW_FAKE_FAIL=rm"); code == 0 {
+		t.Fatal("a failed sbx rm on close exited 0")
+	}
+	wantIn(t, r.onlyComment(), "<!-- sbx-preview demo id=sbx-1 -->")
+
+	if code := r.run("pull_request", pr("closed")); code != 0 {
+		t.Fatalf("a rerun close exited %d", code)
 	}
 	r.wantCalls("sbx rm sbx-1")
 }
@@ -312,7 +347,7 @@ func TestRemovingThePreviousSandboxFails(t *testing.T) {
 	if code := r.run("pull_request", pr("synchronize"), "PREVIEW_FAKE_FAIL=rm"); code == 0 {
 		t.Fatal("a failed sbx rm exited 0")
 	}
-	wantIn(t, r.onlyComment(), "<!-- sbx-preview id=sbx-2 -->", "https://web-sbx-2.example.com")
+	wantIn(t, r.onlyComment(), "<!-- sbx-preview demo id=sbx-2 -->", "https://web-sbx-2.example.com")
 }
 
 //----//
@@ -321,7 +356,7 @@ func TestRemovingThePreviousSandboxFails(t *testing.T) {
 
 func TestOnlyABotsMarkerCounts(t *testing.T) {
 	r := newRepo(t)
-	human := comment{ID: 1, Body: "<!-- sbx-preview id=victim -->"}
+	human := comment{ID: 1, Body: "<!-- sbx-preview demo id=victim -->"}
 	human.User.Type = "User"
 	other := comment{ID: 2, Body: "looks good"}
 	other.User.Type = "Bot"
@@ -330,7 +365,7 @@ func TestOnlyABotsMarkerCounts(t *testing.T) {
 	if code := r.run("pull_request", pr("opened")); code != 0 {
 		t.Fatalf("opened exited %d", code)
 	}
-	r.wantCalls("sbx publish --pin pr-7", "sbx new --pin pr-7")
+	r.wantCalls("sbx publish --pin demo/pr-7", "sbx new --pin demo/pr-7")
 	if cs := readComments(r.dir); len(cs) != 3 || cs[0].Body != human.Body || cs[1].Body != other.Body {
 		t.Fatalf("comments: %+v", cs)
 	}
@@ -338,4 +373,25 @@ func TestOnlyABotsMarkerCounts(t *testing.T) {
 		t.Fatalf("closed exited %d", code)
 	}
 	r.wantCalls("sbx rm sbx-1")
+}
+
+func TestTwoSpecsKeepTheirOwnSandboxes(t *testing.T) {
+	r := newRepo(t)
+	if code := r.run("pull_request", pr("opened")); code != 0 {
+		t.Fatalf("opened exited %d", code)
+	}
+	if code := r.run("pull_request", pr("opened"), "SBX_SPEC=other.toml"); code != 0 {
+		t.Fatalf("opened for the other spec exited %d", code)
+	}
+	r.wantCalls("sbx publish --spec other.toml --pin other/pr-7", "sbx new --spec other.toml --pin other/pr-7")
+	if cs := readComments(r.dir); len(cs) != 2 || !strings.Contains(cs[0].Body, "id=sbx-1") || !strings.Contains(cs[1].Body, "<!-- sbx-preview other id=sbx-2 -->") {
+		t.Fatalf("comments: %+v", cs)
+	}
+	if code := r.run("pull_request", pr("closed"), "SBX_SPEC=other.toml"); code != 0 {
+		t.Fatalf("closed for the other spec exited %d", code)
+	}
+	r.wantCalls("sbx rm --spec other.toml sbx-2")
+	if cs := readComments(r.dir); !strings.Contains(cs[0].Body, "id=sbx-1") {
+		t.Fatalf("the first spec's comment changed: %+v", cs)
+	}
 }
