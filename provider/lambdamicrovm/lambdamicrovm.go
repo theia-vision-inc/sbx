@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -25,6 +26,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambdamicrovms"
 	"github.com/aws/aws-sdk-go-v2/service/lambdamicrovms/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/aws/smithy-go"
 	"github.com/theia-vision-inc/sbx/agent"
 	"github.com/theia-vision-inc/sbx/build"
@@ -76,14 +78,21 @@ type s3API interface {
 	PutObject(ctx context.Context, in *s3.PutObjectInput, opts ...func(*s3.Options)) (*s3.PutObjectOutput, error)
 }
 
+type stsAPI interface {
+	GetCallerIdentity(ctx context.Context, in *sts.GetCallerIdentityInput, opts ...func(*sts.Options)) (*sts.GetCallerIdentityOutput, error)
+}
+
 // Provider is the lambda-microvm provider.
 type Provider struct {
 	cfg   Config
 	vms   microvmAPI
 	s3    s3API
+	sts   stsAPI
 	poll  time.Duration
 	ready time.Duration
 	build time.Duration
+	mu    sync.Mutex
+	arn   string
 }
 
 var _ provider.Provider = (*Provider)(nil)
@@ -106,6 +115,7 @@ func New(ctx context.Context, cfg Config) (*Provider, error) {
 		cfg:   cfg,
 		vms:   lambdamicrovms.NewFromConfig(awsCfg),
 		s3:    s3.NewFromConfig(awsCfg),
+		sts:   sts.NewFromConfig(awsCfg),
 		poll:  250 * time.Millisecond,
 		ready: 2 * time.Minute,
 		build: 30 * time.Minute,
@@ -154,9 +164,26 @@ func (p *Provider) Capabilities() provider.Capabilities {
 	}
 }
 
+func (p *Provider) imageARN(ctx context.Context, op string) (*string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.arn == "" {
+		out, err := p.sts.GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+		if err != nil {
+			return nil, fail(op, "", err)
+		}
+		p.arn = "arn:aws:lambda:" + p.cfg.Region + ":" + aws.ToString(out.Account) + ":microvm-image:" + p.cfg.Image
+	}
+	return aws.String(p.arn), nil
+}
+
 func (p *Provider) imageVersions(ctx context.Context, op string) ([]types.MicrovmImageVersionSummary, bool, error) {
+	image, err := p.imageARN(ctx, op)
+	if err != nil {
+		return nil, false, err
+	}
 	var items []types.MicrovmImageVersionSummary
-	in := &lambdamicrovms.ListMicrovmImageVersionsInput{ImageIdentifier: aws.String(p.cfg.Image)}
+	in := &lambdamicrovms.ListMicrovmImageVersionsInput{ImageIdentifier: image}
 	for {
 		out, err := p.vms.ListMicrovmImageVersions(ctx, in)
 		if missing(err) {
@@ -237,10 +264,14 @@ func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch st
 		MicrovmImageHooks: &types.MicrovmImageHooks{Ready: types.HookStateEnabled, ReadyTimeoutInSeconds: aws.Int32(1800), Validate: types.HookStateDisabled},
 	}
 	capabilities := []types.Capability{types.CapabilityAll}
+	image, err := p.imageARN(ctx, "publish")
+	if err != nil {
+		return err
+	}
 	var built *string
 	if exists {
 		out, err := p.vms.UpdateMicrovmImage(ctx, &lambdamicrovms.UpdateMicrovmImageInput{
-			ImageIdentifier: aws.String(p.cfg.Image), Description: aws.String(string(key)), ClientToken: aws.String(token()),
+			ImageIdentifier: image, Description: aws.String(string(key)), ClientToken: aws.String(token()),
 			BaseImageArn: aws.String(p.cfg.BaseImage), BaseImageVersion: optional(p.cfg.BaseImageVersion), BuildRoleArn: aws.String(p.cfg.BuildRole),
 			CodeArtifact: code, CpuConfigurations: cpu, Resources: resources, Hooks: hooks, AdditionalOsCapabilities: capabilities,
 		})
@@ -286,9 +317,13 @@ func dockerfileZip(dockerfile string) ([]byte, error) {
 }
 
 func (p *Provider) awaitBuild(ctx context.Context, version string) error {
+	image, err := p.imageARN(ctx, "publish")
+	if err != nil {
+		return err
+	}
 	deadline := time.Now().Add(p.build)
 	for {
-		out, err := p.vms.GetMicrovmImageVersion(ctx, &lambdamicrovms.GetMicrovmImageVersionInput{ImageIdentifier: aws.String(p.cfg.Image), ImageVersion: aws.String(version)})
+		out, err := p.vms.GetMicrovmImageVersion(ctx, &lambdamicrovms.GetMicrovmImageVersionInput{ImageIdentifier: image, ImageVersion: aws.String(version)})
 		if err != nil {
 			return fail("publish", "", err)
 		}
@@ -354,8 +389,12 @@ func (p *Provider) Launch(ctx context.Context, opts provider.LaunchOptions) (*pr
 	if version == "" {
 		return nil, refuse("launch", "", "image %s has no active version of MicroVM image %s; publish it first", opts.Image, p.cfg.Image)
 	}
+	image, err := p.imageARN(ctx, "launch")
+	if err != nil {
+		return nil, err
+	}
 	in := &lambdamicrovms.RunMicrovmInput{
-		ImageIdentifier:          aws.String(p.cfg.Image),
+		ImageIdentifier:          image,
 		ImageVersion:             aws.String(version),
 		IngressNetworkConnectors: []string{"arn:aws:lambda:" + p.cfg.Region + ":aws:network-connector:aws-network-connector:HTTP_INGRESS"},
 		EgressNetworkConnectors:  p.cfg.Egress,
@@ -467,7 +506,7 @@ func (p *Provider) Get(ctx context.Context, id string) (*provider.Sandbox, error
 	if err != nil {
 		return nil, err
 	}
-	version, err := p.vms.GetMicrovmImageVersion(ctx, &lambdamicrovms.GetMicrovmImageVersionInput{ImageIdentifier: aws.String(p.cfg.Image), ImageVersion: vm.ImageVersion})
+	version, err := p.vms.GetMicrovmImageVersion(ctx, &lambdamicrovms.GetMicrovmImageVersionInput{ImageIdentifier: vm.ImageArn, ImageVersion: vm.ImageVersion})
 	if err != nil {
 		return nil, fail("get", id, err)
 	}
@@ -485,8 +524,12 @@ func (p *Provider) List(ctx context.Context) ([]provider.Sandbox, error) {
 	for _, v := range versions {
 		keys[aws.ToString(v.ImageVersion)] = build.ImageKey(aws.ToString(v.Description))
 	}
+	image, err := p.imageARN(ctx, "list")
+	if err != nil {
+		return nil, err
+	}
 	sandboxes := []provider.Sandbox{}
-	in := &lambdamicrovms.ListMicrovmsInput{ImageIdentifier: aws.String(p.cfg.Image)}
+	in := &lambdamicrovms.ListMicrovmsInput{ImageIdentifier: image}
 	for {
 		out, err := p.vms.ListMicrovms(ctx, in)
 		if err != nil {

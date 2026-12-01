@@ -23,6 +23,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambdamicrovms"
 	"github.com/aws/aws-sdk-go-v2/service/lambdamicrovms/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
+	"github.com/aws/smithy-go"
 	"github.com/theia-vision-inc/sbx/build"
 	"github.com/theia-vision-inc/sbx/provider"
 	"github.com/theia-vision-inc/sbx/spec"
@@ -56,6 +58,7 @@ type fakeAWS struct {
 	puts        map[string][]byte
 	pending     int
 	pendingAuth bool
+	identityErr error
 }
 
 func newFake(endpoint string) *fakeAWS {
@@ -84,6 +87,21 @@ func (f *fakeAWS) record(call string) {
 	f.calls = append(f.calls, call)
 }
 
+func (f *fakeAWS) GetCallerIdentity(_ context.Context, _ *sts.GetCallerIdentityInput, _ ...func(*sts.Options)) (*sts.GetCallerIdentityOutput, error) {
+	f.record("GetCallerIdentity")
+	if f.identityErr != nil {
+		return nil, f.identityErr
+	}
+	return &sts.GetCallerIdentityOutput{Account: aws.String("111122223333")}, nil
+}
+
+func checkImage(identifier *string) error {
+	if aws.ToString(identifier) != imageARN {
+		return &types.ValidationException{Message: aws.String("Invalid ARN format: " + aws.ToString(identifier))}
+	}
+	return nil
+}
+
 func notFound() error {
 	return &types.ResourceNotFoundException{Message: aws.String("The resource you requested does not exist.")}
 }
@@ -93,6 +111,9 @@ func (f *fakeAWS) RunMicrovm(_ context.Context, in *lambdamicrovms.RunMicrovmInp
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.runs = append(f.runs, in)
+	if err := checkImage(in.ImageIdentifier); err != nil {
+		return nil, err
+	}
 	if f.runErr != nil {
 		return nil, f.runErr
 	}
@@ -138,8 +159,8 @@ func (f *fakeAWS) ListMicrovms(_ context.Context, in *lambdamicrovms.ListMicrovm
 	f.record("ListMicrovms")
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if aws.ToString(in.ImageIdentifier) != "sbx-theia" {
-		return nil, fmt.Errorf("listed image %q", aws.ToString(in.ImageIdentifier))
+	if err := checkImage(in.ImageIdentifier); err != nil {
+		return nil, err
 	}
 	i := 0
 	if in.NextToken != nil {
@@ -211,6 +232,9 @@ func (f *fakeAWS) ListMicrovmImageVersions(_ context.Context, in *lambdamicrovms
 	f.record("ListMicrovmImageVersions")
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := checkImage(in.ImageIdentifier); err != nil {
+		return nil, err
+	}
 	if !f.imageExists {
 		return nil, notFound()
 	}
@@ -232,6 +256,9 @@ func (f *fakeAWS) GetMicrovmImageVersion(_ context.Context, in *lambdamicrovms.G
 	f.record("GetMicrovmImageVersion")
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := checkImage(in.ImageIdentifier); err != nil {
+		return nil, err
+	}
 	for i, v := range f.versions {
 		if aws.ToString(v.ImageVersion) != aws.ToString(in.ImageVersion) {
 			continue
@@ -272,6 +299,9 @@ func (f *fakeAWS) UpdateMicrovmImage(_ context.Context, in *lambdamicrovms.Updat
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.updates = append(f.updates, in)
+	if err := checkImage(in.ImageIdentifier); err != nil {
+		return nil, err
+	}
 	v := f.addVersion(in.Description)
 	return &lambdamicrovms.UpdateMicrovmImageOutput{ImageArn: aws.String(imageARN), ImageVersion: aws.String(v)}, nil
 }
@@ -356,6 +386,7 @@ func harness(t *testing.T) (*Provider, *fakeAWS, *fakeAgent) {
 		},
 		vms:   fake,
 		s3:    fake,
+		sts:   fake,
 		poll:  time.Millisecond,
 		ready: 2 * time.Second,
 		build: 2 * time.Second,
@@ -446,8 +477,8 @@ func TestTheiaCloudCasesThroughTheInterface(t *testing.T) {
 		t.Fatalf("Launch = %+v, want %+v", *launched, want)
 	}
 	run := fake.runs[0]
-	if aws.ToString(run.ImageIdentifier) != "sbx-theia" || aws.ToString(run.ImageVersion) != "1" {
-		t.Errorf("RunMicrovm image = %s:%s, want sbx-theia:1", aws.ToString(run.ImageIdentifier), aws.ToString(run.ImageVersion))
+	if aws.ToString(run.ImageIdentifier) != imageARN || aws.ToString(run.ImageVersion) != "1" {
+		t.Errorf("RunMicrovm image = %s:%s, want %s:1", aws.ToString(run.ImageIdentifier), aws.ToString(run.ImageVersion), imageARN)
 	}
 	if got := run.IngressNetworkConnectors; len(got) != 1 || got[0] != "arn:aws:lambda:us-east-1:aws:network-connector:aws-network-connector:HTTP_INGRESS" {
 		t.Errorf("ingress connectors = %v", got)
@@ -554,6 +585,25 @@ func TestTheiaCloudCasesThroughTheInterface(t *testing.T) {
 	}
 	if len(fake.terminated) != 1 || fake.terminated[0] != id {
 		t.Fatalf("TerminateMicrovm calls = %v, want one for %s", fake.terminated, id)
+	}
+	if n := strings.Count(strings.Join(fake.calls, " "), "GetCallerIdentity"); n != 1 {
+		t.Errorf("GetCallerIdentity called %d times, want the account resolved once", n)
+	}
+}
+
+func TestAnAccountLookupFailureIsTheOperationsError(t *testing.T) {
+	ctx := context.Background()
+	for op, call := range map[string]func(*Provider) error{
+		"publish": func(p *Provider) error { return p.Publish(ctx, key, "arm64") },
+		"launch":  func(p *Provider) error { _, err := p.Launch(ctx, theiaOptions(t)); return err },
+		"list":    func(p *Provider) error { _, err := p.List(ctx); return err },
+	} {
+		p, fake, _ := harness(t)
+		fake.identityErr = &smithy.GenericAPIError{Code: "ExpiredToken", Message: "The security token included in the request is expired"}
+		got := providerError(t, call(p))
+		if got.Op != op || got.Code != "ExpiredToken" || !strings.Contains(got.Error(), "expired") {
+			t.Errorf("%s error = %+v, want the %s op with STS's code and message", op, got, op)
+		}
 	}
 }
 
@@ -816,8 +866,8 @@ func TestPublishIsACacheHitForAnActiveVersion(t *testing.T) {
 		t.Fatalf("Publish: %v", err)
 	}
 	for _, call := range fake.calls {
-		if call != "ListMicrovmImageVersions" {
-			t.Fatalf("calls = %v, want only the version listing", fake.calls)
+		if call != "GetCallerIdentity" && call != "ListMicrovmImageVersions" {
+			t.Fatalf("calls = %v, want only the account lookup and the version listing", fake.calls)
 		}
 	}
 }
