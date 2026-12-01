@@ -23,6 +23,7 @@ import (
 
 func init() {
 	providers["fake"] = entry(newFake)
+	providers["fake-other"] = entry(newFake)
 }
 
 // fakeConfig is the [providers.fake] table: capabilities, where its state lives and the route every guest port gets.

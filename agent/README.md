@@ -8,8 +8,8 @@ The guest agent, which runs inside every sandbox, and the client providers and t
 | `service.go` | The process supervisor (restart after exit or on deploy, process-group stop), the bounded per-service log buffer and its followers, and container services started (retried until docker runs them) and read through the docker CLI. |
 | `deploy.go` | The `/deploy` handler: extract the gzip tar under the project directory with its modification times, refusing unsafe entries, run the deploy command, restart the process services and wait for ready. |
 | `docker.go` | Runs the docker CLI, failing with an error that keeps the command and its last stderr line. |
-| `client.go` | `NewClient` and its `Exec`, `Logs`, `Ready` and `Deploy`, and `Error`, the one error every call returns. |
-| `agent_test.go` | Boot, ready, the token, exec (split characters, children killed when the client leaves), logs, process restarts and container services, retried and never blocking the API, against a fake `docker` on `PATH`. |
+| `client.go` | `NewClient` for an agent at a URL, `NewDialClient` for one reached only through a dial such as a provider's route, their `Exec`, `Logs`, `Ready` and `Deploy`, and `Error`, the one error every call returns. |
+| `agent_test.go` | Boot, ready, the token, a client that reaches the agent only through its dial, exec (split characters, children killed when the client leaves), logs, process restarts and container services, retried and never blocking the API, against a fake `docker` on `PATH`. |
 | `deploy_test.go` | Deploys that swap code in seconds, follow one another at once, keep modification times, kill a restarted service's children, fail, collide or carry unsafe entries; the ready generation and a ready check that outlives a departed client; and the proof that secrets reach every command but never disk or the agent's log. |
 
 ## API

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -311,6 +312,33 @@ func TestTokenIsRequiredOnlyWhenConfigured(t *testing.T) {
 	open := boot(t, config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})))
 	if _, err := agent.NewClient(open.base, nil).Ready(context.Background()); err != nil {
 		t.Errorf("Ready with no token configured = %v", err)
+	}
+}
+
+//----//
+// TESTS FOR NewDialClient (an agent reached only through a dial)
+//----//
+
+func TestDialClientReachesTheAgentOnlyThroughItsDial(t *testing.T) {
+	cfg := config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}}))
+	cfg.Launch.AgentToken = "tok-123"
+	sb := boot(t, cfg)
+	waitReady(t, sb)
+	var dials atomic.Int32
+	client := agent.NewDialClient(http.Header{agent.TokenHeader: {"tok-123"}}, func(ctx context.Context) (net.Conn, error) {
+		dials.Add(1)
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", strings.TrimPrefix(sb.base, "http://"))
+	})
+	if ready, err := client.Ready(context.Background()); err != nil || !ready || dials.Load() == 0 {
+		t.Errorf("Ready through the dial = %v, %v after %d dials; want ready, carrying the token", ready, err, dials.Load())
+	}
+
+	refused := errors.New("the route refused")
+	_, err := agent.NewDialClient(nil, func(context.Context) (net.Conn, error) { return nil, refused }).Ready(context.Background())
+	var agentErr *agent.Error
+	if !errors.As(err, &agentErr) || !errors.Is(err, refused) {
+		t.Errorf("Ready through a failing dial = %v; want an *agent.Error keeping the dial's error", err)
 	}
 }
 

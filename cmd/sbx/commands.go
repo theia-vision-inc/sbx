@@ -143,6 +143,16 @@ func newCommand(ctx context.Context, s *session, args []string) error {
 		s.log.Info("The provider ends every sandbox after its maximum lifetime", "provider", name, "max_lifetime", caps.MaxLifetime)
 	}
 	arch := caps.Archs[0]
+	if err := c.need("build.repo", c.Build.Repo, "names the OCI repository images are pushed to"); err != nil {
+		return err
+	}
+	built, err := build.Builder{Repo: c.Build.Repo}.Built(ctx, key, arch)
+	if err != nil {
+		return err
+	}
+	if !built {
+		return fmt.Errorf("pin %s's image %s was never built for %s, the architecture %s runs; run sbx publish --provider %s", *pinName, key, arch, name, name)
+	}
 	if err := p.Publish(ctx, key, arch); err != nil {
 		return err
 	}

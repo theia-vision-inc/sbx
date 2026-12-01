@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -43,6 +44,12 @@ func (e *Error) Unwrap() error { return e.Err }
 // NewClient returns a Client for the agent at baseURL.
 func NewClient(baseURL string, headers http.Header) *Client {
 	return &Client{base: strings.TrimSuffix(baseURL, "/"), headers: headers.Clone(), http: &http.Client{}}
+}
+
+// NewDialClient returns a Client whose every connection is one dial returns, for an agent reached only through a provider's route.
+func NewDialClient(headers http.Header, dial func(ctx context.Context) (net.Conn, error)) *Client {
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return dial(ctx) }}
+	return &Client{base: "http://agent", headers: headers.Clone(), http: &http.Client{Transport: transport}}
 }
 
 func (c *Client) call(ctx context.Context, op, method, path string, body io.Reader, header http.Header) (*http.Response, error) {

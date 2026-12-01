@@ -431,6 +431,27 @@ func TestBuildDeniedHeadOnANewRepositoryIsAMiss(t *testing.T) {
 }
 
 //----//
+// TESTS FOR Builder.Built (which architectures the registry holds)
+//----//
+
+func TestBuiltReportsOnlyTheArchitecturesPushed(t *testing.T) {
+	b, _ := builder(t)
+	key := keyOf(t, demoProject(t), demoSpec())
+	push(t, b.Repo+":"+string(key)+"-arm64")
+	for arch, want := range map[string]bool{"arm64": true, "amd64": false} {
+		if got, err := b.Built(context.Background(), key, arch); err != nil || got != want {
+			t.Errorf("Built(%s) = %v, %v; want %v", arch, got, err, want)
+		}
+	}
+	b.Repo = "Not A Repo"
+	_, err := b.Built(context.Background(), key, "arm64")
+	var got *build.RegistryError
+	if !errors.As(err, &got) || got.Err == nil {
+		t.Errorf("Built on an invalid repository = %v; want a *RegistryError with its cause", err)
+	}
+}
+
+//----//
 // TESTS FOR Builder.Build (errors)
 //----//
 
