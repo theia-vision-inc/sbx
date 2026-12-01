@@ -4,7 +4,7 @@ The `local` provider: each sandbox is a QEMU virtual machine on this machine, ac
 
 | File | What it does |
 | :--- | :--- |
-| `local.go` | `Config`, `New` and `Provider`: launch from a checked golden with a per-sandbox overlay, launch config disk, loopback forward and agent token, waiting for the agent to report ready and cleaning up a launch that fails; get and list from the runtime directory; suspend and resume through QMP, setting the guest clock on resume; idempotent terminate; exec, logs and routes through the guest agent. Every failure is a `provider.Error`, a host tool's carrying its output and its error as the cause. |
+| `local.go` | `Config`, `New` and `Provider`: launch from a checked golden with a per-sandbox overlay, launch config disk, loopback forward and agent token, waiting for the agent to report ready and cleaning up a launch that fails, whose error carries the serial console's tail with the agent token and secrets redacted; get and list from the runtime directory, list logging and skipping a sandbox whose state can't be read; suspend and resume through QMP, setting the guest clock on resume; idempotent terminate; exec, logs and routes through the guest agent. Every failure is a `provider.Error`, a host tool's carrying its output and its error as the cause. |
 | `golden.go` | `Publish`, which pulls `<Repo>:<key>-<arch>`, flattens it into a tarball, copies out its kernel and initrd, builds an ext4 root disk from the tarball with `mke2fs -d`, converts it to compressed qcow2 with `qemu-img` and writes a manifest of the files' sha256 digests; and the golden check every launch runs against that manifest. |
 | `qemu.go` | The accelerator, QEMU binary, machine and console per host; the QEMU command line; and the line-delimited JSON client for the QMP monitor and the QEMU guest agent, with QEMU's error class kept. |
 | `agent.go` | The guest agent's HTTP API as the provider calls it through the loopback forward with the agent token: `/healthz`, `/exec` and `/logs`, reading their NDJSON streams. |
@@ -36,7 +36,11 @@ The image's root filesystem boots as `/dev/vda` (ext4, no partition table) with 
 
 - networking by DHCP on the virtio NIC, which gives the guest QEMU's default address `10.0.2.15`;
 - the sbx agent on port 19080, started with `--launch` pointing at `launch.json` on the read-only FAT disk `/dev/vdb1`;
-- `qemu-guest-agent` on the `org.qemu.guest_agent.0` virtio port, which sets the clock on resume.
+- `qemu-guest-agent` on the `org.qemu.guest_agent.0` virtio port, which sets the clock on resume, and `/sbin/hwclock`, which it runs after setting the clock and without which every resume fails; on Debian bookworm and later and Ubuntu 22.10 and later it ships in `util-linux-extra`, which `qemu-guest-agent` doesn't pull in.
+
+## Networking
+
+Each sandbox has QEMU's user-mode network with IPv6 off: one free `127.0.0.1` port forwards to the agent, nothing off the machine reaches the guest, and egress is open. Open egress includes this machine's loopback: the guest reaches every service listening on the host's `127.0.0.1` through `10.0.2.2`, such as a local database or a container's published port, so a local sandbox should run only trusted code. QEMU's `restrict=on` with an egress proxy would close that path.
 
 ## Lifecycle
 
