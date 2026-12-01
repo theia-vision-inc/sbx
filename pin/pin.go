@@ -17,8 +17,10 @@ var (
 	nameRule   = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]*(/[a-z0-9][a-z0-9.-]*)*$`)
 	keyRule    = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	schemeRule = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*:`)
-	errNoPin   = errors.New("no pin")
 )
+
+// ErrNotFound marks a store that holds no pin of that name; Resolve wraps it as "no pin named <name> in <location>".
+var ErrNotFound = errors.New("no pin")
 
 const maxName = 124
 
@@ -33,17 +35,7 @@ type backend interface {
 	get(ctx context.Context, name string) (string, error)
 }
 
-// NotFoundError is a store that holds no pin of that name.
-type NotFoundError struct {
-	Location string
-	Name     string
-}
-
-func (e *NotFoundError) Error() string {
-	return fmt.Sprintf("no pin named %s in %s", e.Name, e.Location)
-}
-
-// Error is an invalid location, name or key, a malformed stored value, or a backend failure with its vendor code.
+// Error is an invalid location or name, a malformed stored value, or a backend failure with its vendor code.
 type Error struct {
 	Location string
 	Name     string
@@ -55,9 +47,6 @@ func (e *Error) Error() string {
 	where := "pin store " + e.Location
 	if e.Name != "" {
 		where = fmt.Sprintf("pin %s in %s", e.Name, e.Location)
-	}
-	if e.Code != "" {
-		return fmt.Sprintf("%s: %s: %v", where, e.Code, e.Err)
 	}
 	return fmt.Sprintf("%s: %v", where, e.Err)
 }
@@ -91,23 +80,20 @@ func (s *Store) Pin(ctx context.Context, name string, key build.ImageKey) error 
 	if err := checkName(name); err != nil {
 		return &Error{Location: s.location, Name: name, Err: err}
 	}
-	if !keyRule.MatchString(string(key)) {
-		return &Error{Location: s.location, Name: name, Err: fmt.Errorf("%q is not an image key", key)}
-	}
 	if err := s.backend.put(ctx, name, string(key)); err != nil {
 		return &Error{Location: s.location, Name: name, Code: vendorCode(err), Err: err}
 	}
 	return nil
 }
 
-// Resolve returns the image key name points at, or a *NotFoundError when there is no such pin.
+// Resolve returns the image key name points at, or an error wrapping ErrNotFound when there is no such pin.
 func (s *Store) Resolve(ctx context.Context, name string) (build.ImageKey, error) {
 	if err := checkName(name); err != nil {
 		return "", &Error{Location: s.location, Name: name, Err: err}
 	}
 	value, err := s.backend.get(ctx, name)
-	if errors.Is(err, errNoPin) {
-		return "", &NotFoundError{Location: s.location, Name: name}
+	if errors.Is(err, ErrNotFound) {
+		return "", fmt.Errorf("%w named %s in %s", ErrNotFound, name, s.location)
 	}
 	if err != nil {
 		return "", &Error{Location: s.location, Name: name, Code: vendorCode(err), Err: err}

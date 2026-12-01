@@ -43,7 +43,7 @@ func (f *fileBackend) put(_ context.Context, name, value string) error {
 func (f *fileBackend) get(_ context.Context, name string) (string, error) {
 	body, err := os.ReadFile(filepath.Join(f.dir, flat(name)))
 	if errors.Is(err, fs.ErrNotExist) {
-		return "", errNoPin
+		return "", ErrNotFound
 	}
 	return strings.TrimSpace(string(body)), err
 }

@@ -38,7 +38,7 @@ func (o *ociBackend) get(ctx context.Context, pinName string) (string, error) {
 	img, err := remote.Image(o.tag(pinName), remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain))
 	var status *transport.Error
 	if errors.As(err, &status) && status.StatusCode == http.StatusNotFound {
-		return "", errNoPin
+		return "", ErrNotFound
 	}
 	if err != nil {
 		return "", err

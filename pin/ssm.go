@@ -48,7 +48,7 @@ func (s *ssmBackend) get(ctx context.Context, name string) (string, error) {
 	out, err := s.client.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(s.prefix + "/" + name)})
 	var missing *types.ParameterNotFound
 	if errors.As(err, &missing) {
-		return "", errNoPin
+		return "", ErrNotFound
 	}
 	if err != nil {
 		return "", err
