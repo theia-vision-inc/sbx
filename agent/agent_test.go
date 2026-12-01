@@ -10,8 +10,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -46,7 +48,9 @@ printf 'docker %s\n' "$*" >> "$dir/calls"
 case "$1" in
 run)
 	env > "$dir/env"
-	[ -z "$FAKE_DOCKER_FAIL_RUN" ] || { echo "run failed" >&2; exit 125; } ;;
+	[ -z "$FAKE_DOCKER_FAIL_RUN" ] || { echo "run failed" >&2; exit 125; }
+	[ -z "$FAKE_DOCKER_RUN_AFTER" ] || [ -f "$FAKE_DOCKER_RUN_AFTER" ] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
+	while [ -n "$FAKE_DOCKER_RUN_GATE" ] && [ ! -f "$FAKE_DOCKER_RUN_GATE" ]; do sleep 0.05; done ;;
 logs)
 	[ -z "$FAKE_DOCKER_FAIL_LOGS" ] || { echo "Error: No such container: sbx-db" >&2; exit 1; }
 	echo "db up"
@@ -247,7 +251,7 @@ func TestContainerServiceRunsThroughTheDockerCLI(t *testing.T) {
 	if got != "db up\ndb warning\n" && got != "db warning\ndb up\n" {
 		t.Errorf("container logs = %q", got)
 	}
-	if last := sb.docker.read(t, "calls")[2]; last != "docker logs sbx-db" {
+	if last := sb.docker.read(t, "calls")[2]; last != "docker logs --tail 1000 sbx-db" {
 		t.Errorf("docker logs call = %q", last)
 	}
 }
@@ -257,8 +261,29 @@ func TestContainerThatFailsToStartLeavesTheAgentServing(t *testing.T) {
 	t.Setenv("FAKE_DOCKER_FAIL_RUN", "1")
 	sb := boot(t, config(t, s))
 	waitReady(t, sb)
-	if !strings.Contains(sb.log.String(), "Container failed to start") {
-		t.Errorf("agent log = %q; want the failure logged", sb.log.String())
+	eventually(t, "the failure logged", func() bool { return strings.Contains(sb.log.String(), "Container failed to start") })
+}
+
+func TestContainerStartIsRetriedUntilDockerRunsIt(t *testing.T) {
+	daemon := filepath.Join(t.TempDir(), "dockerd-up")
+	t.Setenv("FAKE_DOCKER_RUN_AFTER", daemon)
+	sb := boot(t, config(t, processSpec(map[string]spec.Service{"db": {Image: "img@sha256:" + strings.Repeat("e", 64)}})))
+	eventually(t, "the failed start", func() bool { return strings.Contains(sb.log.String(), "Container failed to start") })
+	if err := os.WriteFile(daemon, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the retried start", func() bool { return strings.Contains(sb.log.String(), "Container started") })
+}
+
+func TestAgentServesWhileAContainerIsStarting(t *testing.T) {
+	gate := filepath.Join(t.TempDir(), "run")
+	t.Setenv("FAKE_DOCKER_RUN_GATE", gate)
+	sb := boot(t, config(t, processSpec(map[string]spec.Service{"db": {Image: "img@sha256:" + strings.Repeat("f", 64)}})))
+	defer os.WriteFile(gate, nil, 0o644)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := sb.client.Ready(ctx); err != nil {
+		t.Fatalf("Ready while docker run hangs = %v; want an answer", err)
 	}
 }
 
@@ -312,6 +337,55 @@ func TestExecStreamsOutputAndTheExitCode(t *testing.T) {
 	if stderr.String() != "oops\n"+cfg.Dir+"\n" {
 		t.Errorf("stderr = %q; want oops and the project directory", stderr.String())
 	}
+}
+
+func TestExecKeepsACharacterSplitAcrossReadsWhole(t *testing.T) {
+	sb := boot(t, config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})))
+	var stdout bytes.Buffer
+	code, err := sb.client.Exec(context.Background(), []string{"sh", "-c", `printf 'caf\303'; sleep 0.2; printf '\251'`}, nil, &stdout, io.Discard)
+	if err != nil || code != 0 {
+		t.Fatalf("Exec = %d, %v", code, err)
+	}
+	if stdout.String() != "café" {
+		t.Errorf("stdout = %q; want %q", stdout.String(), "café")
+	}
+}
+
+func TestExecKillsTheCommandsChildrenWhenItsClientLeaves(t *testing.T) {
+	cfg := config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}}))
+	sb := boot(t, cfg)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := sb.client.Exec(ctx, []string{"sh", "-c", orphanScript}, nil, io.Discard, io.Discard)
+		done <- err
+	}()
+	pid := childPID(t, cfg.Dir)
+	cancel()
+	<-done
+	eventually(t, "the child to die", func() bool { return !alive(pid) })
+}
+
+// orphanScript starts a child that ignores SIGTERM, records its pid and waits, so only a group SIGKILL ends it.
+const orphanScript = `(trap '' TERM; exec sleep 300 >/dev/null 2>&1) & echo $! > child.tmp; mv child.tmp child.pid; wait`
+
+func childPID(t *testing.T, dir string) int {
+	t.Helper()
+	var pid int
+	eventually(t, "the child's pid", func() bool {
+		body, err := os.ReadFile(filepath.Join(dir, "child.pid"))
+		if err != nil {
+			return false
+		}
+		pid, err = strconv.Atoi(strings.TrimSpace(string(body)))
+		return err == nil
+	})
+	return pid
+}
+
+func alive(pid int) bool {
+	out, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+	return err == nil && !strings.HasPrefix(strings.TrimSpace(string(out)), "Z")
 }
 
 func TestExecReportsACommandThatCannotStart(t *testing.T) {

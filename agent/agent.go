@@ -37,7 +37,6 @@ const (
 
 const (
 	readyInterval = 500 * time.Millisecond
-	readyTimeout  = 60 * time.Second
 	stopGrace     = 5 * time.Second
 )
 
@@ -60,8 +59,10 @@ type Config struct {
 
 type agent struct {
 	cfg       Config
+	ctx       context.Context
 	processes map[string]*process
 	deploying chan struct{}
+	tasks     sync.WaitGroup
 
 	mu    sync.Mutex
 	ready bool
@@ -76,16 +77,11 @@ func Serve(ctx context.Context, l net.Listener, cfg Config) error {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	a := &agent{cfg: cfg, processes: map[string]*process{}, deploying: make(chan struct{}, 1)}
-	var wg sync.WaitGroup
+	a := &agent{cfg: cfg, ctx: ctx, processes: map[string]*process{}, deploying: make(chan struct{}, 1)}
 	for _, name := range slices.Sorted(maps.Keys(cfg.Spec.Services)) {
 		service := cfg.Spec.Services[name]
 		if service.Image != "" {
-			if err := a.startContainer(ctx, name, service); err != nil {
-				cfg.Log.Error("Container failed to start", "service", name, "error", err)
-			} else {
-				cfg.Log.Info("Container started", "service", name)
-			}
+			a.run(func() { a.runContainer(ctx, name, service) })
 			continue
 		}
 		p := &process{
@@ -98,22 +94,9 @@ func Serve(ctx context.Context, l net.Listener, cfg Config) error {
 			log:     cfg.Log,
 		}
 		a.processes[name] = p
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			p.supervise(ctx)
-		}()
+		a.run(func() { p.supervise(ctx) })
 	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		started := time.Now()
-		if err := a.waitReady(ctx, 0); err != nil {
-			cfg.Log.Error("Sandbox did not become ready", "error", err)
-			return
-		}
-		cfg.Log.Info("Sandbox ready", "elapsed", time.Since(started))
-	}()
+	a.checkReady(0)
 
 	server := &http.Server{
 		Handler:           a.handler(),
@@ -133,11 +116,19 @@ func Serve(ctx context.Context, l net.Listener, cfg Config) error {
 	if shutdownErr := server.Shutdown(shutdown); shutdownErr != nil {
 		cfg.Log.Warn("Agent API did not shut down cleanly", "error", shutdownErr)
 	}
-	wg.Wait()
+	a.tasks.Wait()
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
 	return err
+}
+
+func (a *agent) run(task func()) {
+	a.tasks.Add(1)
+	go func() {
+		defer a.tasks.Done()
+		task()
+	}()
 }
 
 func checkSecrets(names []string, values map[string]string) error {
@@ -219,30 +210,38 @@ func (a *agent) current(gen uint64) bool {
 	return a.gen == gen
 }
 
-func (a *agent) markReady(gen uint64) {
+func (a *agent) markReady(gen uint64) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.gen == gen {
-		a.ready = true
+	if a.gen != gen {
+		return false
 	}
+	a.ready = true
+	return true
 }
 
-func (a *agent) waitReady(ctx context.Context, gen uint64) error {
-	ctx, cancel := context.WithTimeout(ctx, readyTimeout)
-	defer cancel()
-	for a.current(gen) {
-		cmd := command(ctx, a.cfg.Dir, a.cfg.Spec.Ready, a.commandEnv(nil))
-		if err := cmd.Start(); err == nil && wait(cmd) == nil {
-			a.markReady(gen)
-			return nil
+// checkReady runs the ready command until it passes or a deploy supersedes gen; the channel closes when it passes.
+func (a *agent) checkReady(gen uint64) <-chan struct{} {
+	passed := make(chan struct{})
+	a.run(func() {
+		started := time.Now()
+		for a.current(gen) {
+			cmd := command(a.ctx, a.cfg.Dir, a.cfg.Spec.Ready, a.commandEnv(nil))
+			if err := cmd.Start(); err == nil && wait(cmd) == nil {
+				if a.markReady(gen) {
+					a.cfg.Log.Info("Sandbox ready", "elapsed", time.Since(started))
+					close(passed)
+				}
+				return
+			}
+			select {
+			case <-a.ctx.Done():
+				return
+			case <-time.After(readyInterval):
+			}
 		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("the ready check did not pass within %s", readyTimeout)
-		case <-time.After(readyInterval):
-		}
-	}
-	return errors.New("a deploy superseded the ready check")
+	})
+	return passed
 }
 
 func (a *agent) handler() http.Handler {
@@ -297,13 +296,16 @@ func (a *agent) exec(w http.ResponseWriter, r *http.Request) {
 	}
 	s := &stream{w: w}
 	cmd := command(r.Context(), a.cfg.Dir, req.Command, a.commandEnv(req.Env))
-	cmd.Stdout = chunkWriter(func(p string) { s.send(execLine{Stdout: p}) })
-	cmd.Stderr = chunkWriter(func(p string) { s.send(execLine{Stderr: p}) })
+	stdout := &chunkWriter{send: func(p string) { s.send(execLine{Stdout: p}) }}
+	stderr := &chunkWriter{send: func(p string) { s.send(execLine{Stderr: p}) }}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err := cmd.Start(); err != nil {
 		s.send(execLine{Error: sentence(err)})
 		return
 	}
 	err := wait(cmd)
+	stdout.flush()
+	stderr.flush()
 	code := exitCode(cmd)
 	a.cfg.Log.Info("Exec finished", "program", req.Command[0], "exit_code", code)
 	if cmd.ProcessState == nil {
@@ -386,11 +388,35 @@ func (s *stream) send(v any) {
 	}
 }
 
-type chunkWriter func(string)
+// chunkWriter sends each write as one chunk, holding back a trailing partial UTF-8 character for the next.
+type chunkWriter struct {
+	send    func(string)
+	partial []byte
+}
 
-func (c chunkWriter) Write(p []byte) (int, error) {
-	c(string(p))
+func (c *chunkWriter) Write(p []byte) (int, error) {
+	data := append(c.partial, p...)
+	cut := len(data)
+	for i := len(data) - 1; i >= 0 && i > len(data)-utf8.UTFMax; i-- {
+		if utf8.RuneStart(data[i]) {
+			if !utf8.FullRune(data[i:]) {
+				cut = i
+			}
+			break
+		}
+	}
+	if cut > 0 {
+		c.send(string(data[:cut]))
+	}
+	c.partial = append([]byte(nil), data[cut:]...)
 	return len(p), nil
+}
+
+func (c *chunkWriter) flush() {
+	if len(c.partial) > 0 {
+		c.send(string(c.partial))
+		c.partial = nil
+	}
 }
 
 func sentence(err error) string {

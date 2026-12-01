@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 )
 
 type deployLine struct {
@@ -24,22 +25,23 @@ type deployLine struct {
 }
 
 func (a *agent) deploy(w http.ResponseWriter, r *http.Request) {
-	select {
-	case a.deploying <- struct{}{}:
-		defer func() { <-a.deploying }()
-	default:
-		httpError(w, http.StatusConflict, "A deploy is already running.")
-		return
-	}
 	revision := r.Header.Get(RevisionHeader)
 	if revision == "" {
 		httpError(w, http.StatusBadRequest, "The "+RevisionHeader+" header must name the revision.")
 		return
 	}
+	select {
+	case a.deploying <- struct{}{}:
+	default:
+		httpError(w, http.StatusConflict, "A deploy is already running.")
+		return
+	}
 	s := &stream{w: w}
 	progress := func(message string) { s.send(deployLine{Progress: message}) }
 	a.cfg.Log.Info("Deploy started", "revision", revision)
-	if err := a.apply(r.Context(), r.Body, progress); err != nil {
+	err := a.apply(r.Context(), r.Body, progress)
+	<-a.deploying
+	if err != nil {
 		a.cfg.Log.Warn("Deploy failed", "revision", revision, "error", err)
 		s.send(deployLine{Error: sentence(err)})
 		return
@@ -75,8 +77,16 @@ func (a *agent) apply(ctx context.Context, body io.Reader, progress func(string)
 			a.processes[name].restartNow(ctx)
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	progress("Waiting for the ready check")
-	return a.waitReady(ctx, gen)
+	select {
+	case <-a.checkReady(gen):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (a *agent) unpack(body io.Reader) error {
@@ -161,7 +171,14 @@ func extract(root *os.Root, dir string, h *tar.Header, r io.Reader) error {
 		f.Close()
 		return err
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		return err
+	}
+	parent, err := inside(dir, filepath.Dir(name))
+	if err != nil {
+		return err
+	}
+	return os.Chtimes(filepath.Join(parent, filepath.Base(name)), time.Time{}, h.ModTime)
 }
 
 func mkdirAll(root *os.Root, name string) error {
