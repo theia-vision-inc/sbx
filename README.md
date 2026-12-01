@@ -35,7 +35,7 @@ CI publishes a build by moving a pin, a name such as `theia/main` that points at
 
 ## Providers
 
-Every host sits behind one provider interface: publish an image key, launch, get, list, suspend, resume, terminate, exec and logs. Each provider declares its capabilities, such as memory snapshots, auto-resume and a maximum lifetime, and the CLI branches only on those; the interface and the capabilities are in [provider/README.md](provider/README.md). `lambda-microvm` runs each sandbox as an AWS Lambda MicroVM in your own account, arm64 only, for at most eight hours; the AWS resources it needs are in [provider/lambdamicrovm/README.md](provider/lambdamicrovm/README.md), and why both work this way is in [ADR 0004](docs/decisions/0004-providers.md).
+Every host sits behind one provider interface: publish an image key, launch, get, list, suspend, resume, terminate, exec and logs. Each provider declares its capabilities, such as memory snapshots, auto-resume and a maximum lifetime, and the CLI branches only on those; the interface and the capabilities are in [provider/README.md](provider/README.md). `lambda-microvm` runs each sandbox as an AWS Lambda MicroVM in your own account, arm64 only, for at most eight hours; the AWS resources it needs are in [provider/lambdamicrovm/README.md](provider/lambdamicrovm/README.md), and why both work this way is in [ADR 0004](docs/decisions/0004-providers.md). `modal` runs each sandbox as a Modal Sandbox on Modal's VM runtime, amd64 only, cold-booted every launch, for at most 24 hours, with raw TCP on random ports; what to set up on Modal is in [provider/modal/README.md](provider/modal/README.md), and why in [ADR 0008](docs/decisions/0008-modal-provider.md).
 
 ## Design defaults
 
