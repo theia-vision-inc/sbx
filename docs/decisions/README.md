@@ -5,3 +5,4 @@ Architecture decision records, one per topic, in [MADR](https://adr.github.io/ma
 | ADR | Decision |
 | :--- | :--- |
 | [0001](0001-project-spec.md) | The project spec is one TOML file of services, hooks and ports. |
+| [0002](0002-image-builder.md) | Images are keyed by their inputs and built per architecture with buildx. |

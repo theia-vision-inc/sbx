@@ -5,6 +5,7 @@
 | What sbx is, design defaults, how to develop | [README.md](README.md) |
 | Working agreement for people and agents | [CLAUDE.md](CLAUDE.md) |
 | Project spec (`sbx.toml`): fields, loader, Theia fixture | [spec/](spec/README.md) |
+| Image builder: image key, registry cache check, buildx and devcontainer builds | [build/](build/README.md) |
 | Decisions | [docs/decisions/](docs/decisions/README.md) |
 | The local and CI gate | [bin/verify](bin/verify) |
 | CI, PR template, dependency updates | [.github/](.github/) |
