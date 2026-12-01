@@ -16,6 +16,7 @@
 | modal provider: Modal Sandboxes on the VM runtime, what to set up on Modal | [provider/modal/](provider/modal/README.md) |
 | The `sbx` CLI: setup, the config file, commands and their JSON | [cmd/sbx/](cmd/sbx/README.md) |
 | The `sbx-agent` binary that runs in the guest | [cmd/sbx-agent/](cmd/sbx-agent/README.md) |
+| GitHub Actions recipe: publish on push, a sandbox and a comment per pull request | [actions/preview/](actions/preview/README.md) |
 | Decisions | [docs/decisions/](docs/decisions/README.md) |
 | The local and CI gate | [bin/verify](bin/verify) |
 | CI, PR template, dependency updates | [.github/](.github/) |
