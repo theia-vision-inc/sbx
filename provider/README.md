@@ -8,6 +8,7 @@ The one interface every sandbox host implements, and the host-neutral code built
 | `provider_test.go` | `Resolver` over HTTPS and TLS names, hyphenated port names and ids, the guest port it asks for on a TLS port whose public and guest ports differ, every name it refuses, and its use as the ingress's `Config.Resolve`; the launch config's secrets rule. |
 | [`lambdamicrovm/`](lambdamicrovm/README.md) | The `lambda-microvm` provider: AWS Lambda MicroVMs in your own account. |
 | [`vercel/`](vercel/README.md) | The `vercel` provider: Vercel Sandbox, hosted and cold-booted. |
+| [`local/`](local/README.md) | The `local` provider: QEMU virtual machines on this Mac (HVF) or Linux machine (KVM). |
 
 ## Capabilities
 
