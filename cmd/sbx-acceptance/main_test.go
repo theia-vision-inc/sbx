@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -148,7 +149,7 @@ func newRig(t *testing.T) *rig {
 			State:      filepath.Join(root, "state.json"),
 			Serve:      serve,
 			DeployFile: "static/marker.txt",
-			Providers:  map[string]fakeProvider{},
+			Providers:  map[string]*fakeProvider{},
 		},
 		roots: roots,
 		web:   web.URL,
@@ -160,7 +161,7 @@ func newRig(t *testing.T) *rig {
 
 // provider adds a fake provider running archs, resuming on its next connection when autoResume is set.
 func (r *rig) provider(name string, autoResume bool, archs ...string) *fakeProvider {
-	p := fakeProvider{
+	p := &fakeProvider{
 		Capabilities: map[string]any{"isolation": "vm", "hosting": "self-hosted", "auto_resume": autoResume, "archs": archs},
 		URLs:         map[string]string{"web": r.web, "mqtt": r.mqtt},
 		Delay:        map[string]string{},
@@ -168,10 +169,8 @@ func (r *rig) provider(name string, autoResume bool, archs ...string) *fakeProvi
 		SuspendAfter: "0s",
 	}
 	r.sc.Providers[name] = p
-	return &p
+	return p
 }
-
-func (r *rig) set(name string, p *fakeProvider) { r.sc.Providers[name] = *p }
 
 func (r *rig) run(args ...string) (report, int, string) {
 	r.t.Helper()
@@ -279,7 +278,6 @@ func TestEveryCasePassesOnEveryProviderAndTimesAreRecorded(t *testing.T) {
 	r := newRig(t)
 	alpha := r.provider("alpha", true, "arm64")
 	alpha.Delay = map[string]string{"publish": "100ms", "new": "100ms", "deploy": "100ms"}
-	r.set("alpha", alpha)
 	r.provider("beta", false, "arm64")
 	r.provider("gamma", false, "amd64")
 
@@ -300,7 +298,7 @@ func TestEveryCasePassesOnEveryProviderAndTimesAreRecorded(t *testing.T) {
 		{"gamma", false, "not_applicable"},
 	} {
 		p := rep.Providers[i]
-		if p.Provider != want.name || !p.Pass || p.CacheHit != want.cacheHit || p.Image != "key-1" || p.Sandbox == "" {
+		if p.Provider != want.name || !p.Pass || p.CacheHit != want.cacheHit || p.Image != "key-1" {
 			t.Errorf("provider %d = %+v; want %s passing with cache_hit %v", i, p, want.name, want.cacheHit)
 		}
 		for _, c := range []string{"capabilities", "publish", "ready", "https", "devices", "deploy", "rm"} {
@@ -356,7 +354,7 @@ func TestAFailingCaseFailsTheRunWithItsReason(t *testing.T) {
 		provider  int
 		failed    string
 		reason    string
-		skipped   []string
+		absent    []string
 		kept      bool
 	}{
 		{
@@ -364,18 +362,16 @@ func TestAFailingCaseFailsTheRunWithItsReason(t *testing.T) {
 			setup: func(r *rig) {
 				p := r.provider("alpha", true, "arm64")
 				p.Fail["new"] = "the account's MicroVM memory quota is exhausted"
-				r.set("alpha", p)
 			},
-			failed:  "ready",
-			reason:  "memory quota is exhausted",
-			skipped: []string{"https", "devices", "deploy", "resume", "rm"},
+			failed: "ready",
+			reason: "memory quota is exhausted",
+			absent: []string{"https", "devices", "deploy", "resume", "rm"},
 		},
 		{
 			name: "an https URL that does not answer",
 			setup: func(r *rig) {
 				p := r.provider("alpha", false, "arm64")
 				p.URLs["web"] = "https://127.0.0.1:1"
-				r.set("alpha", p)
 			},
 			failed: "https",
 			reason: "web",
@@ -391,19 +387,19 @@ func TestAFailingCaseFailsTheRunWithItsReason(t *testing.T) {
 		},
 		{
 			name:   "a deploy that never goes live",
-			setup:  func(r *rig) { p := r.provider("alpha", false, "arm64"); p.SkipDeploy = true; r.set("alpha", p) },
+			setup:  func(r *rig) { r.provider("alpha", false, "arm64").SkipDeploy = true },
 			failed: "deploy",
 			reason: "/static/marker.txt",
 		},
 		{
 			name:   "a sandbox that never suspends",
-			setup:  func(r *rig) { p := r.provider("alpha", true, "arm64"); p.SuspendAfter = "1h"; r.set("alpha", p) },
+			setup:  func(r *rig) { r.provider("alpha", true, "arm64").SuspendAfter = "1h" },
 			failed: "resume",
 			reason: "suspended",
 		},
 		{
 			name:   "rm that leaves the sandbox listed",
-			setup:  func(r *rig) { p := r.provider("alpha", false, "arm64"); p.KeepAfterRm = true; r.set("alpha", p) },
+			setup:  func(r *rig) { r.provider("alpha", false, "arm64").KeepAfterRm = true },
 			failed: "rm",
 			reason: "alpha1",
 			kept:   true,
@@ -413,24 +409,21 @@ func TestAFailingCaseFailsTheRunWithItsReason(t *testing.T) {
 			providers: []string{"alpha", "beta"},
 			setup: func(r *rig) {
 				r.provider("alpha", false, "arm64")
-				p := r.provider("beta", false, "arm64")
-				p.Image = "key-2"
-				r.set("beta", p)
+				r.provider("beta", false, "arm64").Image = "key-2"
 			},
 			provider: 1,
 			failed:   "publish",
 			reason:   "key-2",
-			skipped:  []string{"ready", "https", "devices", "deploy", "resume", "rm"},
+			absent:   []string{"ready", "https", "devices", "deploy", "resume", "rm"},
 		},
 		{
 			name: "a provider sbx does not know",
 			setup: func(r *rig) {
-				r.provider("alpha", false, "arm64")
-				r.sc.Providers["alpha"].Fail["capabilities"] = `provider "alpha" is not one sbx knows`
+				r.provider("alpha", false, "arm64").Fail["capabilities"] = `provider "alpha" is not one sbx knows`
 			},
-			failed:  "capabilities",
-			reason:  "not one sbx knows",
-			skipped: []string{"publish", "ready", "https", "devices", "deploy", "resume", "rm"},
+			failed: "capabilities",
+			reason: "not one sbx knows",
+			absent: []string{"publish", "ready", "https", "devices", "deploy", "resume", "rm"},
 		},
 	}
 	for _, tc := range cases {
@@ -454,9 +447,9 @@ func TestAFailingCaseFailsTheRunWithItsReason(t *testing.T) {
 			if got.Status != "fail" || !strings.Contains(got.Reason, tc.reason) {
 				t.Errorf("%s = %+v; want fail naming %q", tc.failed, got, tc.reason)
 			}
-			for _, c := range tc.skipped {
-				if s := caseOf(t, p, c); s.Status != "skipped" || s.Reason == "" {
-					t.Errorf("%s after %s failed = %+v; want skipped with a reason", c, tc.failed, s)
+			for _, c := range p.Cases {
+				if slices.Contains(tc.absent, c.Case) {
+					t.Errorf("%s after %s failed = %+v; want it left out of the report", c.Case, tc.failed, c)
 				}
 			}
 			if left := r.sandboxes(); (len(left) != 0) != tc.kept {
@@ -479,6 +472,10 @@ func TestResumeFailsWithoutAnIdlePolicy(t *testing.T) {
 func TestUsageAndConfigErrors(t *testing.T) {
 	r := newRig(t)
 	r.provider("alpha", false, "arm64")
+	var stdout, stderr bytes.Buffer
+	if code := run(context.Background(), []string{"--project", r.project, "alpha"}, &stdout, &stderr, driver{}); code != 2 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "--acceptance") {
+		t.Errorf("no acceptance config = exit %d, stderr %q; want exit 2 naming --acceptance", code, stderr.String())
+	}
 	for _, tc := range []struct {
 		name   string
 		args   []string
@@ -486,7 +483,6 @@ func TestUsageAndConfigErrors(t *testing.T) {
 		want   string
 	}{
 		{name: "no provider", want: "usage"},
-		{name: "no acceptance config", args: []string{"--sbx", "sbx", "alpha"}, want: "--acceptance"},
 		{name: "an unknown field", accept: acceptanceToml + "retries = 3\n", args: []string{"alpha"}, want: "retries"},
 		{name: "a bad timeout", accept: strings.Replace(acceptanceToml, `"2s"`, `"soon"`, 1), args: []string{"alpha"}, want: "timeout"},
 		{name: "a deploy port that is not https", accept: strings.Replace(acceptanceToml, `port = "web"`, `port = "mqtt"`, 1), args: []string{"alpha"}, want: "deploy.port"},
@@ -498,16 +494,7 @@ func TestUsageAndConfigErrors(t *testing.T) {
 		if tc.accept != "" {
 			writeFile(t, r.accept, tc.accept)
 		}
-		args := tc.args
-		if tc.name == "no acceptance config" {
-			var stdout, stderr bytes.Buffer
-			code := run(context.Background(), append([]string{"--project", r.project}, args...), &stdout, &stderr, driver{})
-			if code != 2 || stdout.Len() != 0 || !strings.Contains(stderr.String(), tc.want) {
-				t.Errorf("%s = exit %d, stderr %q; want exit 2 naming %q", tc.name, code, stderr.String(), tc.want)
-			}
-			continue
-		}
-		_, code, stderr := r.run(args...)
+		_, code, stderr := r.run(tc.args...)
 		if code != 2 || !strings.Contains(stderr, tc.want) {
 			t.Errorf("%s = exit %d, stderr %q; want exit 2 naming %q", tc.name, code, stderr, tc.want)
 		}

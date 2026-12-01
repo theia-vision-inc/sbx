@@ -28,7 +28,6 @@ const (
 	statusPass          = "pass"
 	statusFail          = "fail"
 	statusNotApplicable = "not_applicable"
-	statusSkipped       = "skipped"
 )
 
 // report is what the run prints: whether every provider passed, and each provider's cases and times.
@@ -43,7 +42,6 @@ type providerReport struct {
 	Capabilities json.RawMessage `json:"capabilities,omitempty"`
 	Image        string          `json:"image,omitempty"`
 	CacheHit     bool            `json:"cache_hit"`
-	Sandbox      string          `json:"sandbox,omitempty"`
 	Times        times           `json:"times"`
 	Cases        []caseResult    `json:"cases"`
 }
@@ -118,33 +116,22 @@ func (d *driver) provider(ctx context.Context, name string, seen *published) pro
 		}
 		d.log.Info("Case finished", "provider", name, "case", c, "status", result.Status, "reason", result.Reason)
 		r.Cases = append(r.Cases, result)
-		return err == nil || result.Status == statusNotApplicable
-	}
-	skip := func(reason string, cases ...string) providerReport {
-		for _, c := range cases {
-			r.Cases = append(r.Cases, caseResult{Case: c, Status: statusSkipped, Reason: reason})
-		}
-		return *r
+		return result.Status != statusFail
 	}
 
-	var caps struct {
-		AutoResume bool `json:"auto_resume"`
-	}
-	if !record("capabilities", d.capabilities(ctx, name, r, &caps)) {
-		return skip("sbx capabilities failed", "publish", "ready", "https", "devices", "deploy", "resume", "rm")
-	}
-	if !record("publish", d.publish(ctx, name, r, seen)) {
-		return skip("sbx publish failed", "ready", "https", "devices", "deploy", "resume", "rm")
+	autoResume, err := d.capabilities(ctx, name, r)
+	if !record("capabilities", err) || !record("publish", d.publish(ctx, name, r, seen)) {
+		return *r
 	}
 	sb, err := d.launch(ctx, name, r)
 	record("ready", err)
 	if sb == nil {
-		return skip("no sandbox was launched", "https", "devices", "deploy", "resume", "rm")
+		return *r
 	}
 	record("https", d.https(ctx, sb))
 	record("devices", d.devices(ctx, sb))
 	record("deploy", d.deploy(ctx, name, sb, r))
-	if caps.AutoResume {
+	if autoResume {
 		record("resume", d.resume(ctx, name, sb, r))
 	} else {
 		record("resume", notApplicable("the provider declares auto_resume false: a suspended sandbox does not resume on its next connection"))
@@ -153,11 +140,16 @@ func (d *driver) provider(ctx context.Context, name string, seen *published) pro
 	return *r
 }
 
-func (d *driver) capabilities(ctx context.Context, name string, r *providerReport, caps any) error {
+// capabilities records the provider's declared capabilities and returns its auto_resume.
+func (d *driver) capabilities(ctx context.Context, name string, r *providerReport) (bool, error) {
 	if _, err := d.call(ctx, &r.Capabilities, "capabilities", "--provider", name); err != nil {
-		return err
+		return false, err
 	}
-	return json.Unmarshal(r.Capabilities, caps)
+	var caps struct {
+		AutoResume bool `json:"auto_resume"`
+	}
+	err := json.Unmarshal(r.Capabilities, &caps)
+	return caps.AutoResume, err
 }
 
 // publish times sbx publish and checks the key is the one every earlier provider published; it is a cache hit when they covered its architectures.
@@ -195,7 +187,7 @@ func (d *driver) launch(ctx context.Context, name string, r *providerReport) (*s
 	if sb.ID == "" {
 		return nil, errors.New("sbx new printed no sandbox id")
 	}
-	r.Sandbox, r.Times.ColdStart = sb.ID, seconds(elapsed)
+	r.Times.ColdStart = seconds(elapsed)
 	if sb.State != "running" {
 		return &sb, fmt.Errorf("sbx new returned sandbox %s in state %q, not running", sb.ID, sb.State)
 	}

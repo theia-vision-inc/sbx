@@ -23,10 +23,10 @@ func TestMain(m *testing.M) {
 
 // fakeScript is what the fake sbx answers: per-provider capabilities, URLs, delays and failures.
 type fakeScript struct {
-	State      string                  `json:"state"`
-	Serve      string                  `json:"serve"`
-	DeployFile string                  `json:"deploy_file"`
-	Providers  map[string]fakeProvider `json:"providers"`
+	State      string                   `json:"state"`
+	Serve      string                   `json:"serve"`
+	DeployFile string                   `json:"deploy_file"`
+	Providers  map[string]*fakeProvider `json:"providers"`
 }
 
 type fakeProvider struct {
@@ -54,7 +54,7 @@ func fakeSbx(scriptFile string, args []string) int {
 	}
 	fs := flag.NewFlagSet("sbx", flag.ContinueOnError)
 	providerName := fs.String("provider", "", "")
-	pinName := fs.String("pin", "", "")
+	fs.String("pin", "", "")
 	specFile := fs.String("spec", "sbx.toml", "")
 	if len(args) == 0 || fs.Parse(args[1:]) != nil {
 		return 2
@@ -89,11 +89,11 @@ func fakeSbx(scriptFile string, args []string) int {
 	case "capabilities":
 		out = p.Capabilities
 	case "publish":
-		out = map[string]any{"image": image, "archs": archs, "pin": *pinName}
+		out = map[string]any{"image": image, "archs": archs}
 	case "new":
 		id := fmt.Sprintf("%s%d", *providerName, len(sandboxes)+1)
 		sandboxes = append(sandboxes, fakeSandbox{ID: id, Provider: *providerName, Launched: time.Now()})
-		out = map[string]any{"id": id, "state": "running", "image": image, "arch": archs[0], "urls": p.URLs}
+		out = map[string]any{"id": id, "state": "running", "urls": p.URLs}
 	case "ls":
 		list := []map[string]string{}
 		for _, sb := range sandboxes {

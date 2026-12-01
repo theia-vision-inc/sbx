@@ -20,7 +20,6 @@ import (
 // acceptanceFile is the acceptance config as written: the project's own probes, which only the project knows.
 type acceptanceFile struct {
 	Timeout string `toml:"timeout"`
-	Pin     string `toml:"pin"`
 	Deploy  struct {
 		File string `toml:"file"`
 		Port string `toml:"port"`
@@ -66,14 +65,11 @@ func loadAcceptance(file string, sp *spec.Spec) (*acceptance, error) {
 		return nil, fmt.Errorf("%s: %w", file, err)
 	}
 	fail := func(field, message string) error { return fmt.Errorf("%s: %s %s", file, field, message) }
-	a := &acceptance{timeout: 10 * time.Minute, pin: doc.Pin, deployFile: doc.Deploy.File, deployPort: doc.Deploy.Port, deployPath: doc.Deploy.Path, devices: map[string]*tls.Config{}}
+	a := &acceptance{timeout: 10 * time.Minute, pin: sp.Name + "/acceptance", deployFile: doc.Deploy.File, deployPort: doc.Deploy.Port, deployPath: doc.Deploy.Path, devices: map[string]*tls.Config{}}
 	if doc.Timeout != "" {
 		if a.timeout, err = time.ParseDuration(doc.Timeout); err != nil || a.timeout <= 0 {
 			return nil, fail("timeout", "is not a positive Go duration")
 		}
-	}
-	if a.pin == "" {
-		a.pin = sp.Name + "/acceptance"
 	}
 	switch {
 	case a.deployFile == "" || filepath.IsAbs(a.deployFile) || !filepath.IsLocal(a.deployFile):

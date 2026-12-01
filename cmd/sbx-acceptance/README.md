@@ -9,7 +9,7 @@ The cross-provider acceptance run: one program that runs sbx's Acceptance cases 
 | `driver.go` | The cases in order for each provider, each `sbx` call with its timeout and the last line of its stderr as the reason, the deploy commit in a temporary worktree, polling until the case timeout, and the report. |
 | `probe.go` | The two probes: an HTTPS GET verified against the system trust store that keeps no connection open, and a TLS handshake with a port's device credentials that waits half a second for the guest to refuse them. |
 | `fake_test.go` | A fake `sbx`, the test binary itself behind a wrapper script, answering from a JSON script of per-provider capabilities, URLs, delays and failures and keeping its sandboxes in a file. |
-| `main_test.go` | Every case passing on three providers with times recorded, a cache hit for the second provider on the same architecture and resume not applicable without `auto_resume`; each case failing with its reason and the later cases skipped; usage and config errors; against a local HTTPS server and a mutual-TLS device server. |
+| `main_test.go` | Every case passing on three providers with times recorded, a cache hit for the second provider on the same architecture and resume not applicable without `auto_resume`; each case failing with its reason and the later cases left out; usage and config errors; against a local HTTPS server and a mutual-TLS device server. |
 
 ## Run it
 
@@ -31,7 +31,7 @@ Before a run:
 - **The spec's secrets** are in the environment, as `sbx new` reads them.
 - **The project is committed.** Deploys send commits, so `sbx.toml` and the deploy check's file path must be in the repository.
 
-The run moves its own pin, `<spec name>/acceptance` unless the acceptance config names another, so it never moves the pin a project's CI publishes.
+The run moves its own pin, `<spec name>/acceptance`, so it never moves the pin a project's CI publishes.
 
 ## The acceptance config
 
@@ -39,7 +39,6 @@ The project's own probes, which only the project knows. Paths are relative to th
 
 ```toml
 timeout = "10m"                       # each case's limit; default 10m
-pin = "theia/acceptance"              # the pin publish moves and new reads; default <spec name>/acceptance
 
 [deploy]
 file = "web/static/sbx-acceptance.txt"   # relative to the project; the run writes a fresh marker here in a new commit
@@ -56,7 +55,7 @@ A `tls` port with no `[devices.<port>]` table is reached with no client certific
 
 ## The cases
 
-Each provider runs these in order. A case that cannot run because an earlier one failed is `skipped`, and `rm` runs whenever a sandbox was launched, even after a failure or an interrupt.
+Each provider runs these in order. A case that cannot run because an earlier one failed is left out of the report, and `rm` runs whenever a sandbox was launched, even after a failure or an interrupt.
 
 | Case | What it checks | Time |
 | :--- | :--- | :--- |
@@ -77,7 +76,7 @@ Waits poll every five seconds until the case timeout; an `sbx` call that outlive
 {"pass": false, "providers": [
   {"provider": "lambda-microvm", "pass": true,
    "capabilities": {"isolation": "vm", "hosting": "self-hosted", "memory_snapshot": true, "auto_resume": true, "max_lifetime": "8h0m0s", "raw_tcp": false, "archs": ["arm64"]},
-   "image": "<key>", "cache_hit": false, "sandbox": "<id>",
+   "image": "<key>", "cache_hit": false,
    "times": {"build": 412.5, "cold_start": 18.2, "resume": 1.9, "deploy": 9.4},
    "cases": [{"case": "capabilities", "status": "pass"}, {"case": "resume", "status": "pass"}]},
   {"provider": "vercel", "pass": false, "cache_hit": false,
@@ -87,4 +86,4 @@ Waits poll every five seconds until the case timeout; an `sbx` call that outlive
 ]}
 ```
 
-Times are seconds, `null` where the case did not run, does not apply, or failed before its time was taken. A case's `status` is `pass`, `fail`, `not_applicable` or `skipped`, with a `reason` for all but `pass`.
+Times are seconds, `null` where the case did not run, does not apply, or failed before its time was taken. A case's `status` is `pass`, `fail` or `not_applicable`, with a `reason` for all but `pass`.
