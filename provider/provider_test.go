@@ -7,6 +7,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/theia-vision-inc/sbx/ingress"
 	"github.com/theia-vision-inc/sbx/spec"
 )
 
@@ -28,7 +29,7 @@ func portsSpec() *spec.Spec {
 		Ports: map[string]spec.Port{
 			"web":    {Protocol: spec.ProtocolHTTPS, Guest: 8080},
 			"web-ui": {Protocol: spec.ProtocolHTTPS, Guest: 3000},
-			"iot":    {Protocol: spec.ProtocolTLS, Guest: 8883, Public: 8883},
+			"iot":    {Protocol: spec.ProtocolTLS, Guest: 1883, Public: 8883},
 		},
 	}
 }
@@ -53,7 +54,7 @@ func TestResolverRoutesHTTPSAndTLSPortsToTheSpecGuestPort(t *testing.T) {
 			t.Fatalf("Resolve(%s, %d): %v", c.host, c.port, err)
 		}
 	}
-	if want := []string{"abc:8080", "abc:3000", "microvm-0123:8080", "abc:8883"}; !slices.Equal(p.calls, want) {
+	if want := []string{"abc:8080", "abc:3000", "microvm-0123:8080", "abc:1883"}; !slices.Equal(p.calls, want) {
 		t.Fatalf("Route calls = %v, want %v", p.calls, want)
 	}
 }
@@ -69,6 +70,7 @@ func TestResolverRefusesUnknownNames(t *testing.T) {
 		{"api-abc.sbx.example.com", 443},
 		{"web-abc.sbx.example.com", 8883},
 		{"iot-abc.sbx.example.com", 443},
+		{"iot-abc.sbx.example.com", 1883},
 		{"web-.sbx.example.com", 443},
 		{"sbx.example.com", 443},
 		{"x.web-abc.sbx.example.com", 443},
@@ -81,6 +83,14 @@ func TestResolverRefusesUnknownNames(t *testing.T) {
 	}
 	if len(p.calls) != 0 {
 		t.Fatalf("Route called for refused names: %v", p.calls)
+	}
+}
+
+func TestResolverIsTheIngressResolve(t *testing.T) {
+	p := &routes{}
+	cfg := ingress.Config{Resolve: Resolver(p, portsSpec(), "sbx.example.com")}
+	if _, err := cfg.Resolve(context.Background(), "web-abc.sbx.example.com", 443); err != nil {
+		t.Fatalf("Resolve: %v", err)
 	}
 }
 

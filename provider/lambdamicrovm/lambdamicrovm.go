@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -175,20 +176,30 @@ func usable(v types.MicrovmImageVersionSummary) bool {
 	return v.State == types.MicrovmImageVersionStateSuccessful && v.Status == types.MicrovmImageVersionStatusActive
 }
 
-func (p *Provider) version(ctx context.Context, op string, key build.ImageKey) (string, bool, error) {
-	versions, exists, err := p.imageVersions(ctx, op)
-	if err != nil {
-		return "", false, err
-	}
-	for _, v := range versions {
-		if aws.ToString(v.Description) == string(key) && usable(v) {
-			return aws.ToString(v.ImageVersion), true, nil
-		}
-	}
-	return "", exists, nil
+func building(v types.MicrovmImageVersionSummary) bool {
+	return v.State == types.MicrovmImageVersionStatePending || v.State == types.MicrovmImageVersionStateInProgress
 }
 
-// Publish turns the builder's <Repo>:<key>-arm64 image into a MicroVM image version described by the key, unless one is active.
+func (p *Provider) version(ctx context.Context, op string, key build.ImageKey) (active, inFlight string, exists bool, err error) {
+	versions, exists, err := p.imageVersions(ctx, op)
+	if err != nil {
+		return "", "", false, err
+	}
+	for _, v := range versions {
+		if aws.ToString(v.Description) != string(key) {
+			continue
+		}
+		if usable(v) {
+			return aws.ToString(v.ImageVersion), "", true, nil
+		}
+		if building(v) {
+			inFlight = aws.ToString(v.ImageVersion)
+		}
+	}
+	return "", inFlight, exists, nil
+}
+
+// Publish turns the builder's <Repo>:<key>-arm64 image into a MicroVM image version described by the key, unless one is active or building.
 func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch string) error {
 	if imageArch != arch {
 		return refuse("publish", "", "runs %s only, not %s", arch, imageArch)
@@ -196,9 +207,12 @@ func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch st
 	if p.cfg.Repo == "" || p.cfg.Bucket == "" || p.cfg.BuildRole == "" || p.cfg.BaseImage == "" {
 		return refuse("publish", "", "needs the image repository, artifact bucket, build role and base image")
 	}
-	found, exists, err := p.version(ctx, "publish", key)
-	if err != nil || found != "" {
+	active, inFlight, exists, err := p.version(ctx, "publish", key)
+	if err != nil || active != "" {
 		return err
+	}
+	if inFlight != "" {
+		return p.awaitBuild(ctx, inFlight)
 	}
 	artifact, err := dockerfileZip(fmt.Sprintf("FROM %s:%s-%s\n", p.cfg.Repo, key, arch))
 	if err != nil {
@@ -331,7 +345,7 @@ func (p *Provider) Launch(ctx context.Context, opts provider.LaunchOptions) (*pr
 	if len(payload) > maxPayload {
 		return nil, refuse("launch", "", "launch config is %d bytes, past the run hook's %d", len(payload), maxPayload)
 	}
-	version, _, err := p.version(ctx, "launch", opts.Image)
+	version, _, _, err := p.version(ctx, "launch", opts.Image)
 	if err != nil {
 		return nil, err
 	}
@@ -357,8 +371,10 @@ func (p *Provider) Launch(ctx context.Context, opts provider.LaunchOptions) (*pr
 		if err != nil {
 			return nil, fail("launch", "", err)
 		}
-		sandbox, reason, err := p.awaitReady(ctx, aws.ToString(out.MicrovmId), opts.Image)
+		id := aws.ToString(out.MicrovmId)
+		sandbox, reason, err := p.awaitReady(ctx, id, opts.Image)
 		if reason == internalError && attempt == 0 {
+			slog.WarnContext(ctx, "MicroVM ended before ready; launching another", "microvm_id", id, "reason", reason)
 			continue
 		}
 		return sandbox, err
@@ -403,8 +419,9 @@ func (p *Provider) abandon(ctx context.Context, id string, err error) error {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	if terr := p.Terminate(cleanup, id); terr != nil {
-		return errors.Join(err, terr)
+		err = errors.Join(err, terr)
 	}
+	slog.WarnContext(ctx, "Launch abandoned a MicroVM that never got ready", "microvm_id", id, "error", err)
 	return err
 }
 

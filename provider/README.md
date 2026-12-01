@@ -4,8 +4,8 @@ The one interface every sandbox host implements, and the host-neutral code built
 
 | File | What it does |
 | :--- | :--- |
-| `provider.go` | The `Provider` interface; `Capabilities`; `Sandbox` with its open state vocabulary; `LaunchOptions` and the `LaunchConfig` a provider hands the guest agent, refusing secrets that aren't exactly the spec's names; `Route`; the two errors, `NotFoundError` and `Error` with the host's code and message; `Resolver`, which maps a public name `<port>-<id>.<domain>` on its listener port to the provider's route for the spec's guest port; and `Recreate`, which relaunches a sandbox's image key and architecture and terminates the old one. |
-| `provider_test.go` | `Resolver` over HTTPS and TLS names, hyphenated port names and ids, the guest port it asks for, and every name it refuses; the launch config's secrets rule. |
+| `provider.go` | The `Provider` interface; `Capabilities`; `Sandbox` with its open state vocabulary; `LaunchOptions` and the `LaunchConfig` a provider hands the guest agent, refusing secrets that aren't exactly the spec's names; `Route`, an alias of `ingress.Route`, so `Resolver` is the ingress's `Config.Resolve` as it is; the two errors, `NotFoundError` and `Error` with the host's code and message; `Resolver`, which maps a public name `<port>-<id>.<domain>` on its listener port to the provider's route for the spec's guest port; and `Recreate`, which relaunches a sandbox's image key and architecture and terminates the old one. |
+| `provider_test.go` | `Resolver` over HTTPS and TLS names, hyphenated port names and ids, the guest port it asks for on a TLS port whose public and guest ports differ, every name it refuses, and its use as the ingress's `Config.Resolve`; the launch config's secrets rule. |
 | [`lambdamicrovm/`](lambdamicrovm/README.md) | The `lambda-microvm` provider: AWS Lambda MicroVMs in your own account. |
 
 ## Capabilities

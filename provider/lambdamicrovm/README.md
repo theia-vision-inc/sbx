@@ -4,9 +4,9 @@ The `lambda-microvm` provider: each sandbox is an AWS Lambda MicroVM in your own
 
 | File | What it does |
 | :--- | :--- |
-| `lambdamicrovm.go` | `Config`, `New` and `Provider`: publishing an image key as a MicroVM image version, launch with its readiness wait, single retry and cleanup, get, list, suspend, resume and idempotent terminate of MicroVMs of the configured image only, exec and logs through the guest agent, and routes through AWS's ingress; every AWS failure becomes a `provider.Error` with AWS's code and message. |
+| `lambdamicrovm.go` | `Config`, `New` and `Provider`: publishing an image key as a MicroVM image version, launch with its readiness wait, single retry and cleanup, each retry and cleanup logged through `log/slog` with the MicroVM's id, get, list, suspend, resume and idempotent terminate of MicroVMs of the configured image only, exec and logs through the guest agent, and routes through AWS's ingress; every AWS failure becomes a `provider.Error` with AWS's code and message. |
 | `agent.go` | The guest agent's HTTP API as the provider calls it through AWS's ingress: `/healthz`, `/exec` and `/logs`, reading their NDJSON streams. |
-| `lambdamicrovm_test.go` | Theia's cloud cases through the `provider.Provider` interface against a fake AWS and an `httptest` agent: capabilities, launch to terminate, policy defaults and the eight-hour cap, recreate-on-expiry, a quota refusal, the retry on `Internal service error.`, cleanup of a launch that never gets ready, the 4096-byte run hook limit, and publish's cache hit, create, update and failed build. |
+| `lambdamicrovm_test.go` | Theia's cloud cases through the `provider.Provider` interface against a fake AWS and an `httptest` agent: capabilities, launch to terminate, a spec's own policy, policy defaults and the eight-hour cap, recreate-on-expiry, a quota refusal, the retry on `Internal service error.` and its log, cleanup of a launch that never gets ready and its log, the 4096-byte run hook limit, and publish's cache hit, wait on a version still building, create, update and failed build. |
 
 ## Resources you create
 

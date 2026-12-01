@@ -7,12 +7,12 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net/http"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/theia-vision-inc/sbx/build"
+	"github.com/theia-vision-inc/sbx/ingress"
 	"github.com/theia-vision-inc/sbx/spec"
 )
 
@@ -88,11 +88,8 @@ type LaunchConfig struct {
 	Env        map[string]string `json:"env"`
 }
 
-// Route is how the ingress reaches one guest port: a ws, wss or tcp endpoint and the headers it needs.
-type Route struct {
-	Endpoint string
-	Header   http.Header
-}
+// Route is how the ingress reaches one guest port, the ingress's own type so Resolver is its Resolve.
+type Route = ingress.Route
 
 // NotFoundError is a sandbox, or a public name, the provider has no sandbox for.
 type NotFoundError struct {

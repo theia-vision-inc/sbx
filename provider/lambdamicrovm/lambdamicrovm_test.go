@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -369,6 +370,16 @@ func providerError(t *testing.T, err error) *provider.Error {
 	return got
 }
 
+// logs sends the default slog logger's JSON records to a buffer until the test ends.
+func logs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
+}
+
 //----//
 // TESTS FOR Capabilities (what lambda-microvm declares)
 //----//
@@ -530,6 +541,19 @@ func TestPolicyDefaultsAndLifetimeCap(t *testing.T) {
 	}
 }
 
+func TestLaunchSendsTheSpecPolicy(t *testing.T) {
+	p, fake, _ := harness(t)
+	opts := theiaOptions(t)
+	opts.Spec.Policy = spec.Policy{Idle: 5 * time.Minute, SuspendedTTL: time.Hour, MaxLifetime: 2 * time.Hour}
+	if _, err := p.Launch(context.Background(), opts); err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	run := fake.runs[0]
+	if aws.ToInt32(run.IdlePolicy.MaxIdleDurationSeconds) != 300 || aws.ToInt32(run.IdlePolicy.SuspendedDurationSeconds) != 3600 || aws.ToInt32(run.MaximumDurationInSeconds) != 7200 {
+		t.Errorf("policy = %d/%d/%d, want 300/3600/7200", aws.ToInt32(run.IdlePolicy.MaxIdleDurationSeconds), aws.ToInt32(run.IdlePolicy.SuspendedDurationSeconds), aws.ToInt32(run.MaximumDurationInSeconds))
+	}
+}
+
 func TestGetRefusesMissingAndForeignMicroVMs(t *testing.T) {
 	p, fake, _ := harness(t)
 	fake.vms["microvm-foreign"] = &lambdamicrovms.GetMicrovmOutput{
@@ -602,6 +626,7 @@ func TestQuotaRefusalSurfacesAWSReason(t *testing.T) {
 }
 
 func TestLaunchRetriesOnceOnInternalServiceError(t *testing.T) {
+	out := logs(t)
 	p, fake, _ := harness(t)
 	fake.onRun = func(n int, vm *lambdamicrovms.GetMicrovmOutput) {
 		if n == 1 {
@@ -614,6 +639,9 @@ func TestLaunchRetriesOnceOnInternalServiceError(t *testing.T) {
 	}
 	if len(fake.runs) != 2 || got.ID != "microvm-00000002-0000-4000-8000-000000000000" {
 		t.Fatalf("runs = %d, sandbox %s; want the second launch", len(fake.runs), got.ID)
+	}
+	if !strings.Contains(out.String(), `"microvm_id":"microvm-00000001-0000-4000-8000-000000000000","reason":"Internal service error."`) {
+		t.Errorf("logs = %s, want the ended MicroVM's id and reason", out)
 	}
 
 	p, fake, _ = harness(t)
@@ -638,6 +666,7 @@ func TestLaunchDoesNotRetryOtherEndings(t *testing.T) {
 }
 
 func TestLaunchTerminatesAMicroVMThatNeverGetsReady(t *testing.T) {
+	out := logs(t)
 	p, fake, agent := harness(t)
 	agent.ready.Store(false)
 	p.ready = 50 * time.Millisecond
@@ -647,6 +676,9 @@ func TestLaunchTerminatesAMicroVMThatNeverGetsReady(t *testing.T) {
 	}
 	if len(fake.terminated) != 1 || fake.terminated[0] != "microvm-00000001-0000-4000-8000-000000000000" {
 		t.Fatalf("terminated = %v, want the launched MicroVM", fake.terminated)
+	}
+	if !strings.Contains(out.String(), `"microvm_id":"microvm-00000001-0000-4000-8000-000000000000","error":"lambda-microvm launch microvm-00000001`) {
+		t.Errorf("logs = %s, want the terminated MicroVM's id and the launch error", out)
 	}
 
 	p, fake, agent = harness(t)
@@ -720,6 +752,20 @@ func TestPublishIsACacheHitForAnActiveVersion(t *testing.T) {
 	for _, call := range fake.calls {
 		if call != "ListMicrovmImageVersions" {
 			t.Fatalf("calls = %v, want only the version listing", fake.calls)
+		}
+	}
+}
+
+func TestPublishAwaitsAVersionOfTheKeyThatIsStillBuilding(t *testing.T) {
+	for _, state := range []types.MicrovmImageVersionState{types.MicrovmImageVersionStatePending, types.MicrovmImageVersionStateInProgress} {
+		p, fake, _ := harness(t)
+		fake.versions = []types.MicrovmImageVersionSummary{version("1", otherKey, types.MicrovmImageVersionStateSuccessful), version("2", key, state)}
+		fake.buildStates = []types.MicrovmImageVersionState{types.MicrovmImageVersionStateInProgress, types.MicrovmImageVersionStateSuccessful}
+		if err := p.Publish(context.Background(), key, "arm64"); err != nil {
+			t.Fatalf("Publish with version 2 %s: %v", state, err)
+		}
+		if len(fake.creates) != 0 || len(fake.updates) != 0 || len(fake.puts) != 0 || fake.versions[1].State != types.MicrovmImageVersionStateSuccessful {
+			t.Fatalf("Publish with version 2 %s: creates %d, updates %d, puts %d, version 2 %s; want version 2 awaited and nothing built", state, len(fake.creates), len(fake.updates), len(fake.puts), fake.versions[1].State)
 		}
 	}
 }
