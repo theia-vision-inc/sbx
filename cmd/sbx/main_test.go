@@ -845,3 +845,32 @@ func selfSigned(t *testing.T) string {
 	writeFile(t, path, string(pemBody))
 	return path
 }
+
+//----//
+// TESTS FOR capabilitiesCommand (a provider's declared capabilities as JSON)
+//----//
+
+func TestCapabilitiesPrintsTheProvidersCapabilities(t *testing.T) {
+	w := newWorld(t, "archs = [\"amd64\", \"arm64\"]\nmax_lifetime = \"8h\"\nraw_tcp = true\n")
+	got := decode[map[string]any](t, w.ok("capabilities"))
+	want := map[string]any{
+		"isolation":       "other",
+		"hosting":         "self-hosted",
+		"memory_snapshot": false,
+		"auto_resume":     false,
+		"max_lifetime":    "8h0m0s",
+		"raw_tcp":         true,
+		"archs":           []any{"amd64", "arm64"},
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("capabilities = %v; want %v", got, want)
+	}
+
+	w = newWorld(t, "archs = [\"arm64\"]\n")
+	if got := decode[map[string]any](t, w.ok("capabilities", "--provider", "fake")); got["max_lifetime"] != nil || fmt.Sprint(got["archs"]) != "[arm64]" {
+		t.Errorf("capabilities of a provider with no lifetime cap = %v; want max_lifetime left out", got)
+	}
+	if r := w.sbx("capabilities", "extra"); r.code != 2 {
+		t.Errorf("capabilities with an argument = %+v; want usage", r)
+	}
+}

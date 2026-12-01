@@ -43,16 +43,17 @@ type command struct {
 }
 
 var commands = map[string]command{
-	"build":    {"build", buildCommand},
-	"publish":  {"publish [--pin <name>]", publishCommand},
-	"new":      {"new [--pin <name>]", newCommand},
-	"ls":       {"ls", lsCommand},
-	"url":      {"url <id>", urlCommand},
-	"exec":     {"exec <id> -- <command>...", execCommand},
-	"deploy":   {"deploy <id>", deployCommand},
-	"recreate": {"recreate <id>", recreateCommand},
-	"rm":       {"rm <id>", rmCommand},
-	"ingress":  {"ingress", ingressCommand},
+	"build":        {"build", buildCommand},
+	"capabilities": {"capabilities", capabilitiesCommand},
+	"publish":      {"publish [--pin <name>]", publishCommand},
+	"new":          {"new [--pin <name>]", newCommand},
+	"ls":           {"ls", lsCommand},
+	"url":          {"url <id>", urlCommand},
+	"exec":         {"exec <id> -- <command>...", execCommand},
+	"deploy":       {"deploy <id>", deployCommand},
+	"recreate":     {"recreate <id>", recreateCommand},
+	"rm":           {"rm <id>", rmCommand},
+	"ingress":      {"ingress", ingressCommand},
 }
 
 // usageError is a command line the command cannot run; its message is already on stderr.
