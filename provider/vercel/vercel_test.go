@@ -432,8 +432,8 @@ func TestTheiaCasesThroughTheInterface(t *testing.T) {
 	}
 	command := fake.commands[0]
 	args := fmt.Sprint(command["args"])
-	if command["command"] != "/bin/sh" || command["sudo"] != true || !strings.HasSuffix(args, "sh /usr/local/bin/sbx-agent /opt/theia/sbx.toml]") || !strings.Contains(args, "/run/sbx/launch.json") {
-		t.Errorf("start command = %v %v sudo=%v", command["command"], command["args"], command["sudo"])
+	if command["command"] != "/bin/sh" || command["sudo"] != nil || !strings.HasSuffix(args, "sh /usr/local/bin/sbx-agent /opt/theia/sbx.toml]") || !strings.Contains(args, "/run/sbx/launch.json") {
+		t.Errorf("start command = %v %v sudo=%v; want no sudo, since the image runs as root and has no sudo binary", command["command"], command["args"], command["sudo"])
 	}
 
 	got, err := sbx.Get(ctx, id)

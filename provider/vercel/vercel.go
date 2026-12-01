@@ -236,7 +236,6 @@ type createRequest struct {
 type commandRequest struct {
 	Command string   `json:"command"`
 	Args    []string `json:"args"`
-	Sudo    bool     `json:"sudo"`
 }
 
 // Capabilities reports cold boots, no raw TCP, amd64 only and the plan limits that bound running sandboxes.
@@ -385,7 +384,7 @@ func (p *Provider) create(ctx context.Context, req createRequest) (*sandboxRespo
 }
 
 func (p *Provider) boot(ctx context.Context, op, id string, got *sandboxResponse) (*provider.Sandbox, error) {
-	start := commandRequest{Command: "/bin/sh", Args: append([]string{"-c", startScript, "sh"}, p.cfg.Agent...), Sudo: true}
+	start := commandRequest{Command: "/bin/sh", Args: append([]string{"-c", startScript, "sh"}, p.cfg.Agent...)}
 	if err := p.call(ctx, http.MethodPost, "/v2/sandboxes/sessions/"+url.PathEscape(got.Session.ID)+"/cmd", nil, start, nil); err != nil {
 		return nil, fail(op, id, err)
 	}
