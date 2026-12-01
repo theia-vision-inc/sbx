@@ -1,0 +1,44 @@
+# Builds the sbx CLI from this action's own commit, then runs preview.sh for the triggering event.
+name: sbx preview
+description: Publish the project's pin on push, and give each pull request a sandbox and a comment with its URLs, removed on close.
+
+inputs:
+  config:
+    description: The sbx config file's contents (TOML).
+    required: true
+  spec:
+    description: Path to the project spec; default ./sbx.toml.
+    required: false
+    default: ""
+  provider:
+    description: The provider; default the config file's provider.
+    required: false
+    default: ""
+  github-token:
+    description: The token that writes the pull request comment.
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: ${{ github.action_path }}/../../go.mod
+        cache-dependency-path: ${{ github.action_path }}/../../go.sum
+
+    - name: build sbx
+      shell: bash
+      working-directory: ${{ github.action_path }}/../..
+      run: |
+        go build -o "$RUNNER_TEMP/sbx-bin/sbx" ./cmd/sbx
+        echo "$RUNNER_TEMP/sbx-bin" >>"$GITHUB_PATH"
+
+    - name: sbx preview
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/preview.sh"'
+      env:
+        SBX_CONFIG_TOML: ${{ inputs.config }}
+        SBX_SPEC: ${{ inputs.spec }}
+        SBX_PROVIDER: ${{ inputs.provider }}
+        GH_TOKEN: ${{ inputs.github-token }}

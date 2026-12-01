@@ -51,6 +51,10 @@ Where a provider lacks public ports, one small ingress process serves every sand
 
 Inside every sandbox, `sbx-agent` starts the spec's services with the launch config's secrets and env injected, runs the readiness check, and serves exec, logs and deploy on port 19080, the API providers and the CLI reach through the `agent` client. `sbx deploy` sends the project files to it, and it runs the deploy hook and waits for ready again, so new code is live in seconds. The API and its rules are in [agent/README.md](agent/README.md), and why in [ADR 0006](docs/decisions/0006-guest-agent.md).
 
+## CI
+
+A project's GitHub Actions workflow uses the composite action `theia-vision-inc/sbx/actions/preview` to publish its image on every push to the default branch, and to give each pull request its own sandbox with one comment holding its URLs, replaced on every push and removed when the pull request closes. It calls only the `sbx` CLI, with the provider's credentials as secrets the workflow maps. Its inputs, permissions and an example workflow are in [actions/preview/README.md](actions/preview/README.md), and why in [ADR 0011](docs/decisions/0011-ci-recipe.md).
+
 ## Design defaults
 
 These are defaults, not requirements; each provider declares where it differs.
