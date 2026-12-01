@@ -33,6 +33,10 @@ A build is content-addressed: the spec's image inputs and build context hash to 
 
 CI publishes a build by moving a pin, a name such as `theia/main` that points at an image key, and `sbx new` reads the pin to launch the latest published image. Pins live in a directory, in AWS SSM Parameter Store, or as tags in an OCI repository, picked by one location string; the location syntax and name rule are in [pin/README.md](pin/README.md), and why in [ADR 0003](docs/decisions/0003-pin-store.md).
 
+## Ingress
+
+Where a provider lacks public ports, one small ingress process serves every sandbox: an HTTPS front on 443 with the wildcard certificate for `*.<domain>`, an SNI router that passes extra TLS ports through untouched, and TCP-over-WebSocket bridges into the guest. It stops after a set idle time with no connection open. The routing, bridges and certificate sources are in [ingress/README.md](ingress/README.md), and why in [ADR 0005](docs/decisions/0005-ingress.md).
+
 ## Design defaults
 
 These are defaults, not requirements; each provider declares where it differs.
