@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -18,11 +19,13 @@ import (
 // ImageKey is the hex sha256 of everything that goes into a sandbox image; it is the same on every architecture.
 type ImageKey string
 
-// Builder builds sandbox images into one OCI repository, tagged <Repo>:<key>-<arch>.
+// Builder builds sandbox images into one OCI repository, tagged <Repo>:<key>-<arch>, from user images tagged <Repo>:<base key>-<arch>-base.
 type Builder struct {
 	Repo string
 	S3   *S3Cache
 	CLI  CLI
+	// Agent maps each architecture to the path of its linux sbx-agent binary.
+	Agent map[string]string
 }
 
 // S3Cache keeps the BuildKit layer cache in an S3 bucket instead of the repository's cache-<name>-<arch> tags.
@@ -41,9 +44,32 @@ func (e *RegistryError) Error() string { return fmt.Sprintf("registry %s: %v", e
 
 func (e *RegistryError) Unwrap() error { return e.Err }
 
-// Build returns the spec's image key, first building and pushing each of archs whose image the registry lacks.
-func (b Builder) Build(ctx context.Context, dir string, s *spec.Spec, archs []string) (ImageKey, error) {
-	key, err := imageKey(dir, s)
+// Build returns the image key of the spec loaded from file, first building and pushing each of archs whose image the registry lacks.
+func (b Builder) Build(ctx context.Context, file string, s *spec.Spec, archs []string) (ImageKey, error) {
+	for _, arch := range archs {
+		if b.Agent[arch] == "" {
+			return "", fmt.Errorf("no sbx-agent binary for %s: Builder.Agent names none", arch)
+		}
+	}
+	dir, err := filepath.Abs(filepath.Dir(file))
+	if err != nil {
+		return "", err
+	}
+	specFile, err := os.ReadFile(file)
+	if err != nil {
+		return "", err
+	}
+	agents := make(map[string][]byte, len(b.Agent))
+	for arch, path := range b.Agent {
+		if agents[arch], err = os.ReadFile(path); err != nil {
+			return "", fmt.Errorf("sbx-agent binary for %s: %w", arch, err)
+		}
+	}
+	base, err := imageKey(dir, s)
+	if err != nil {
+		return "", err
+	}
+	key, err := sandboxKey(base, specFile, agents)
 	if err != nil {
 		return "", err
 	}
@@ -56,18 +82,34 @@ func (b Builder) Build(ctx context.Context, dir string, s *spec.Spec, archs []st
 		if built {
 			continue
 		}
-		args := b.command(dir, s, arch, tag)
-		if err := b.CLI(ctx, args); err != nil {
+		baseTag := fmt.Sprintf("%s:%s-%s-base", b.Repo, base, arch)
+		if err := b.buildBase(ctx, dir, s, arch, baseTag); err != nil {
 			return "", err
 		}
-		if built, err = exists(ctx, tag); err != nil {
+		if err := compose(ctx, baseTag, tag, arch, agents[arch], specFile); err != nil {
 			return "", err
-		}
-		if !built {
-			return "", &CLIError{Args: args, Err: errors.New("exited 0 without pushing the image")}
 		}
 	}
 	return key, nil
+}
+
+// buildBase builds and pushes the user's image to baseTag unless the registry holds it already.
+func (b Builder) buildBase(ctx context.Context, dir string, s *spec.Spec, arch, baseTag string) error {
+	built, err := exists(ctx, baseTag)
+	if err != nil || built {
+		return err
+	}
+	args := b.command(dir, s, arch, baseTag)
+	if err := b.CLI(ctx, args); err != nil {
+		return err
+	}
+	if built, err = exists(ctx, baseTag); err != nil {
+		return err
+	}
+	if !built {
+		return &CLIError{Args: args, Err: errors.New("exited 0 without pushing the image")}
+	}
+	return nil
 }
 
 // Built reports whether the repository holds key's image for arch.

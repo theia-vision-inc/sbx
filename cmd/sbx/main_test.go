@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -86,17 +87,20 @@ func newWorld(t *testing.T, providerTable string) *world {
 	repo := strings.TrimPrefix(reg.URL, "http://") + "/sbx/demo"
 	config := filepath.Join(root, "config.toml")
 	state := filepath.Join(root, "fake.json")
+	writeFile(t, filepath.Join(root, "sbx-agent-arm64"), "agent arm64\n")
+	writeFile(t, filepath.Join(root, "sbx-agent-amd64"), "agent amd64\n")
 	writeFile(t, config, fmt.Sprintf(`provider = "fake"
 domain = "sbx.test"
 pins = %q
 
 [build]
 repo = %q
+agent = { arm64 = %q, amd64 = %q }
 
 [providers.fake]
 state = %q
 %s
-`, filepath.Join(root, "pins"), repo, state, providerTable))
+`, filepath.Join(root, "pins"), repo, filepath.Join(root, "sbx-agent-arm64"), filepath.Join(root, "sbx-agent-amd64"), state, providerTable))
 	return &world{
 		t:       t,
 		project: project,
@@ -479,6 +483,19 @@ func TestNewRefusesAnArchitectureNobodyBuilt(t *testing.T) {
 	}
 }
 
+func TestBuildRefusesAnArchitectureWithNoAgentBinary(t *testing.T) {
+	w := newWorld(t, "archs = [\"amd64\", \"arm64\"]\n")
+	writeFile(t, w.config, regexp.MustCompile(`arm64 = "[^"]*", `).ReplaceAllString(mustRead(t, w.config), ""))
+	for _, command := range []string{"build", "publish"} {
+		if stderr := w.fails(command); !strings.Contains(stderr, "build.agent.arm64") {
+			t.Errorf("%s with no arm64 agent = %q; want build.agent.arm64 named", command, stderr)
+		}
+	}
+	if len(w.builds) != 0 {
+		t.Errorf("built %q before refusing", w.builds)
+	}
+}
+
 func TestNewRefusesMissingSecrets(t *testing.T) {
 	w := newWorld(t, "archs = [\"arm64\"]\n")
 	w.ok("publish")
@@ -512,6 +529,11 @@ func TestConfigErrorsNameTheField(t *testing.T) {
 	writeFile(t, w.config, strings.Replace(mustRead(t, w.config), `domain = "sbx.test"`, "domain = 5", 1))
 	if stderr := w.fails("ls"); !strings.Contains(stderr, "domain") || !strings.Contains(stderr, "line 2") {
 		t.Errorf("a wrong type = %q", stderr)
+	}
+	w = newWorld(t, "archs = [\"arm64\"]\n")
+	writeFile(t, w.config, strings.Replace(mustRead(t, w.config), "agent = { arm64", "agent = { riscv64 = \"x\", arm64", 1))
+	if stderr := w.fails("ls"); !strings.Contains(stderr, "riscv64") || !strings.Contains(stderr, "line 7") {
+		t.Errorf("an unknown agent architecture = %q", stderr)
 	}
 	w = newWorld(t, "archs = [\"arm64\"]\n")
 	if stderr := w.fails("ls", "--provider", "nope"); !strings.Contains(stderr, "nope") || !strings.Contains(stderr, "lambda-microvm") {

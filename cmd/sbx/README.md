@@ -5,13 +5,13 @@ The `sbx` command: build a project's sandbox image, publish it under a pin, and 
 | File | What it does |
 | :--- | :--- |
 | `main.go` | `main`, `run` and the command table; the common flags, the config file's path, and loading the spec and the provider; usage errors exit 2, failures print `sbx: <error>` and exit 1, and `exec` exits with the guest command's code. |
-| `config.go` | The config file: strict TOML decoding that names each unknown or mistyped field with its line, each `[providers.<name>]` table decoded strictly into that provider's own `Config`, and the shared `domain` and `build.repo` filled in, refused in a provider table in any letter case. |
+| `config.go` | The config file: strict TOML decoding that names each unknown or mistyped field with its line, `build.agent` with one key per architecture, each `[providers.<name>]` table decoded strictly into that provider's own `Config`, and the shared `domain` and `build.repo` filled in, refused in a provider table in any letter case. |
 | `providers.go` | The provider registry, the one place a provider is named: one line maps a name to its constructor. |
 | `commands.go` | `build`, `publish`, `new`, `ls`, `url`, `exec` and `rm`, the JSON they print, secrets from the environment, public URLs and ids by unique prefix. |
 | `deploy.go` | `deploy`: the project directory of the last commit as a gzip tar through `git archive`, carried to the guest agent by an `agent` client that dials the provider's route to port 19080 itself, with no local listener. |
 | `ingress.go` | `ingress`: serves the shared ingress for the project's ports with the configured certificate, resolving each public name through the chosen provider, then every other configured provider, until it is idle. |
 | `fake_test.go` | A provider kept in a JSON file, registered as `fake` and `fake-other`, whose capabilities come from its config table. |
-| `main_test.go` | Every command end to end through `run` against the fake provider under two sets of capabilities, an in-process registry, a fake build CLI, a file pin store and the real guest agent; setup from one config file; config path precedence; ids by prefix; missing pins, secrets, commits and architectures; a deploy over a dead route; config errors; usage; the ingress over two providers, its `tls` passthrough, and a taken passthrough port. |
+| `main_test.go` | Every command end to end through `run` against the fake provider under two sets of capabilities, an in-process registry, a fake build CLI, a file pin store and the real guest agent; setup from one config file; config path precedence; ids by prefix; missing pins, secrets, commits, architectures and agent binaries; a deploy over a dead route; config errors; usage; the ingress over two providers, its `tls` passthrough, and a taken passthrough port. |
 
 ## Setup
 
@@ -25,6 +25,7 @@ pins = "ssm:/sbx/pins"                   # the pin store location (pin/README.md
 [build]
 repo = "123456789012.dkr.ecr.us-east-1.amazonaws.com/sbx"
 s3_cache = { bucket = "acme-sbx-cache", region = "us-east-1" }   # optional; default the repo's cache tags
+agent = { arm64 = "dist/sbx-agent-linux-arm64", amd64 = "dist/sbx-agent-linux-amd64" }   # the guest agent per architecture
 
 [ingress]                                # read only by sbx ingress
 listen = ":443"                          # default :443; tls ports listen on the same host
@@ -44,6 +45,14 @@ base_image_version = ""
 memory_mib = 8192
 ```
 
+`build.agent` names the `sbx-agent` binary the builder puts in each architecture's image, a path on this machine, relative to the working directory unless absolute; `build` and `publish` refuse an architecture the provider runs that has no binary, naming `build.agent.<arch>`. The binaries' content is part of the image key, so a new agent makes a new image. Build them from the sbx checkout that matches the CLI ([build/README.md](../../build/README.md) explains the flags):
+
+```sh
+for arch in arm64 amd64; do
+  CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -o dist/sbx-agent-linux-$arch ./cmd/sbx-agent
+done
+```
+
 Each `[providers.<name>]` table is that provider's settings: for `lambda-microvm`, the fields of its `Config` in [provider/lambdamicrovm/](../../provider/lambdamicrovm/README.md). `domain` and `build.repo` are set once at the top and handed to the provider; a provider table that sets them (in any letter case), an unknown key or a table for a provider sbx doesn't know is refused, naming the field. The project spec is `./sbx.toml` or `--spec`, and its directory is the project.
 
 ## Commands
@@ -52,7 +61,7 @@ Every command takes `--config`, `--spec` and `--provider` before its arguments. 
 
 | Command | What it does | stdout |
 | :--- | :--- | :--- |
-| `sbx build` | Builds the spec's image for each architecture the provider runs; an image already in the registry is a cache hit. | `{"image": "<key>", "archs": ["arm64"]}` |
+| `sbx build` | Builds the spec's sandbox image, the user's image plus the guest agent and the spec, for each architecture the provider runs; an image already in the registry is a cache hit. | `{"image": "<key>", "archs": ["arm64"]}` |
 | `sbx publish [--pin <name>]` | Builds as `build` does for every architecture the provider runs, publishes the key to the provider for each, then points the pin (default the spec's `name`) at the key. | `{"image": "<key>", "archs": ["arm64"], "pin": "demo"}` |
 | `sbx new [--pin <name>]` | Reads the spec's secrets from environment variables of the same names, refusing with the missing names; resolves the pin (default the spec's `name`), a missing pin naming the pin and its store; logs the provider's maximum lifetime when it has one; refuses, naming the architecture and `sbx publish --provider <name>`, when the registry lacks the image for the provider's first architecture; publishes the key for that architecture (a cache hit when published) and launches, returning once the sandbox is ready. | `{"id": "<id>", "state": "running", "image": "<key>", "arch": "arm64", "expires": "<RFC 3339>", "urls": {"web": "https://web-<id>.<domain>", "mqtt": "tls://mqtt-<id>.<domain>:8883"}}` |
 | `sbx ls` | Lists the provider's live sandboxes. | `[{"id", "state", "image", "arch", "expires"}]` |

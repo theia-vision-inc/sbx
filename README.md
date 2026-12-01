@@ -31,7 +31,7 @@ guest = 8080
 
 ## Builds
 
-A build is content-addressed: the spec's image inputs and build context hash to an image key, and each architecture's image is pushed to an OCI registry under that key. An unchanged key is a cache hit with nothing rebuilt, and a changed one reuses BuildKit's layer cache from the registry or S3. The details are in [build/README.md](build/README.md) and [ADR 0002](docs/decisions/0002-image-builder.md).
+A build is content-addressed: the spec's image inputs, build context, spec file and guest agent binaries hash to an image key, and each architecture's image is pushed to an OCI registry under that key. The sandbox image is the image the project's Dockerfile or devcontainer.json builds plus one layer holding `sbx-agent` and the spec, which the image starts. An unchanged key is a cache hit with nothing rebuilt, a new agent or spec only recomposes, and a changed build context reuses BuildKit's layer cache from the registry or S3. The details are in [build/README.md](build/README.md) and [ADR 0002](docs/decisions/0002-image-builder.md).
 
 ## Pins
 
