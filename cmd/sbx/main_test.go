@@ -32,7 +32,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/theia-vision-inc/sbx/agent"
-	"github.com/theia-vision-inc/sbx/ingress"
+	"github.com/theia-vision-inc/sbx/ingress/bridge"
 	"github.com/theia-vision-inc/sbx/spec"
 )
 
@@ -220,7 +220,7 @@ func startAgent(t *testing.T, specFile, guestDir string) string {
 	go func() {
 		done <- agent.Serve(ctx, l, agent.Config{
 			Spec:   s,
-			Launch: agent.Launch{Secrets: map[string]string{"API_KEY": "k"}},
+			Launch: &agent.Launch{Secrets: map[string]string{"API_KEY": "k"}},
 			Dir:    guestDir,
 			Log:    slog.New(slog.DiscardHandler),
 		})
@@ -264,7 +264,7 @@ func TestEveryCommandWorksWithAnyProvider(t *testing.T) {
 			agentAddr := startAgent(t, guestSpec, guest)
 			route := "tcp://" + agentAddr
 			if tc.bridge {
-				bridge := httptest.NewServer(ingress.Bridge(agentAddr, ""))
+				bridge := httptest.NewServer(bridge.Handler(agentAddr, ""))
 				t.Cleanup(bridge.Close)
 				route = "ws://" + strings.TrimPrefix(bridge.URL, "http://") + "/"
 			}

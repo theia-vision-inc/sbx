@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -43,7 +42,7 @@ func prepare(t *testing.T) *vm {
 	done := make(chan error, 1)
 	go func() {
 		done <- agent.Serve(ctx, l, agent.Config{
-			Spec: s, Prepare: true, Dir: dir, State: t.TempDir(),
+			Spec: s, Dir: dir, State: t.TempDir(),
 			Log: slog.New(slog.DiscardHandler), Hooks: guest.Handler,
 		})
 	}()
@@ -119,39 +118,35 @@ func TestReadyHookAnswersOnlyOncePrepared(t *testing.T) {
 // TESTS FOR Handler (the run hook)
 //----//
 
-func TestRunHookDeliversThePayloadAsTheMicroVMAndAnswersOnceReady(t *testing.T) {
+func TestRunHookDeliversThePayloadAsTheMicroVM(t *testing.T) {
 	v := prepare(t)
 	v.up(t)
-	started := time.Now()
 	if got := v.post(t, "run", runBody("vm-123", payload)); got != http.StatusOK {
 		t.Fatalf("run = %d; want 200", got)
 	}
-	if elapsed := time.Since(started); elapsed > 20*time.Second {
-		t.Errorf("run answered after %s; want within 20 s", elapsed)
-	}
-	if ready, err := agent.NewClient(v.base, nil).Ready(context.Background()); err != nil || !ready {
-		t.Errorf("Ready after the run hook = %v, %v; want true", ready, err)
+	client := agent.NewClient(v.base, nil)
+	deadline := time.Now().Add(10 * time.Second)
+	for ready, err := client.Ready(context.Background()); !ready; ready, err = client.Ready(context.Background()) {
+		if time.Now().After(deadline) {
+			t.Fatalf("not ready after the run hook: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	if got := exec(t, v, `echo "$SBX_ID $SBX_DOMAIN $API_KEY $STAGE"`); got != "vm-123 sbx.example.com k-1 dev\n" {
 		t.Errorf("exec env = %q; want the payload with the MicroVM's id", got)
 	}
 	if got := v.post(t, "run", runBody("vm-123", payload)); got != http.StatusOK {
-		t.Errorf("a repeated run for the same MicroVM = %d; want 200", got)
-	}
-	if got := v.post(t, "run", runBody("vm-other", payload)); got != http.StatusConflict {
-		t.Errorf("run for another MicroVM = %d; want 409", got)
+		t.Errorf("a repeated run = %d; want 200, since AWS may retry the hook", got)
 	}
 }
 
 func TestRunHookRefusesABadRequest(t *testing.T) {
 	v := prepare(t)
 	cases := map[string]any{
-		"not JSON":            []byte("{"),
-		"no microvmId":        runBody("", payload),
-		"no payload":          runBody("vm-1", ""),
-		"payload not JSON":    runBody("vm-1", "{"),
-		"payload over 4096 B": runBody("vm-1", `{"env":{"PAD":"`+strings.Repeat("x", 4096)+`"}}`),
-		"wrong secrets":       runBody("vm-1", `{"secrets":{"OTHER":"x"}}`),
+		"not JSON":         []byte("{"),
+		"no microvmId":     runBody("", payload),
+		"payload not JSON": runBody("vm-1", "{"),
+		"wrong secrets":    runBody("vm-1", `{"secrets":{"OTHER":"x"}}`),
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {

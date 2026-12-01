@@ -11,6 +11,7 @@
 | lambda-microvm provider: AWS Lambda MicroVMs, resources it needs | [provider/lambdamicrovm/](provider/lambdamicrovm/README.md) |
 | Lambda MicroVM guest hooks: the run hook's launch config, the image build's ready hook | [provider/lambdamicrovm/guest/](provider/lambdamicrovm/guest/README.md) |
 | Shared ingress: HTTPS front, SNI passthrough, TCP-over-WebSocket bridges, wildcard certificates | [ingress/](ingress/README.md) |
+| Guest-side TCP-over-WebSocket bridge, free of the ingress's dependencies | [ingress/bridge/](ingress/bridge/README.md) |
 | Guest agent: services, seed, prepare and launch delivery, ready check, exec, logs, deploy, port bridges, its client | [agent/](agent/README.md) |
 | vercel provider: Vercel Sandbox, what to set up on Vercel | [provider/vercel/](provider/vercel/README.md) |
 | local provider: QEMU with HVF or KVM, goldens, host tools, runtime directory | [provider/local/](provider/local/README.md) |

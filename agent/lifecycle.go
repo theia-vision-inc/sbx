@@ -13,17 +13,17 @@ import (
 // ErrDelivered is Deliver's refusal of a launch config when the agent already has one.
 var ErrDelivered = errors.New("the agent already has its launch config")
 
-// Deliver gives an agent started with Prepare its launch config, restarting every service with it and re-running ready.
+// Deliver gives an agent started prepared its launch config, restarting every service with it and re-running ready.
 func (a *Agent) Deliver(launch Launch) error {
 	if err := checkSecrets(a.cfg.Spec.Secrets, launch.Secrets); err != nil {
 		return err
 	}
 	a.mu.Lock()
-	if a.launched {
+	if a.launch != nil {
 		a.mu.Unlock()
 		return ErrDelivered
 	}
-	a.launch, a.launched = launch, true
+	a.launch = &launch
 	a.ready = false
 	a.gen++
 	gen := a.gen
@@ -91,9 +91,11 @@ func (a *Agent) runSeed(marker string) bool {
 		return false
 	}
 	a.cfg.Log.Info("Seed finished", "elapsed", time.Since(started))
-	if err := os.MkdirAll(a.cfg.State, 0o755); err != nil {
-		a.cfg.Log.Warn("Seed marker not written; a cold boot of this disk seeds again", "marker", marker, "error", err)
-	} else if err := os.WriteFile(marker, nil, 0o644); err != nil {
+	err := os.MkdirAll(a.cfg.State, 0o755)
+	if err == nil {
+		err = os.WriteFile(marker, nil, 0o644)
+	}
+	if err != nil {
 		a.cfg.Log.Warn("Seed marker not written; a cold boot of this disk seeds again", "marker", marker, "error", err)
 	}
 	return true

@@ -62,14 +62,13 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	}
 	launchGiven := false
 	flags.Visit(func(f *flag.Flag) { launchGiven = launchGiven || f.Name == "launch" })
-	prepare := mount != nil && !launchGiven
 	specFile := flags.Arg(0)
 	s, err := spec.Load(specFile)
 	if err != nil {
 		return err
 	}
-	var launch agent.Launch
-	if !prepare {
+	var launch *agent.Launch
+	if mount == nil || launchGiven {
 		if launch, err = readLaunch(*launchFile); err != nil {
 			return err
 		}
@@ -85,24 +84,23 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	log := slog.New(slog.NewJSONHandler(stderr, nil))
 	slog.SetDefault(log)
 	return agent.Serve(ctx, l, agent.Config{
-		Spec:    s,
-		Launch:  launch,
-		Prepare: prepare,
-		Dir:     dir,
-		State:   *state,
-		Log:     log,
-		Hooks:   mount,
+		Spec:   s,
+		Launch: launch,
+		Dir:    dir,
+		State:  *state,
+		Log:    log,
+		Hooks:  mount,
 	})
 }
 
-func readLaunch(file string) (agent.Launch, error) {
-	var launch agent.Launch
+func readLaunch(file string) (*agent.Launch, error) {
 	raw, err := os.ReadFile(file)
 	if err != nil {
-		return launch, err
+		return nil, err
 	}
+	var launch agent.Launch
 	if err := json.Unmarshal(raw, &launch); err != nil {
-		return launch, fmt.Errorf("%s: %v", file, err)
+		return nil, fmt.Errorf("%s: %v", file, err)
 	}
-	return launch, nil
+	return &launch, nil
 }

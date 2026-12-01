@@ -41,7 +41,7 @@ func bootHandle(t *testing.T, cfg agent.Config) (*sandbox, *agent.Agent) {
 
 func prepareConfig(t *testing.T, s *spec.Spec) agent.Config {
 	t.Helper()
-	return agent.Config{Spec: s, Prepare: true, Dir: t.TempDir(), State: t.TempDir()}
+	return agent.Config{Spec: s, Dir: t.TempDir(), State: t.TempDir()}
 }
 
 func launchWith(token string) agent.Launch {
@@ -112,7 +112,7 @@ func TestPreparedGuestIsReadyWithinTwentySecondsOfItsLaunchConfig(t *testing.T) 
 			if err := a.Deliver(launchWith("")); err != nil {
 				t.Fatalf("Deliver = %v", err)
 			}
-			for !a.Ready() {
+			for ready, _ := sb.client.Ready(context.Background()); !ready; ready, _ = sb.client.Ready(context.Background()) {
 				if time.Since(started) > 20*time.Second {
 					t.Fatal("not ready within 20 s of the launch config")
 				}
@@ -141,7 +141,7 @@ func TestPreparedGuestIsReadyWithinTwentySecondsOfItsLaunchConfig(t *testing.T) 
 func TestDeliverRefusesSecretsThatDifferFromTheSpecAndASecondConfig(t *testing.T) {
 	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
 	s.Secrets = []string{"API_KEY"}
-	_, a := bootHandle(t, prepareConfig(t, s))
+	sb, a := bootHandle(t, prepareConfig(t, s))
 	eventually(t, "prepared", a.Prepared)
 
 	wrong := launchWith("")
@@ -149,8 +149,8 @@ func TestDeliverRefusesSecretsThatDifferFromTheSpecAndASecondConfig(t *testing.T
 	if err := a.Deliver(wrong); err == nil || !strings.Contains(err.Error(), "API_KEY") || !strings.Contains(err.Error(), "OTHER") {
 		t.Errorf("Deliver with the wrong secrets = %v; want an error naming API_KEY and OTHER", err)
 	}
-	if a.Ready() {
-		t.Error("Ready after a refused delivery; want the agent still waiting for its launch config")
+	if ready, err := sb.client.Ready(context.Background()); err != nil || ready {
+		t.Errorf("Ready after a refused delivery = %v, %v; want the agent still waiting for its launch config", ready, err)
 	}
 	if err := a.Deliver(launchWith("")); err != nil {
 		t.Fatalf("Deliver = %v", err)

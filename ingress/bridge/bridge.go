@@ -1,7 +1,10 @@
-package ingress
+// Package bridge is the guest side of the ingress: a TCP-over-WebSocket handler bound to one target, with no
+// dependency beyond the WebSocket library so the guest agent can mount it.
+package bridge
 
 import (
 	"crypto/subtle"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -12,8 +15,8 @@ import (
 // TokenHeader carries a bridge's token when the bridge was given one.
 const TokenHeader = "X-Sbx-Bridge-Token"
 
-// Bridge serves TCP over WebSocket at the root of its mount to target, the one address it reaches, requiring token in TokenHeader when token is set.
-func Bridge(target, token string) http.Handler {
+// Handler serves TCP over WebSocket at the root of its mount to target, the one address it reaches, requiring token in TokenHeader when token is set.
+func Handler(target, token string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if (r.URL.Path != "/" && r.URL.Path != "") || r.URL.RawQuery != "" {
 			slog.InfoContext(r.Context(), "Bridge refused a connection", "reason", "not the root path")
@@ -40,4 +43,15 @@ func Bridge(target, token string) http.Handler {
 		}
 		splice(websocket.NetConn(r.Context(), ws, websocket.MessageBinary), upstream)
 	})
+}
+
+// splice copies both ways until either side ends, then closes both.
+func splice(a, b net.Conn) {
+	done := make(chan struct{}, 2)
+	go func() { io.Copy(a, b); done <- struct{}{} }()
+	go func() { io.Copy(b, a); done <- struct{}{} }()
+	<-done
+	a.Close()
+	b.Close()
+	<-done
 }

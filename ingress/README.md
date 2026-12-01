@@ -5,10 +5,8 @@ The shared ingress, one small process for providers that lack public ports. `Run
 | File | What it does |
 | :--- | :--- |
 | `ingress.go` | `Route`, `Config` and `Run`: the HTTPS front, the SNI router that reads the ClientHello through `crypto/tls` without loading a certificate, `Dial`, which opens a route (the CLI also uses it to reach the guest agent), the splice and the idle stop. |
-| `bridge.go` | `Bridge(target, token)`, the guest-side `http.Handler` that carries one WebSocket's bytes to its one fixed TCP target, and `TokenHeader`. |
 | `certs.go` | `CertSource` and its two implementations: `FileCerts` for PEM files, such as a wildcard from a private CA, and `ACMECerts` for an ACME wildcard obtained by DNS-01 through Route 53; and `CertError`. |
 | `ingress_test.go` | A browser that trusts only the test CA reaches `web-<id>` through a bridge; device mutual TLS on 8883 passes through untouched, by bridge and by direct dial; unknown names, failed lookups, missing server names and bad endpoints close; the 10 s ClientHello deadline; idle stop, which refused connections do not hold off. |
-| `bridge_test.go` | The bridge carries bytes to its target, also when mounted under `http.StripPrefix`, ignores headers that name another one, and refuses another path, a query on the root, a wrong token and an unreachable target. |
 | `certs_test.go` | A missing PEM file is a `CertError`; the ACME source serves a fresh cache without calling the CA, ignores one cached for another domain or CA directory, keeps serving a due one while a renewal fails, renews on the first handshake past two thirds of a certificate's life and then waits before retrying, and fails with the CA's problem type when the cache is missing or expired. |
 
 ## Names and ports
@@ -17,7 +15,7 @@ An `https` spec port named `web` on sandbox `abc` is `web-abc.<domain>`, served 
 
 ## Bridges
 
-A provider without raw TCP runs `Bridge(target, token)` in the guest, one per published port, on its own listener or mounted at a path, and routes to it as `ws://` or `wss://`. The bridge answers only the root of its mount with no query (else 404): `/`, or the empty path that `http.StripPrefix` leaves when it is mounted at a route's `/tcp/<port>`. It checks `X-Sbx-Bridge-Token` in constant time when it has a token (else 403), dials its target (else 502) and only then accepts the WebSocket upgrade; it has no other handler, and no header chooses the target. A provider whose own ingress authenticates and strips its credentials, as AWS's MicroVM ingress does, starts the bridge with an empty token and puts its own headers in `Route.Header`. Neither side sends WebSocket pings, so an idle connection carries no traffic of its own.
+A `ws://` or `wss://` route reaches a guest-side bridge, which is [`ingress/bridge`](bridge/README.md): a package of its own, importing only the WebSocket library, so the guest agent links it without this package's ACME and AWS dependencies. Neither side sends WebSocket pings, so an idle connection carries no traffic of its own.
 
 ## Certificates
 

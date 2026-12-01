@@ -24,7 +24,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/theia-vision-inc/sbx/ingress"
+	"github.com/theia-vision-inc/sbx/ingress/bridge"
 	"github.com/theia-vision-inc/sbx/spec"
 )
 
@@ -51,15 +51,14 @@ type Launch struct {
 	Env        map[string]string `json:"env"`
 }
 
-// Config is what Serve runs: the spec, its launch config or Prepare, the directories, the log and any provider hooks.
+// Config is what Serve runs: the spec, its launch config (nil starts prepared), the directories, the log and any provider hooks.
 type Config struct {
-	Spec    *spec.Spec
-	Launch  Launch
-	Prepare bool
-	Dir     string
-	State   string
-	Log     *slog.Logger
-	Hooks   func(*Agent) http.Handler
+	Spec   *spec.Spec
+	Launch *Launch
+	Dir    string
+	State  string
+	Log    *slog.Logger
+	Hooks  func(*Agent) http.Handler
 }
 
 // Agent is a serving guest agent, the handle Config.Hooks receives.
@@ -73,8 +72,7 @@ type Agent struct {
 	tasks      sync.WaitGroup
 
 	mu       sync.Mutex
-	launch   Launch
-	launched bool
+	launch   *Launch
 	seeded   bool
 	prepared bool
 	ready    bool
@@ -96,9 +94,7 @@ func Serve(ctx context.Context, l net.Listener, cfg Config) error {
 		containers: map[string]*container{},
 		deploying:  make(chan struct{}, 1),
 		booted:     make(chan struct{}),
-	}
-	if !cfg.Prepare {
-		a.launch, a.launched = cfg.Launch, true
+		launch:     cfg.Launch,
 	}
 	for _, name := range slices.Sorted(maps.Keys(cfg.Spec.Services)) {
 		service := cfg.Spec.Services[name]
@@ -159,7 +155,7 @@ func validate(cfg Config) error {
 	if len(cfg.Spec.Seed) > 0 && cfg.State == "" {
 		return errors.New("a spec with a seed needs a state directory to record that the seed ran")
 	}
-	if cfg.Prepare {
+	if cfg.Launch == nil {
 		return nil
 	}
 	return checkSecrets(cfg.Spec.Secrets, cfg.Launch.Secrets)
@@ -186,7 +182,10 @@ func checkSecrets(names []string, values map[string]string) error {
 func (a *Agent) currentLaunch() Launch {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.launch
+	if a.launch == nil {
+		return Launch{}
+	}
+	return *a.launch
 }
 
 func (a *Agent) environ(service, request map[string]string) []string {
@@ -231,11 +230,11 @@ func exitCode(cmd *exec.Cmd) int {
 	return cmd.ProcessState.ExitCode()
 }
 
-// Ready reports whether the launch config has arrived and the ready check has passed since it did or since the last deploy.
-func (a *Agent) Ready() bool {
+// isReady reports whether the launch config has arrived and the ready check has passed since it did or since the last deploy.
+func (a *Agent) isReady() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.launched && a.ready
+	return a.launch != nil && a.ready
 }
 
 // Prepared reports whether the seed has run and the ready check has passed since boot.
@@ -308,7 +307,7 @@ func (a *Agent) handler() http.Handler {
 		}
 		bridged[port] = true
 		path := "/tcp/" + strconv.Itoa(port)
-		mux.Handle(path, http.StripPrefix(path, ingress.Bridge(net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), "")))
+		mux.Handle(path, http.StripPrefix(path, bridge.Handler(net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), "")))
 	}
 	if a.cfg.Hooks != nil {
 		mux.Handle("/", a.cfg.Hooks(a))
@@ -332,7 +331,7 @@ func httpError(w http.ResponseWriter, status int, message string) {
 
 func (a *Agent) healthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(health{Ready: a.Ready()})
+	_ = json.NewEncoder(w).Encode(health{Ready: a.isReady()})
 }
 
 type health struct {
