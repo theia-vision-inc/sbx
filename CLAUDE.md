@@ -13,6 +13,8 @@ sbx turns a project spec (`sbx.toml`) into a sandbox image and runs it on any su
 - `pin/`: the pin store, named image keys that CI moves and `sbx new` reads.
 - `provider/`: the provider interface and capabilities; `provider/lambdamicrovm/` runs sandboxes as AWS Lambda MicroVMs.
 - `ingress/`: the shared ingress, an HTTPS front with the wildcard certificate, SNI passthrough and TCP-over-WebSocket bridges.
+- `agent/`: the guest agent server and the client providers reach it with.
+- `cmd/sbx-agent/`: the guest agent binary.
 - `bin/verify`: the gate.
 - `docs/decisions/`: one ADR per topic.
 

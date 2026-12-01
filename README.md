@@ -39,6 +39,9 @@ Every host sits behind one provider interface: publish an image key, launch, get
 ## Ingress
 
 Where a provider lacks public ports, one small ingress process serves every sandbox: an HTTPS front on 443 with the wildcard certificate for `*.<domain>`, an SNI router that passes extra TLS ports through untouched, and TCP-over-WebSocket bridges into the guest. It stops after a set idle time with no connection open. The routing, bridges and certificate sources are in [ingress/README.md](ingress/README.md), and why in [ADR 0005](docs/decisions/0005-ingress.md).
+## The guest agent
+
+Inside every sandbox, `sbx-agent` starts the spec's services with the launch config's secrets and env injected, runs the readiness check, and serves exec, logs and deploy on port 19080, the API providers and the CLI reach through the `agent` client. `sbx deploy` sends the project files to it, and it runs the deploy hook and waits for ready again, so new code is live in seconds. The API and its rules are in [agent/README.md](agent/README.md), and why in [ADR 0006](docs/decisions/0006-guest-agent.md).
 
 ## Design defaults
 

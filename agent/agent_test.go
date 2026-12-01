@@ -1,0 +1,368 @@
+package agent_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/theia-vision-inc/sbx/agent"
+	"github.com/theia-vision-inc/sbx/spec"
+)
+
+const secret = "s3cr3t-value-7f1c9a"
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+const fakeDockerScript = `#!/bin/sh
+dir=$(dirname "$0")
+printf 'docker %s\n' "$*" >> "$dir/calls"
+case "$1" in
+run)
+	env > "$dir/env"
+	[ -z "$FAKE_DOCKER_FAIL_RUN" ] || { echo "run failed" >&2; exit 125; } ;;
+logs)
+	[ -z "$FAKE_DOCKER_FAIL_LOGS" ] || { echo "Error: No such container: sbx-db" >&2; exit 1; }
+	echo "db up"
+	echo "db warning" >&2 ;;
+esac
+`
+
+type fakeDocker struct{ dir string }
+
+func installFakeDocker(t *testing.T) *fakeDocker {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(fakeDockerScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return &fakeDocker{dir: dir}
+}
+
+func (f *fakeDocker) read(t *testing.T, name string) []string {
+	t.Helper()
+	body, err := os.ReadFile(filepath.Join(f.dir, name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSuffix(string(body), "\n"), "\n")
+}
+
+type sandbox struct {
+	client *agent.Client
+	base   string
+	dir    string
+	log    *syncBuffer
+	docker *fakeDocker
+	stop   func()
+}
+
+func config(t *testing.T, s *spec.Spec) agent.Config {
+	t.Helper()
+	return agent.Config{Spec: s, Launch: agent.Launch{ID: "abc", Domain: "sbx.example.com"}, Dir: t.TempDir()}
+}
+
+func boot(t *testing.T, cfg agent.Config) *sandbox {
+	t.Helper()
+	logs := &syncBuffer{}
+	docker := installFakeDocker(t)
+	cfg.Log = slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- agent.Serve(ctx, l, cfg) }()
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("Serve: %v", err)
+			}
+		})
+	}
+	t.Cleanup(stop)
+	headers := http.Header{}
+	if cfg.Launch.AgentToken != "" {
+		headers.Set(agent.TokenHeader, cfg.Launch.AgentToken)
+	}
+	return &sandbox{
+		client: agent.NewClient("http://"+l.Addr().String(), headers),
+		base:   "http://" + l.Addr().String(),
+		dir:    cfg.Dir,
+		log:    logs,
+		docker: docker,
+		stop:   stop,
+	}
+}
+
+func eventually(t *testing.T, what string, check func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !check() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func waitReady(t *testing.T, sb *sandbox) {
+	t.Helper()
+	eventually(t, "ready", func() bool {
+		ready, err := sb.client.Ready(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ready
+	})
+}
+
+func logLines(t *testing.T, sb *sandbox, service string) string {
+	t.Helper()
+	var out bytes.Buffer
+	if err := sb.client.Logs(context.Background(), service, false, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out.String()
+}
+
+func processSpec(services map[string]spec.Service) *spec.Spec {
+	return &spec.Spec{Name: "demo", Services: services, Ready: []string{"true"}}
+}
+
+//----//
+// TESTS FOR Serve (boot and the ready check)
+//----//
+
+func TestReadyReportsTheReadyCheck(t *testing.T) {
+	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
+	s.Ready = []string{"test", "-f", "up"}
+	cfg := config(t, s)
+	sb := boot(t, cfg)
+	ready, err := sb.client.Ready(context.Background())
+	if err != nil || ready {
+		t.Fatalf("Ready before the check passes = %v, %v; want false", ready, err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg.Dir, "up"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitReady(t, sb)
+}
+
+func TestServeRefusesLaunchSecretsThatDifferFromTheSpec(t *testing.T) {
+	s := processSpec(map[string]spec.Service{"web": {Command: []string{"true"}}})
+	s.Secrets = []string{"API_KEY", "DB_PASSWORD"}
+	cfg := config(t, s)
+	cfg.Launch.Secrets = map[string]string{"API_KEY": "x", "EXTRA": "y"}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	err = agent.Serve(context.Background(), l, cfg)
+	if err == nil || !strings.Contains(err.Error(), "DB_PASSWORD") || !strings.Contains(err.Error(), "EXTRA") {
+		t.Fatalf("Serve = %v; want an error naming DB_PASSWORD and EXTRA", err)
+	}
+}
+
+func TestProcessServiceRestartsAfterExiting(t *testing.T) {
+	sb := boot(t, config(t, processSpec(map[string]spec.Service{
+		"flaky": {Command: []string{"sh", "-c", "echo run; exit 3"}},
+	})))
+	eventually(t, "a restart", func() bool { return strings.Count(logLines(t, sb, "flaky"), "run\n") >= 2 })
+	if !strings.Contains(sb.log.String(), "exit_code=3") {
+		t.Errorf("agent log = %q; want the exit code logged", sb.log.String())
+	}
+}
+
+func TestContainerServiceRunsThroughTheDockerCLI(t *testing.T) {
+	s := processSpec(map[string]spec.Service{
+		"db": {
+			Image:   "docker.io/library/postgres@sha256:" + strings.Repeat("a", 64),
+			Env:     map[string]string{"POSTGRES_DB": "app"},
+			Volumes: []string{"/var/lib/sbx/db:/var/lib/postgresql/data"},
+		},
+	})
+	s.Secrets = []string{"API_KEY"}
+	cfg := config(t, s)
+	cfg.Launch.Secrets = map[string]string{"API_KEY": secret}
+	cfg.Launch.Env = map[string]string{"STAGE": "dev"}
+	sb := boot(t, cfg)
+	waitReady(t, sb)
+
+	calls := sb.docker.read(t, "calls")
+	if len(calls) != 2 {
+		t.Fatalf("docker calls = %v; want rm then run", calls)
+	}
+	if calls[0] != "docker rm --force sbx-db" {
+		t.Errorf("first docker call = %q", calls[0])
+	}
+	want := "docker run --detach --name sbx-db --restart unless-stopped --network host" +
+		" --env SBX_ID --env SBX_DOMAIN --env POSTGRES_DB --env STAGE --env API_KEY" +
+		" --volume /var/lib/sbx/db:/var/lib/postgresql/data docker.io/library/postgres@sha256:" + strings.Repeat("a", 64)
+	if calls[1] != want {
+		t.Errorf("docker run = %q\nwant        %q", calls[1], want)
+	}
+	env := sb.docker.read(t, "env")
+	for _, kv := range []string{"API_KEY=" + secret, "POSTGRES_DB=app", "STAGE=dev", "SBX_ID=abc", "SBX_DOMAIN=sbx.example.com"} {
+		if !slices.Contains(env, kv) {
+			t.Errorf("docker run env lacks %q", kv)
+		}
+	}
+
+	got := logLines(t, sb, "db")
+	if got != "db up\ndb warning\n" && got != "db warning\ndb up\n" {
+		t.Errorf("container logs = %q", got)
+	}
+	if last := sb.docker.read(t, "calls")[2]; last != "docker logs sbx-db" {
+		t.Errorf("docker logs call = %q", last)
+	}
+}
+
+func TestContainerThatFailsToStartLeavesTheAgentServing(t *testing.T) {
+	s := processSpec(map[string]spec.Service{"db": {Image: "img@sha256:" + strings.Repeat("b", 64)}})
+	t.Setenv("FAKE_DOCKER_FAIL_RUN", "1")
+	sb := boot(t, config(t, s))
+	waitReady(t, sb)
+	if !strings.Contains(sb.log.String(), "Container failed to start") {
+		t.Errorf("agent log = %q; want the failure logged", sb.log.String())
+	}
+}
+
+//----//
+// TESTS FOR the agent token
+//----//
+
+func TestTokenIsRequiredOnlyWhenConfigured(t *testing.T) {
+	cfg := config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}}))
+	cfg.Launch.AgentToken = "tok-123"
+	sb := boot(t, cfg)
+	waitReady(t, sb)
+	for _, header := range []string{"", "wrong"} {
+		h := http.Header{}
+		if header != "" {
+			h.Set(agent.TokenHeader, header)
+		}
+		_, err := agent.NewClient(sb.base, h).Ready(context.Background())
+		var agentErr *agent.Error
+		if !errors.As(err, &agentErr) || agentErr.Status != http.StatusForbidden {
+			t.Errorf("Ready with token %q = %v; want a 403 *agent.Error", header, err)
+		}
+	}
+
+	open := boot(t, config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})))
+	if _, err := agent.NewClient(open.base, nil).Ready(context.Background()); err != nil {
+		t.Errorf("Ready with no token configured = %v", err)
+	}
+}
+
+//----//
+// TESTS FOR exec
+//----//
+
+func TestExecStreamsOutputAndTheExitCode(t *testing.T) {
+	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
+	s.Secrets = []string{"API_KEY"}
+	cfg := config(t, s)
+	cfg.Launch.Secrets = map[string]string{"API_KEY": secret}
+	sb := boot(t, cfg)
+	var stdout, stderr bytes.Buffer
+	code, err := sb.client.Exec(context.Background(),
+		[]string{"sh", "-c", `printf '%s %s' "$API_KEY" "$GREETING"; echo oops >&2; pwd >&2; exit 7`},
+		map[string]string{"GREETING": "hi"}, &stdout, &stderr)
+	if err != nil || code != 7 {
+		t.Fatalf("Exec = %d, %v; want 7", code, err)
+	}
+	if stdout.String() != secret+" hi" {
+		t.Errorf("stdout = %q", stdout.String())
+	}
+	if stderr.String() != "oops\n"+cfg.Dir+"\n" {
+		t.Errorf("stderr = %q; want oops and the project directory", stderr.String())
+	}
+}
+
+func TestExecReportsACommandThatCannotStart(t *testing.T) {
+	sb := boot(t, config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})))
+	_, err := sb.client.Exec(context.Background(), []string{"/no/such/program"}, nil, io.Discard, io.Discard)
+	var agentErr *agent.Error
+	if !errors.As(err, &agentErr) || !strings.Contains(agentErr.Message, "/no/such/program") {
+		t.Fatalf("Exec = %v; want an *agent.Error naming the program", err)
+	}
+}
+
+//----//
+// TESTS FOR logs
+//----//
+
+func TestLogsServeAndFollowAProcessService(t *testing.T) {
+	cfg := config(t, processSpec(map[string]spec.Service{
+		"web": {Command: []string{"sh", "-c", "echo one; echo two >&2; while [ ! -f next ]; do sleep 0.05; done; echo three; exec sleep 60"}},
+	}))
+	sb := boot(t, cfg)
+	eventually(t, "two lines", func() bool { return strings.Count(logLines(t, sb, "web"), "\n") == 2 })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	followed := &syncBuffer{}
+	done := make(chan error, 1)
+	go func() { done <- sb.client.Logs(ctx, "web", true, followed) }()
+	eventually(t, "the buffered lines", func() bool { return strings.Count(followed.String(), "\n") == 2 })
+	if err := os.WriteFile(filepath.Join(cfg.Dir, "next"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the followed line", func() bool { return strings.HasSuffix(followed.String(), "three\n") })
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Errorf("Logs after cancel = %v; want context.Canceled", err)
+	}
+}
+
+func TestLogsOfAnUnknownServiceIs404(t *testing.T) {
+	sb := boot(t, config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})))
+	err := sb.client.Logs(context.Background(), "nope", false, io.Discard)
+	var agentErr *agent.Error
+	if !errors.As(err, &agentErr) || agentErr.Status != http.StatusNotFound {
+		t.Fatalf("Logs = %v; want a 404 *agent.Error", err)
+	}
+}
+
+func TestLogsOfAContainerDockerCannotReadCarryDockersReason(t *testing.T) {
+	t.Setenv("FAKE_DOCKER_FAIL_LOGS", "1")
+	sb := boot(t, config(t, processSpec(map[string]spec.Service{"db": {Image: "img@sha256:" + strings.Repeat("d", 64)}})))
+	if got := logLines(t, sb, "db"); !strings.Contains(got, "No such container") {
+		t.Fatalf("Logs = %q; want docker's reason", got)
+	}
+}
