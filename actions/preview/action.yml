@@ -1,4 +1,4 @@
-# Builds the sbx CLI from this action's own commit, then runs preview.sh for the triggering event.
+# Builds the sbx CLI and the linux guest agents from this action's own commit, then runs preview.sh for the event.
 name: sbx preview
 description: Publish the project's pin on push, and give each pull request a sandbox and a comment with its URLs, removed on close.
 
@@ -22,10 +22,10 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/setup-go@v5
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version-file: ${{ github.action_path }}/../../go.mod
-        cache-dependency-path: ${{ github.action_path }}/../../go.sum
+        cache: false
 
     - name: build sbx
       shell: bash
@@ -33,6 +33,9 @@ runs:
       run: |
         go build -o "$RUNNER_TEMP/sbx-bin/sbx" ./cmd/sbx
         echo "$RUNNER_TEMP/sbx-bin" >>"$GITHUB_PATH"
+        for arch in arm64 amd64; do
+          CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -o "$RUNNER_TEMP/sbx-agent/sbx-agent-linux-$arch" ./cmd/sbx-agent
+        done
 
     - name: sbx preview
       shell: bash
