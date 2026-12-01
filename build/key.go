@@ -16,10 +16,7 @@ import (
 	"github.com/theia-vision-inc/sbx/spec"
 )
 
-const keyFormat = 1
-
 type keyInputs struct {
-	Format       int           `json:"format"`
 	Dockerfile   string        `json:"dockerfile"`
 	Devcontainer string        `json:"devcontainer"`
 	Recipe       string        `json:"recipe"`
@@ -63,7 +60,6 @@ func imageKey(dir string, s *spec.Spec) (ImageKey, error) {
 	slices.Sort(pinned)
 	hash := sha256.New()
 	err = json.NewEncoder(hash).Encode(keyInputs{
-		Format:       keyFormat,
 		Dockerfile:   s.Image.Dockerfile,
 		Devcontainer: s.Image.Devcontainer,
 		Recipe:       recipeDigest,

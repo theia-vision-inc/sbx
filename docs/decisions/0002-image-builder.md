@@ -8,12 +8,12 @@ A sandbox image has to build fast and be shared across laptops and CI. The same 
 
 [`build`](../../build/README.md) computes an image key from the inputs, checks a registry for the image under that key, and builds only what is missing.
 
-- **The key is a sha256 of the canonical inputs.** It covers a key format version, the image section's paths, the Dockerfile or devcontainer.json content, the sorted pinned refs (`image.pull` and service images), and every regular file and symlink in the build context by path, file type, permission bits and content. Map and list order never reaches it.
+- **The key is a sha256 of the canonical inputs.** It covers the image section's paths, the Dockerfile or devcontainer.json content, the sorted pinned refs (`image.pull` and service images), and every regular file and symlink in the build context by path, file type, permission bits and content. Map and list order never reaches it.
 - **The build context is the project directory**, the directory of `sbx.toml`, passed to `Build` as a parameter; the spec stays a description of the file. Files outside it, and files `.dockerignore` excludes, don't change the key. The ignore file is matched with `moby/patternmatcher`, and `<Dockerfile>.dockerignore` wins over the root one, so the key ignores exactly what the build ignores.
 - **The key is the same on every architecture; the artifact is per architecture.** The image lives at `<repo>:<key>-<arch>`. `Build` takes the architectures explicitly and never builds one it wasn't asked for, so a provider on a new architecture builds it once and later switches hit.
 - **A cache hit is one registry HEAD.** If `<repo>:<key>-<arch>` exists, that architecture is skipped entirely; a 404 is a miss, and any other registry failure is a `RegistryError`. Registry access goes through `go-containerregistry` with the Docker credential keychain, the same credentials the build pushes with.
 - **A miss shells out to the established front end.** A Dockerfile spec runs `docker buildx build --platform linux/<arch> --push`; a devcontainer spec runs `devcontainer build --platform linux/<arch> --push`. Both read and write BuildKit's layer cache, in the registry at `<repo>:cache-<arch>` by default or in S3 when configured, with `mode=max`, so a code-only change reruns only the steps after the changed `COPY`.
-- **The CLI is a seam.** `Build` runs commands through a `CLI` function; `Exec` is the real one, and it turns any failure into a `CLIError` that keeps the exit code, the last 4 KiB of stderr and the cause. The build's own output streams to stderr, leaving stdout for the caller's JSON.
+- **The CLI is a seam.** `Build` runs commands through a `CLI` function; `Exec` is the real one, and it turns any failure into a `CLIError` that names the command and keeps the cause. The build's own output streams to stderr, leaving stdout for the caller's JSON.
 
 ## Consequences
 

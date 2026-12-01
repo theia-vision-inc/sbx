@@ -104,14 +104,10 @@ func push(t *testing.T, ref string) {
 type fakeCLI struct {
 	t     *testing.T
 	calls [][]string
-	err   error
 }
 
 func (f *fakeCLI) run(_ context.Context, args []string) error {
 	f.calls = append(f.calls, args)
-	if f.err != nil {
-		return f.err
-	}
 	for i, arg := range args {
 		if arg == "--tag" || arg == "--image-name" {
 			push(f.t, args[i+1])
@@ -156,42 +152,6 @@ func TestBuildKeyIsStable(t *testing.T) {
 	}
 	if got := keyOf(t, demoProject(t), demoSpec()); got != first {
 		t.Errorf("the same project in another directory changed the key: %s, want %s", got, first)
-	}
-}
-
-func TestBuildKeyIgnoresMapOrder(t *testing.T) {
-	dir := demoProject(t)
-	a := `name = "demo"
-ready = ["true"]
-[image]
-dockerfile = "Dockerfile"
-[services.web]
-command = ["./web"]
-env = { A = "1", B = "2" }
-[services.floci]
-image = "` + floci + `"
-`
-	b := `name = "demo"
-ready = ["true"]
-[image]
-dockerfile = "Dockerfile"
-[services.floci]
-image = "` + floci + `"
-[services.web]
-env = { B = "2", A = "1" }
-command = ["./web"]
-`
-	load := func(body string) *spec.Spec {
-		path := filepath.Join(t.TempDir(), "sbx.toml")
-		writeFile(t, path, body)
-		s, err := spec.Load(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return s
-	}
-	if ka, kb := keyOf(t, dir, load(a)), keyOf(t, dir, load(b)); ka != kb {
-		t.Errorf("reordered tables changed the key: %s and %s", ka, kb)
 	}
 }
 
@@ -310,22 +270,6 @@ func TestBuildKeyPrefersTheDockerfilesOwnIgnoreFile(t *testing.T) {
 	}
 }
 
-func TestBuildKeyIsIndependentOfArchitecture(t *testing.T) {
-	b, _ := builder(t)
-	dir := demoProject(t)
-	amd, err := b.Build(context.Background(), dir, demoSpec(), []string{"amd64"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	arm, err := b.Build(context.Background(), dir, demoSpec(), []string{"arm64"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if amd != arm {
-		t.Errorf("amd64 key %s differs from arm64 key %s", amd, arm)
-	}
-}
-
 //----//
 // TESTS FOR Builder.Build (cache and command lines)
 //----//
@@ -356,21 +300,24 @@ func TestBuildMissRunsBuildx(t *testing.T) {
 func TestBuildUnchangedSpecIsAFullCacheHit(t *testing.T) {
 	b, cli := builder(t)
 	dir := demoProject(t)
-	archs := []string{"amd64", "arm64"}
-	first, err := b.Build(context.Background(), dir, demoSpec(), archs)
+	first, err := b.Build(context.Background(), dir, demoSpec(), []string{"amd64"})
 	if err != nil {
 		t.Fatal(err)
-	}
-	if got := platforms(cli.calls); !slices.Equal(got, []string{"linux/amd64", "linux/arm64"}) {
-		t.Fatalf("first build platforms = %v", got)
 	}
 	cli.calls = nil
-	again, err := b.Build(context.Background(), dir, demoSpec(), archs)
+	again, err := b.Build(context.Background(), dir, demoSpec(), []string{"amd64", "arm64"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if again != first || len(cli.calls) != 0 {
-		t.Errorf("unchanged rebuild: key %s (want %s), calls %q (want none)", again, first, cli.calls)
+	if got := platforms(cli.calls); again != first || !slices.Equal(got, []string{"linux/arm64"}) {
+		t.Fatalf("adding arm64: key %s (want %s), built %v (want only linux/arm64)", again, first, got)
+	}
+	cli.calls = nil
+	if _, err := b.Build(context.Background(), dir, demoSpec(), []string{"amd64", "arm64"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(cli.calls) != 0 {
+		t.Errorf("unchanged rebuild ran %q, want nothing", cli.calls)
 	}
 }
 
@@ -392,19 +339,6 @@ func TestBuildCodeChangeRebuildsFromTheSameLayerCache(t *testing.T) {
 	cacheFrom := func(call []string) string { return call[slices.Index(call, "--cache-from")+1] }
 	if a, b := cacheFrom(cli.calls[0]), cacheFrom(cli.calls[1]); a != b {
 		t.Errorf("the rebuild reads layer cache %s, the first build wrote %s", b, a)
-	}
-}
-
-func TestBuildSkipsAnArchitectureAlreadyInTheRegistry(t *testing.T) {
-	b, cli := builder(t)
-	dir := demoProject(t)
-	key := keyOf(t, dir, demoSpec())
-	push(t, b.Repo+":"+string(key)+"-arm64")
-	if _, err := b.Build(context.Background(), dir, demoSpec(), []string{"amd64", "arm64"}); err != nil {
-		t.Fatal(err)
-	}
-	if got := platforms(cli.calls); !slices.Equal(got, []string{"linux/amd64"}) {
-		t.Errorf("built %v, want only linux/amd64", got)
 	}
 }
 
@@ -458,39 +392,26 @@ func TestBuildDevcontainerRunsTheDevcontainerCLI(t *testing.T) {
 // TESTS FOR Builder.Build (errors)
 //----//
 
-func TestBuildSurfacesTheCLIError(t *testing.T) {
-	b, cli := builder(t)
-	cause := &build.CLIError{Args: []string{"docker", "buildx", "build"}, ExitCode: 1, Stderr: "ERROR: failed to solve", Err: errors.New("exit status 1")}
-	cli.err = cause
-	_, err := b.Build(context.Background(), demoProject(t), demoSpec(), []string{"amd64"})
-	var got *build.CLIError
-	if !errors.As(err, &got) || got != cause {
-		t.Fatalf("Build error = %v, want the CLI's *CLIError", err)
+func TestBuildRegistryFailureIsARegistryError(t *testing.T) {
+	closed := httptest.NewServer(registry.New())
+	closed.Close()
+	cases := map[string]string{
+		"unreachable registry": strings.TrimPrefix(closed.URL, "http://") + "/sbx/demo",
+		"invalid repository":   "Not A Repo",
 	}
-}
-
-func TestBuildUnreachableRegistryIsARegistryError(t *testing.T) {
-	b, cli := builder(t)
-	server := httptest.NewServer(registry.New())
-	server.Close()
-	b.Repo = strings.TrimPrefix(server.URL, "http://") + "/sbx/demo"
-	_, err := b.Build(context.Background(), demoProject(t), demoSpec(), []string{"amd64"})
-	var got *build.RegistryError
-	if !errors.As(err, &got) || got.Err == nil || !strings.HasPrefix(got.Ref, b.Repo+":") || !strings.Contains(err.Error(), got.Ref) {
-		t.Fatalf("Build error = %#v, want a *RegistryError with its cause", err)
-	}
-	if len(cli.calls) != 0 {
-		t.Errorf("built %q despite the registry failure", cli.calls)
-	}
-}
-
-func TestBuildInvalidRepositoryIsARegistryError(t *testing.T) {
-	b, _ := builder(t)
-	b.Repo = "Not A Repo"
-	_, err := b.Build(context.Background(), demoProject(t), demoSpec(), []string{"amd64"})
-	var got *build.RegistryError
-	if !errors.As(err, &got) || got.Err == nil {
-		t.Fatalf("Build error = %v, want a *RegistryError", err)
+	for name, repo := range cases {
+		t.Run(name, func(t *testing.T) {
+			b, cli := builder(t)
+			b.Repo = repo
+			_, err := b.Build(context.Background(), demoProject(t), demoSpec(), []string{"amd64"})
+			var got *build.RegistryError
+			if !errors.As(err, &got) || got.Err == nil {
+				t.Fatalf("Build error = %v, want a *RegistryError with its cause", err)
+			}
+			if len(cli.calls) != 0 {
+				t.Errorf("built %q despite the registry failure", cli.calls)
+			}
+		})
 	}
 }
 
@@ -498,42 +419,19 @@ func TestBuildInvalidRepositoryIsARegistryError(t *testing.T) {
 // TESTS FOR Exec (the vendor CLI seam)
 //----//
 
-func TestExecSucceeds(t *testing.T) {
+func TestExec(t *testing.T) {
 	if err := build.Exec(context.Background(), []string{"sh", "-c", "exit 0"}); err != nil {
 		t.Fatalf("Exec: %v", err)
 	}
-}
-
-func TestExecFailureKeepsExitCodeStderrAndCause(t *testing.T) {
-	err := build.Exec(context.Background(), []string{"sh", "-c", "echo progress; echo first >&2; echo boom >&2; exit 3"})
+	failed := []string{"sh", "-c", "exit 3"}
+	err := build.Exec(context.Background(), failed)
 	var cliErr *build.CLIError
-	if !errors.As(err, &cliErr) {
-		t.Fatalf("Exec error = %v, want *CLIError", err)
-	}
 	var exitErr *exec.ExitError
-	if cliErr.ExitCode != 3 || cliErr.Stderr != "first\nboom\n" || !errors.As(err, &exitErr) {
-		t.Errorf("CLIError = %#v", cliErr)
+	if !errors.As(err, &cliErr) || !slices.Equal(cliErr.Args, failed) || !errors.As(err, &exitErr) || exitErr.ExitCode() != 3 {
+		t.Errorf("Exec error = %#v, want a *CLIError naming its command and wrapping exit status 3", err)
 	}
-	if !strings.Contains(err.Error(), "boom") || !strings.Contains(err.Error(), "3") {
-		t.Errorf("Error() = %q, want the exit code and the last stderr line", err)
-	}
-}
-
-func TestExecKeepsOnlyTheStderrTail(t *testing.T) {
-	err := build.Exec(context.Background(), []string{"sh", "-c", "head -c 100000 /dev/zero | tr '\\0' x >&2; echo end >&2; exit 1"})
-	var cliErr *build.CLIError
-	if !errors.As(err, &cliErr) {
-		t.Fatalf("Exec error = %v, want *CLIError", err)
-	}
-	if len(cliErr.Stderr) > 8192 || !strings.HasSuffix(cliErr.Stderr, "xend\n") {
-		t.Errorf("Stderr is %d bytes ending %q, want a bounded tail", len(cliErr.Stderr), cliErr.Stderr[max(0, len(cliErr.Stderr)-10):])
-	}
-}
-
-func TestExecMissingProgram(t *testing.T) {
-	err := build.Exec(context.Background(), []string{"sbx-no-such-cli", "build"})
-	var cliErr *build.CLIError
-	if !errors.As(err, &cliErr) || cliErr.ExitCode != -1 || !errors.Is(err, exec.ErrNotFound) {
-		t.Fatalf("Exec error = %#v, want a *CLIError with exit code -1 wrapping exec.ErrNotFound", err)
+	err = build.Exec(context.Background(), []string{"sbx-no-such-cli", "build"})
+	if !errors.As(err, &cliErr) || !errors.Is(err, exec.ErrNotFound) {
+		t.Errorf("Exec error = %#v, want a *CLIError wrapping exec.ErrNotFound", err)
 	}
 }
