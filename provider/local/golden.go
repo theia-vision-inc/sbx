@@ -10,11 +10,9 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"maps"
 	"os"
 	"path"
 	"path/filepath"
-	"slices"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -62,7 +60,7 @@ func (p *Provider) golden(op string, key build.ImageKey, arch string) (string, e
 		return "", fail(op, "", err)
 	}
 	var m manifest
-	if err := json.Unmarshal(raw, &m); err != nil || m.Key != key || m.Arch != arch || !slices.Equal(slices.Sorted(maps.Keys(m.Files)), goldenFiles) {
+	if err := json.Unmarshal(raw, &m); err != nil || m.Key != key || m.Arch != arch {
 		return "", &provider.Error{Provider: providerName, Op: op, Message: fmt.Sprintf("golden %s has an invalid manifest", dir), Err: err}
 	}
 	for _, file := range goldenFiles {

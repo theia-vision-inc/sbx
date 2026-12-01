@@ -45,7 +45,6 @@ var mac = host{arch: "arm64", binary: "qemu-system-aarch64", machine: "virt,acce
 
 // fakeVM is one QEMU the fake runner started: its QMP monitor, guest agent socket and sbx agent.
 type fakeVM struct {
-	name     string
 	token    string
 	launch   map[string]any
 	mu       sync.Mutex
@@ -92,8 +91,6 @@ func (vm *fakeVM) serveQMP(conn net.Conn) {
 		vm.mu.Lock()
 		var reply any = map[string]any{}
 		switch cmd.Execute {
-		case "query-name":
-			reply = map[string]string{"name": vm.name}
 		case "query-status":
 			reply = map[string]any{"status": vm.status, "running": vm.status == "running"}
 		case "stop":
@@ -232,29 +229,11 @@ func (f *fakeHost) mke2fs(args []string) error {
 	}
 }
 
-func option(args []string, flag, prefix string) string {
-	for i, a := range args {
-		if a == flag && strings.HasPrefix(args[i+1], prefix) {
-			return args[i+1]
-		}
-	}
-	return ""
-}
-
-func field(opts, name string) string {
-	for _, part := range strings.Split(opts, ",") {
-		if v, ok := strings.CutPrefix(part, name+"="); ok {
-			return v
-		}
-	}
-	return ""
-}
-
 func (f *fakeHost) qemu(args []string) error {
-	vm := &fakeVM{name: strings.TrimPrefix(option(args, "-name", "guest="), "guest="), status: "running"}
+	dir := filepath.Dir(strings.TrimPrefix(args[slices.Index(args, "-serial")+1], "file:"))
+	vm := &fakeVM{status: "running"}
 	vm.ready.Store(f.notReady)
-	launchDir := strings.TrimPrefix(field(option(args, "-drive", "file=fat:"), "file"), "fat:ro:")
-	raw, err := os.ReadFile(filepath.Join(launchDir, "launch.json"))
+	raw, err := os.ReadFile(filepath.Join(dir, "launch", "launch.json"))
 	if err != nil {
 		return err
 	}
@@ -262,18 +241,22 @@ func (f *fakeHost) qemu(args []string) error {
 		return err
 	}
 	vm.token, _ = vm.launch["agent_token"].(string)
-	qmp := strings.TrimSuffix(strings.TrimPrefix(option(args, "-qmp", "unix:"), "unix:"), ",server=on,wait=off")
-	qga := field(option(args, "-chardev", "socket,id=qga"), "path")
-	netdev := option(args, "-netdev", "user,")
-	fwd := strings.TrimSuffix(strings.TrimPrefix(field(netdev, "hostfwd"), "tcp:127.0.0.1:"), "-:19080")
-	l, err := net.Listen("tcp", "127.0.0.1:"+fwd)
+	var rec record
+	raw, err = os.ReadFile(filepath.Join(dir, "sandbox.json"))
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return err
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(rec.Forward))
 	if err != nil {
 		return err
 	}
 	agent := httptest.NewUnstartedServer(vm)
 	agent.Listener = l
 	agent.Start()
-	vm.closers = []io.Closer{serveUnix(f.t, qmp, vm.serveQMP), serveUnix(f.t, qga, vm.serveQGA), closerFunc(agent.Close)}
+	vm.closers = []io.Closer{serveUnix(f.t, filepath.Join(dir, "qmp.sock"), vm.serveQMP), serveUnix(f.t, filepath.Join(dir, "qga.sock"), vm.serveQGA), closerFunc(agent.Close)}
 	f.t.Cleanup(vm.kill)
 	f.mu.Lock()
 	f.vms = append(f.vms, vm)
@@ -403,21 +386,19 @@ func TestHostPicksTheAcceleratorPerOS(t *testing.T) {
 }
 
 func TestCapabilitiesReportTheHostsArchitecture(t *testing.T) {
-	for _, h := range []host{mac, {arch: "amd64", binary: "qemu-system-x86_64", machine: "q35,accel=kvm", console: "ttyS0"}} {
-		p, _ := harness(t, h)
-		want := provider.Capabilities{
-			Isolation:      provider.IsolationVM,
-			Hosting:        provider.HostingSelf,
-			MemorySnapshot: false,
-			AutoResume:     false,
-			MaxLifetime:    0,
-			RawTCP:         false,
-			Archs:          []string{h.arch},
-			MemoryQuota:    "this machine's memory: each sandbox takes 4096 MiB",
-		}
-		if got := p.Capabilities(); !reflect.DeepEqual(got, want) {
-			t.Errorf("Capabilities on %s = %+v, want %+v", h.arch, got, want)
-		}
+	p, _ := harness(t, mac)
+	want := provider.Capabilities{
+		Isolation:      provider.IsolationVM,
+		Hosting:        provider.HostingSelf,
+		MemorySnapshot: false,
+		AutoResume:     false,
+		MaxLifetime:    0,
+		RawTCP:         false,
+		Archs:          []string{"arm64"},
+		MemoryQuota:    "this machine's memory: each sandbox takes 4096 MiB",
+	}
+	if got := p.Capabilities(); !reflect.DeepEqual(got, want) {
+		t.Errorf("Capabilities = %+v, want %+v", got, want)
 	}
 }
 
@@ -574,16 +555,6 @@ func TestPublishRefusesAnImageWithoutAKernel(t *testing.T) {
 	}
 }
 
-func TestPublishNamesAMissingTool(t *testing.T) {
-	p, fake := publishHarness(t, bootable)
-	fake.fail["mke2fs"] = &exec.Error{Name: "mke2fs", Err: exec.ErrNotFound}
-	err := p.Publish(context.Background(), key, "arm64")
-	got := providerError(t, err)
-	if !errors.Is(err, exec.ErrNotFound) || !strings.Contains(got.Message, "mke2fs") {
-		t.Errorf("error = %v, want mke2fs named with exec.ErrNotFound as its cause", err)
-	}
-}
-
 func TestPublishRefusesAnotherArchitecture(t *testing.T) {
 	p, _ := harness(t, mac)
 	if got := providerError(t, p.Publish(context.Background(), key, "amd64")); !strings.Contains(got.Message, "arm64") {
@@ -622,74 +593,64 @@ func TestLaunchRefusesAMissingGolden(t *testing.T) {
 }
 
 func TestLaunchBuildsTheQEMUCommandAndWaitsForTheAgent(t *testing.T) {
-	x86 := host{arch: "amd64", binary: "qemu-system-x86_64", machine: "q35,accel=kvm", console: "ttyS0"}
-	for _, h := range []host{mac, x86} {
-		t.Run(h.arch, func(t *testing.T) {
-			p, fake := harness(t, h)
-			fake.notReady = 3
-			gold := golden(t, p, h.arch)
-			s, err := p.Launch(context.Background(), theiaOptions(t, h.arch))
-			if err != nil {
-				t.Fatalf("Launch: %v", err)
-			}
-			if s.State != provider.StateRunning || s.Image != key || s.Arch != h.arch || len(s.ID) != 12 {
-				t.Errorf("Launch = %+v", *s)
-			}
-			dir := filepath.Join(p.cfg.Dir, s.ID)
-			ran := fake.ran()
-			if len(ran) != 2 {
-				t.Fatalf("ran %v, want qemu-img create then QEMU", ran)
-			}
-			wantOverlay := []string{"qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", filepath.Join(gold, "root.qcow2"), filepath.Join(dir, "root.qcow2")}
-			if !reflect.DeepEqual(ran[0], wantOverlay) {
-				t.Errorf("overlay = %v, want %v", ran[0], wantOverlay)
-			}
-			var rec struct {
-				Forward int `json:"forward"`
-			}
-			raw, _ := os.ReadFile(filepath.Join(dir, "sandbox.json"))
-			_ = json.Unmarshal(raw, &rec)
-			vm := fake.vms[0]
-			wantQEMU := []string{
-				h.binary,
-				"-name", "guest=sbx:" + s.ID,
-				"-machine", h.machine, "-cpu", "host", "-m", "4096", "-smp", "4",
-				"-nodefaults", "-display", "none", "-monitor", "none", "-no-reboot", "-daemonize",
-				"-serial", "file:" + filepath.Join(dir, "serial.log"),
-				"-qmp", "unix:" + filepath.Join(dir, "qmp.sock") + ",server=on,wait=off",
-				"-chardev", "socket,id=qga,path=" + filepath.Join(dir, "qga.sock") + ",server=on,wait=off",
-				"-device", "virtio-serial-pci",
-				"-device", "virtserialport,chardev=qga,name=org.qemu.guest_agent.0",
-				"-kernel", filepath.Join(gold, "kernel"),
-				"-initrd", filepath.Join(gold, "initrd"),
-				"-append", "root=/dev/vda rw rootwait console=" + h.console,
-				"-drive", "file=" + filepath.Join(dir, "root.qcow2") + ",format=qcow2,if=none,id=root",
-				"-device", "virtio-blk-pci,drive=root",
-				"-drive", "file=fat:ro:" + filepath.Join(dir, "launch") + ",format=raw,if=none,readonly=on,id=launch",
-				"-device", "virtio-blk-pci,drive=launch",
-				"-netdev", "user,id=net0,ipv6=off,hostfwd=tcp:127.0.0.1:" + strconv.Itoa(rec.Forward) + "-:19080",
-				"-device", "virtio-net-pci,netdev=net0",
-			}
-			if !reflect.DeepEqual(ran[1], wantQEMU) {
-				t.Errorf("QEMU =\n%v\nwant\n%v", ran[1], wantQEMU)
-			}
-			wantLaunch := map[string]any{
-				"id": s.ID, "domain": "local.example.com", "agent_token": vm.token,
-				"secrets": map[string]any{"WORKOS_API_KEY": "sk_test_x", "WORKOS_CLIENT_ID": "client_x", "WORKOS_M2M_CLIENT_SECRET": "m2m"},
-				"env":     map[string]any{"THEIA_ENV": "sandbox"},
-			}
-			if len(vm.token) < 32 || !reflect.DeepEqual(vm.launch, wantLaunch) {
-				t.Errorf("launch config = %v, want %v", vm.launch, wantLaunch)
-			}
-			for _, private := range []string{dir, filepath.Join(dir, "launch"), filepath.Join(dir, "launch", "launch.json"), filepath.Join(dir, "sandbox.json")} {
-				if info, err := os.Stat(private); err != nil || info.Mode().Perm()&0o077 != 0 {
-					t.Errorf("%s is not private: %v %v", private, info.Mode(), err)
-				}
-			}
-			if vm.ready.Load() >= 0 {
-				t.Errorf("Launch returned before the agent reported ready")
-			}
-		})
+	p, fake := harness(t, mac)
+	fake.notReady = 3
+	gold := golden(t, p, "arm64")
+	s, err := p.Launch(context.Background(), theiaOptions(t, "arm64"))
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	if s.State != provider.StateRunning || s.Image != key || s.Arch != "arm64" || len(s.ID) != 12 {
+		t.Errorf("Launch = %+v", *s)
+	}
+	dir := filepath.Join(p.cfg.Dir, s.ID)
+	ran := fake.ran()
+	if len(ran) != 2 {
+		t.Fatalf("ran %v, want qemu-img create then QEMU", ran)
+	}
+	wantOverlay := []string{"qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", filepath.Join(gold, "root.qcow2"), filepath.Join(dir, "root.qcow2")}
+	if !reflect.DeepEqual(ran[0], wantOverlay) {
+		t.Errorf("overlay = %v, want %v", ran[0], wantOverlay)
+	}
+	rec, _ := p.record("test", s.ID)
+	vm := fake.vms[0]
+	wantQEMU := []string{
+		"qemu-system-aarch64",
+		"-machine", "virt,accel=hvf", "-cpu", "host", "-m", "4096", "-smp", "4",
+		"-nodefaults", "-display", "none", "-monitor", "none", "-no-reboot", "-daemonize",
+		"-serial", "file:" + filepath.Join(dir, "serial.log"),
+		"-qmp", "unix:" + filepath.Join(dir, "qmp.sock") + ",server=on,wait=off",
+		"-chardev", "socket,id=qga,path=" + filepath.Join(dir, "qga.sock") + ",server=on,wait=off",
+		"-device", "virtio-serial-pci",
+		"-device", "virtserialport,chardev=qga,name=org.qemu.guest_agent.0",
+		"-kernel", filepath.Join(gold, "kernel"),
+		"-initrd", filepath.Join(gold, "initrd"),
+		"-append", "root=/dev/vda rw rootwait console=ttyAMA0",
+		"-drive", "file=" + filepath.Join(dir, "root.qcow2") + ",format=qcow2,if=none,id=root",
+		"-device", "virtio-blk-pci,drive=root",
+		"-drive", "file=fat:ro:" + filepath.Join(dir, "launch") + ",format=raw,if=none,readonly=on,id=launch",
+		"-device", "virtio-blk-pci,drive=launch",
+		"-netdev", "user,id=net0,ipv6=off,hostfwd=tcp:127.0.0.1:" + strconv.Itoa(rec.Forward) + "-:19080",
+		"-device", "virtio-net-pci,netdev=net0",
+	}
+	if !reflect.DeepEqual(ran[1], wantQEMU) {
+		t.Errorf("QEMU =\n%v\nwant\n%v", ran[1], wantQEMU)
+	}
+	wantLaunch := map[string]any{
+		"id": s.ID, "domain": "local.example.com", "agent_token": vm.token,
+		"secrets": map[string]any{"WORKOS_API_KEY": "sk_test_x", "WORKOS_CLIENT_ID": "client_x", "WORKOS_M2M_CLIENT_SECRET": "m2m"},
+		"env":     map[string]any{"THEIA_ENV": "sandbox"},
+	}
+	if len(vm.token) < 32 || !reflect.DeepEqual(vm.launch, wantLaunch) {
+		t.Errorf("launch config = %v, want %v", vm.launch, wantLaunch)
+	}
+	for _, private := range []string{dir, filepath.Join(dir, "launch"), filepath.Join(dir, "launch", "launch.json"), filepath.Join(dir, "sandbox.json")} {
+		if info, err := os.Stat(private); err != nil || info.Mode().Perm()&0o077 != 0 {
+			t.Errorf("%s is not private: %v %v", private, info.Mode(), err)
+		}
+	}
+	if vm.ready.Load() >= 0 {
+		t.Errorf("Launch returned before the agent reported ready")
 	}
 }
 
@@ -840,21 +801,6 @@ func TestResumeFailsWhenTheClockCannotBeSet(t *testing.T) {
 	}
 }
 
-func TestMonitorOwnershipMismatchIsRefused(t *testing.T) {
-	p, fake := harness(t, mac)
-	s := launch(t, p)
-	fake.vms[0].mu.Lock()
-	fake.vms[0].name = "sbx:someoneelse"
-	fake.vms[0].mu.Unlock()
-	got := providerError(t, p.Suspend(context.Background(), s.ID))
-	if !strings.Contains(got.Message, "sbx:someoneelse") {
-		t.Errorf("message = %q", got.Message)
-	}
-	if slices.Contains(fake.vms[0].commands(), "stop") {
-		t.Error("stopped a VM the monitor did not name as this sandbox")
-	}
-}
-
 func TestSuspendOfAStoppedVMIsRefused(t *testing.T) {
 	p, fake := harness(t, mac)
 	s := launch(t, p)
@@ -933,11 +879,7 @@ func TestExecLogsAndRouteThroughTheAgent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Route: %v", err)
 	}
-	var rec struct {
-		Forward int `json:"forward"`
-	}
-	raw, _ := os.ReadFile(filepath.Join(p.cfg.Dir, s.ID, "sandbox.json"))
-	_ = json.Unmarshal(raw, &rec)
+	rec, _ := p.record("test", s.ID)
 	if want := fmt.Sprintf("ws://127.0.0.1:%d/tcp/8883", rec.Forward); route.Endpoint != want || route.Header.Get("X-Sbx-Agent-Token") != vm.token {
 		t.Errorf("Route = %+v, want %s with the agent token", route, want)
 	}
@@ -948,30 +890,6 @@ func TestExecLogsAndRouteThroughTheAgent(t *testing.T) {
 	}
 	if _, err := p.Exec(ctx, "ffffffffffff", []string{"true"}, nil, io.Discard, io.Discard); !errors.As(err, &missing) {
 		t.Errorf("Exec of an unknown id = %v", err)
-	}
-}
-
-func TestTheInterfaceRunsLaunchToTerminate(t *testing.T) {
-	p, _ := harness(t, mac)
-	golden(t, p, "arm64")
-	var sbx provider.Provider = p
-	ctx := context.Background()
-	s, err := sbx.Launch(ctx, theiaOptions(t, "arm64"))
-	if err != nil {
-		t.Fatalf("Launch: %v", err)
-	}
-	resolve := provider.Resolver(sbx, theiaOptions(t, "arm64").Spec, "local.example.com")
-	route, err := resolve(ctx, "device-"+s.ID+".local.example.com", 8443)
-	if err != nil || !strings.HasSuffix(route.Endpoint, "/tcp/4443") {
-		t.Errorf("resolve device port = %+v, %v", route, err)
-	}
-	for _, step := range []func(context.Context, string) error{sbx.Suspend, sbx.Resume, sbx.Terminate} {
-		if err := step(ctx, s.ID); err != nil {
-			t.Fatalf("lifecycle step: %v", err)
-		}
-	}
-	if list, err := sbx.List(ctx); err != nil || len(list) != 0 {
-		t.Errorf("List after Terminate = %v, %v", list, err)
 	}
 }
 

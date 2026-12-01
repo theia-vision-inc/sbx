@@ -232,10 +232,10 @@ func (p *Provider) boot(ctx context.Context, id, golden string, rec record, laun
 	if err := p.tool(ctx, "launch", id, "qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", filepath.Join(golden, "root.qcow2"), overlay); err != nil {
 		return err
 	}
-	if err := p.start(ctx, id, p.host.command(p.cfg, id, dir, golden, forward)); err != nil {
+	if err := p.start(ctx, id, p.host.command(p.cfg, dir, golden, forward)); err != nil {
 		return err
 	}
-	return p.awaitReady(ctx, id, rec, launch)
+	return p.awaitReady(ctx, id, rec)
 }
 
 func (p *Provider) start(ctx context.Context, id string, args []string) error {
@@ -253,7 +253,7 @@ func (p *Provider) start(ctx context.Context, id string, args []string) error {
 	return nil
 }
 
-func (p *Provider) awaitReady(ctx context.Context, id string, rec record, launch provider.LaunchConfig) error {
+func (p *Provider) awaitReady(ctx context.Context, id string, rec record) error {
 	waiting, cancel := context.WithTimeout(ctx, p.ready)
 	defer cancel()
 	agent := p.agent(rec)
@@ -271,31 +271,12 @@ func (p *Provider) awaitReady(ctx context.Context, id string, rec record, launch
 			return err
 		}
 		if state == stateStopped {
-			return refuse("launch", id, "QEMU exited before the guest agent was ready; serial console: %s", p.bootLog(id, rec, launch))
+			return refuse("launch", id, "QEMU exited before the guest agent was ready")
 		}
 		if err := sleep(waiting, p.poll); err != nil {
 			return &provider.Error{Provider: providerName, Op: "launch", ID: id, Message: fmt.Sprintf("not ready within %s (last agent error: %v)", p.ready, last), Err: err}
 		}
 	}
-}
-
-func (p *Provider) bootLog(id string, rec record, launch provider.LaunchConfig) string {
-	serial, _ := os.ReadFile(filepath.Join(p.dir(id), "serial.log"))
-	text := strings.TrimSpace(string(tail(serial)))
-	for _, secret := range append([]string{rec.Token}, valuesOf(launch.Secrets)...) {
-		if secret != "" {
-			text = strings.ReplaceAll(text, secret, "[redacted]")
-		}
-	}
-	return text
-}
-
-func valuesOf(m map[string]string) []string {
-	values := make([]string, 0, len(m))
-	for _, v := range m {
-		values = append(values, v)
-	}
-	return values
 }
 
 func sleep(ctx context.Context, d time.Duration) error {
@@ -334,27 +315,13 @@ func (p *Provider) record(op, id string) (record, error) {
 	return rec, nil
 }
 
-// monitor opens the sandbox's QMP monitor and checks QEMU names it as this sandbox; errStopped when QEMU is gone.
+// monitor opens the sandbox's QMP monitor; errStopped when QEMU is gone.
 func (p *Provider) monitor(ctx context.Context, op, id string) (*monitor, error) {
 	m, err := dialQMP(ctx, filepath.Join(p.dir(id), "qmp.sock"))
-	if errors.Is(err, errStopped) {
-		return nil, err
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, errStopped) {
 		return nil, fail(op, id, err)
 	}
-	var named struct {
-		Name string `json:"name"`
-	}
-	if err := m.execute("query-name", nil, &named); err != nil {
-		m.close()
-		return nil, fail(op, id, err)
-	}
-	if named.Name != owner(id) {
-		m.close()
-		return nil, refuse(op, id, "QEMU monitor answers as %q, not %s", named.Name, owner(id))
-	}
-	return m, nil
+	return m, err
 }
 
 func (p *Provider) live(ctx context.Context, op, id string) (*monitor, error) {

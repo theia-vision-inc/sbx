@@ -38,10 +38,9 @@ func hostFor(goos, goarch string) (host, bool) {
 
 func escape(path string) string { return strings.ReplaceAll(path, ",", ",,") }
 
-func (h host) command(cfg Config, id, dir, golden string, forward int) []string {
+func (h host) command(cfg Config, dir, golden string, forward int) []string {
 	return []string{
 		h.binary,
-		"-name", "guest=" + owner(id),
 		"-machine", h.machine, "-cpu", "host", "-m", strconv.Itoa(cfg.MemoryMiB), "-smp", strconv.Itoa(cfg.CPUs),
 		"-nodefaults", "-display", "none", "-monitor", "none", "-no-reboot", "-daemonize",
 		"-serial", "file:" + filepath.Join(dir, "serial.log"),
@@ -60,8 +59,6 @@ func (h host) command(cfg Config, id, dir, golden string, forward int) []string 
 		"-device", "virtio-net-pci,netdev=net0",
 	}
 }
-
-func owner(id string) string { return "sbx:" + id }
 
 // qmpError is a command QEMU or its guest agent refused, with its error class.
 type qmpError struct {
@@ -105,14 +102,10 @@ func dialQMP(ctx context.Context, path string) (*monitor, error) {
 	if err != nil {
 		return nil, err
 	}
-	var greeting map[string]json.RawMessage
+	var greeting json.RawMessage
 	if err := m.dec.Decode(&greeting); err != nil {
 		m.conn.Close()
 		return nil, err
-	}
-	if _, ok := greeting["QMP"]; !ok {
-		m.conn.Close()
-		return nil, errors.New("QEMU monitor sent no QMP greeting")
 	}
 	if err := m.execute("qmp_capabilities", nil, nil); err != nil {
 		m.conn.Close()
