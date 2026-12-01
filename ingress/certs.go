@@ -5,12 +5,16 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-acme/lego/v4/acme"
@@ -64,42 +68,82 @@ type ACMEConfig struct {
 	DirectoryURL string
 }
 
-// ACMECerts serves a wildcard for *.<Domain> obtained by DNS-01 through Route 53 and cached in Dir, obtained again at start once two thirds of its life has passed.
+// ACMECerts serves a wildcard for *.<Domain> obtained by DNS-01 through Route 53 and cached in Dir, renewed in the background once two thirds of its life has passed.
 func ACMECerts(cfg ACMEConfig) (CertSource, error) {
-	path := filepath.Join(cfg.Dir, "wildcard.pem")
-	cached, cacheErr := tls.LoadX509KeyPair(path, path)
-	if cacheErr == nil && time.Since(cached.Leaf.NotBefore) < cached.Leaf.NotAfter.Sub(cached.Leaf.NotBefore)*2/3 {
-		return staticCert{cert: &cached}, nil
+	if cfg.DirectoryURL == "" {
+		cfg.DirectoryURL = lego.LEDirectoryProduction
 	}
-	pair, err := obtain(cfg, path)
-	if err == nil {
-		return staticCert{cert: pair}, nil
+	sum := sha256.Sum256([]byte(cfg.DirectoryURL + " " + cfg.Domain))
+	a := &acmeCerts{cfg: cfg, path: filepath.Join(cfg.Dir, "wildcard-"+hex.EncodeToString(sum[:6])+".pem")}
+	cached, err := tls.LoadX509KeyPair(a.path, a.path)
+	if err != nil || !time.Now().Before(cached.Leaf.NotAfter) {
+		pair, err := obtain(cfg, a.path)
+		if err != nil {
+			return nil, acmeError(cfg, err)
+		}
+		a.cert.Store(pair)
+		return a, nil
 	}
+	a.cert.Store(&cached)
+	if due(cached.Leaf) {
+		a.renew()
+	}
+	return a, nil
+}
+
+const renewRetry = 30 * time.Minute
+
+type acmeCerts struct {
+	cfg      ACMEConfig
+	path     string
+	cert     atomic.Pointer[tls.Certificate]
+	renewing atomic.Bool
+}
+
+func (a *acmeCerts) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	cert := a.cert.Load()
+	if due(cert.Leaf) {
+		a.renew()
+	}
+	return cert, nil
+}
+
+func (a *acmeCerts) renew() {
+	if !a.renewing.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		pair, err := obtain(a.cfg, a.path)
+		if err != nil {
+			slog.Warn("Certificate renewal failed, serving the current one", "domain", a.cfg.Domain, "not_after", a.cert.Load().Leaf.NotAfter, "retry_in", renewRetry.String(), "error", acmeError(a.cfg, err))
+			time.AfterFunc(renewRetry, func() { a.renewing.Store(false) })
+			return
+		}
+		a.cert.Store(pair)
+		a.renewing.Store(false)
+	}()
+}
+
+func due(leaf *x509.Certificate) bool {
+	return time.Since(leaf.NotBefore) >= leaf.NotAfter.Sub(leaf.NotBefore)*2/3
+}
+
+func acmeError(cfg ACMEConfig, err error) error {
 	code := ""
 	if problem := (*acme.ProblemDetails)(nil); errors.As(err, &problem) {
 		code = problem.Type
 	}
-	err = &CertError{Source: "acme *." + cfg.Domain, Code: code, Err: err}
-	if cacheErr == nil && time.Now().Before(cached.Leaf.NotAfter) {
-		slog.Warn("Certificate renewal failed, serving the cached one", "domain", cfg.Domain, "not_after", cached.Leaf.NotAfter, "error", err)
-		return staticCert{cert: &cached}, nil
-	}
-	return nil, err
+	return &CertError{Source: "acme *." + cfg.Domain, Code: code, Err: err}
 }
 
 func obtain(cfg ACMEConfig, path string) (*tls.Certificate, error) {
-	if err := os.MkdirAll(cfg.Dir, 0o700); err != nil {
-		return nil, err
-	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}
 	user := &acmeUser{key: key}
 	config := lego.NewConfig(user)
-	if cfg.DirectoryURL != "" {
-		config.CADirURL = cfg.DirectoryURL
-	}
+	config.CADirURL = cfg.DirectoryURL
 	config.Certificate.KeyType = certcrypto.EC256
 	client, err := lego.NewClient(config)
 	if err != nil {
@@ -132,6 +176,9 @@ func obtain(cfg ACMEConfig, path string) (*tls.Certificate, error) {
 }
 
 func writeFile(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
 	if err != nil {
 		return err

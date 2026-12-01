@@ -38,7 +38,7 @@ type Config struct {
 	Idle    time.Duration
 }
 
-// Run serves the HTTPS front and each passthrough listener by its public port until ctx ends or, with Idle set, no connection has been open for Idle.
+// Run serves the HTTPS front and each passthrough listener by its public port until ctx ends or, with Idle set, no routed connection has been open for Idle.
 func Run(ctx context.Context, cfg Config, front net.Listener, passthrough map[int]net.Listener) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -86,11 +86,9 @@ func (s *server) accept(ctx context.Context, l net.Listener, serve func(context.
 			}
 			return err
 		}
-		s.idle.open()
 		s.conns.Add(1)
 		go func() {
 			defer s.conns.Done()
-			defer s.idle.done()
 			defer conn.Close()
 			stop := context.AfterFunc(ctx, func() { conn.Close() })
 			defer stop()
@@ -111,6 +109,8 @@ func (s *server) serveFront(ctx context.Context, conn net.Conn) {
 	if upstream == nil {
 		return
 	}
+	s.idle.open()
+	defer s.idle.done()
 	splice(session, upstream)
 }
 
@@ -126,6 +126,8 @@ func (s *server) servePassthrough(ctx context.Context, conn net.Conn, port int) 
 	if upstream == nil {
 		return
 	}
+	s.idle.open()
+	defer s.idle.done()
 	if _, err := upstream.Write(hello); err != nil {
 		upstream.Close()
 		slog.InfoContext(ctx, "Ingress route failed", "host", host, "port", port, "error", err)

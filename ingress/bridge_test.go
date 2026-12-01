@@ -5,11 +5,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/theia-vision-inc/sbx/ingress"
 )
 
 // echoTarget accepts TCP connections and answers each with its name, then echoes.
@@ -128,5 +130,23 @@ func TestBridgeUnreachableTarget(t *testing.T) {
 	_, resp, err := dialBridge(t, bridge(t, dead, ""), nil)
 	if err == nil || resp == nil || resp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("dial = %v, %v; want status 502", resp, err)
+	}
+}
+
+func TestBridgeUnderStripPrefix(t *testing.T) {
+	server := httptest.NewServer(http.StripPrefix("/tcp/8883", ingress.Bridge(echoTarget(t, "fixed"), "")))
+	t.Cleanup(server.Close)
+	endpoint := "ws" + strings.TrimPrefix(server.URL, "http") + "/tcp/8883"
+	conn, _, err := dialBridge(t, endpoint, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	if got := readLine(t, conn); got != "fixed" {
+		t.Fatalf("greeting = %q, want the fixed target's", got)
+	}
+	for _, path := range []string{"/other", "?target=elsewhere"} {
+		if _, resp, err := dialBridge(t, endpoint+path, nil); err == nil || resp == nil || resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("dial %s = %v, %v; want status 404", path, resp, err)
+		}
 	}
 }
