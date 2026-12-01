@@ -12,3 +12,11 @@
 
 # Git worktrees (CLAUDE.md: one per branch, at .worktrees/<slug>)
 .worktrees/
+
+# Binaries the READMEs build in place
+/sbx
+/sbx-agent
+/sbx-acceptance
+/bin/sbx
+/bin/sbx-agent
+/bin/sbx-acceptance
