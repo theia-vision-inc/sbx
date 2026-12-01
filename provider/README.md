@@ -9,6 +9,7 @@ The one interface every sandbox host implements, and the host-neutral code built
 | [`lambdamicrovm/`](lambdamicrovm/README.md) | The `lambda-microvm` provider: AWS Lambda MicroVMs in your own account. |
 | [`vercel/`](vercel/README.md) | The `vercel` provider: Vercel Sandbox, hosted and cold-booted. |
 | [`local/`](local/README.md) | The `local` provider: QEMU virtual machines on this Mac (HVF) or Linux machine (KVM). |
+| [`modal/`](modal/README.md) | The `modal` provider: Modal Sandboxes on Modal's VM runtime. |
 
 ## Capabilities
 
