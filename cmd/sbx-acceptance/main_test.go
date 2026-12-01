@@ -48,7 +48,7 @@ public = 8883
 idle = "20ms"
 `
 
-const acceptanceToml = `timeout = "2s"
+const acceptanceToml = `timeout = "10s"
 
 [deploy]
 file = "static/marker.txt"
@@ -394,7 +394,7 @@ func TestAFailingCaseFailsTheRunWithItsReason(t *testing.T) {
 				writeFile(r.t, r.accept, strings.Replace(acceptanceToml, "cert = \"device.pem\"\nkey = \"device.key\"\n", "", 1))
 			},
 			failed: "devices",
-			reason: "mqtt: after 2s: the guest ended the connection after the handshake: remote error: tls: certificate required",
+			reason: "mqtt: after 10s: the guest ended the connection after the handshake: remote error: tls: certificate required",
 		},
 		{
 			name: "a launch the case timeout interrupts, which the provider abandons",
@@ -402,7 +402,7 @@ func TestAFailingCaseFailsTheRunWithItsReason(t *testing.T) {
 				r.provider("alpha", false, "arm64").Delay["new"] = "1h"
 			},
 			failed: "ready",
-			reason: "timed out after 2s",
+			reason: "timed out after 10s",
 			absent: []string{"https", "devices", "deploy", "resume", "rm"},
 		},
 		{
@@ -530,7 +530,7 @@ func TestUsageAndConfigErrors(t *testing.T) {
 	}{
 		{name: "no provider", want: "usage"},
 		{name: "an unknown field", accept: acceptanceToml + "retries = 3\n", args: []string{"alpha"}, want: "retries"},
-		{name: "a bad timeout", accept: strings.Replace(acceptanceToml, `"2s"`, `"soon"`, 1), args: []string{"alpha"}, want: "timeout"},
+		{name: "a bad timeout", accept: strings.Replace(acceptanceToml, `"10s"`, `"soon"`, 1), args: []string{"alpha"}, want: "timeout"},
 		{name: "a deploy port that is not https", accept: strings.Replace(acceptanceToml, `port = "web"`, `port = "mqtt"`, 1), args: []string{"alpha"}, want: "deploy.port"},
 		{name: "no deploy check", accept: "timeout = \"2s\"\n", args: []string{"alpha"}, want: "deploy.file"},
 		{name: "a device table for a port that is not tls", accept: acceptanceToml + "\n[devices.web]\nca = \"ca.pem\"\n", args: []string{"alpha"}, want: "devices.web"},

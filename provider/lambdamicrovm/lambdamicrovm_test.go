@@ -905,6 +905,7 @@ func TestPublishRefusesAnArchitectureItCannotRun(t *testing.T) {
 func TestNewChecksTheConfig(t *testing.T) {
 	t.Setenv("AWS_CONFIG_FILE", t.TempDir()+"/none")
 	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", t.TempDir()+"/none")
+	t.Setenv("AWS_PROFILE", "")
 	good := Config{Region: "us-east-1", Image: "sbx-theia", Domain: "sbx.example.com"}
 	if _, err := New(context.Background(), good); err != nil {
 		t.Fatalf("New: %v", err)

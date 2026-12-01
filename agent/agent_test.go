@@ -424,7 +424,11 @@ func TestExecStreamsOutputAndTheExitCode(t *testing.T) {
 	if stdout.String() != secret+" hi" {
 		t.Errorf("stdout = %q", stdout.String())
 	}
-	if stderr.String() != "oops\n"+cfg.Dir+"\n" {
+	dir, err := filepath.EvalSymlinks(cfg.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stderr.String() != "oops\n"+dir+"\n" {
 		t.Errorf("stderr = %q; want oops and the project directory", stderr.String())
 	}
 }
