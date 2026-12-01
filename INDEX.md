@@ -11,7 +11,8 @@
 | lambda-microvm provider: AWS Lambda MicroVMs, resources it needs | [provider/lambdamicrovm/](provider/lambdamicrovm/README.md) |
 | Shared ingress: HTTPS front, SNI passthrough, TCP-over-WebSocket bridges, wildcard certificates | [ingress/](ingress/README.md) |
 | Guest agent: services, ready check, exec, logs, deploy, its client | [agent/](agent/README.md) |
-| The `sbx-agent` binary that runs in the guest | [cmd/](cmd/sbx-agent/README.md) |
+| The `sbx` CLI: setup, the config file, commands and their JSON | [cmd/sbx/](cmd/sbx/README.md) |
+| The `sbx-agent` binary that runs in the guest | [cmd/sbx-agent/](cmd/sbx-agent/README.md) |
 | Decisions | [docs/decisions/](docs/decisions/README.md) |
 | The local and CI gate | [bin/verify](bin/verify) |
 | CI, PR template, dependency updates | [.github/](.github/) |
