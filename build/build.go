@@ -25,7 +25,7 @@ type Builder struct {
 	CLI  CLI
 }
 
-// S3Cache keeps the BuildKit layer cache in an S3 bucket instead of the repository's cache-<arch> tags.
+// S3Cache keeps the BuildKit layer cache in an S3 bucket instead of the repository's cache-<name>-<arch> tags.
 type S3Cache struct {
 	Bucket string
 	Region string
@@ -56,8 +56,15 @@ func (b Builder) Build(ctx context.Context, dir string, s *spec.Spec, archs []st
 		if built {
 			continue
 		}
-		if err := b.CLI(ctx, b.command(dir, s, arch, tag)); err != nil {
+		args := b.command(dir, s, arch, tag)
+		if err := b.CLI(ctx, args); err != nil {
 			return "", err
+		}
+		if built, err = exists(ctx, tag); err != nil {
+			return "", err
+		}
+		if !built {
+			return "", &CLIError{Args: args, Err: errors.New("exited 0 without pushing the image")}
 		}
 	}
 	return key, nil
@@ -73,7 +80,7 @@ func exists(ctx context.Context, tag string) (bool, error) {
 	switch {
 	case err == nil:
 		return true, nil
-	case errors.As(err, &status) && status.StatusCode == http.StatusNotFound:
+	case errors.As(err, &status) && (status.StatusCode == http.StatusNotFound || status.StatusCode == http.StatusUnauthorized || status.StatusCode == http.StatusForbidden):
 		return false, nil
 	default:
 		return false, &RegistryError{Ref: tag, Err: err}
@@ -82,7 +89,7 @@ func exists(ctx context.Context, tag string) (bool, error) {
 
 func (b Builder) command(dir string, s *spec.Spec, arch, tag string) []string {
 	platform := "linux/" + arch
-	cacheFrom := fmt.Sprintf("type=registry,ref=%s:cache-%s", b.Repo, arch)
+	cacheFrom := fmt.Sprintf("type=registry,ref=%s:cache-%s-%s", b.Repo, s.Name, arch)
 	if b.S3 != nil {
 		cacheFrom = fmt.Sprintf("type=s3,region=%s,bucket=%s,name=%s-%s", b.S3.Region, b.S3.Bucket, s.Name, arch)
 	}

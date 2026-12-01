@@ -11,7 +11,7 @@ import (
 // CLI runs one vendor command line, args[0] being the program, and fails with a *CLIError.
 type CLI func(ctx context.Context, args []string) error
 
-// CLIError is a vendor CLI that failed to start or exited non-zero.
+// CLIError is a vendor CLI that failed to start, exited non-zero, or exited 0 without pushing the image it built.
 type CLIError struct {
 	Args []string
 	Err  error

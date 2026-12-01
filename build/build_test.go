@@ -5,12 +5,14 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/name"
@@ -218,6 +220,17 @@ func TestBuildKeyFollowsSymlinkTargets(t *testing.T) {
 	}
 }
 
+func TestBuildKeyFollowsASymlinkedProjectDirectory(t *testing.T) {
+	dir := demoProject(t)
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := keyOf(t, link, demoSpec()), keyOf(t, dir, demoSpec()); got != want {
+		t.Errorf("key through the symlink = %s, want the project's %s", got, want)
+	}
+}
+
 func TestBuildKeyIgnoresFilesOutsideTheContext(t *testing.T) {
 	cases := map[string]func(t *testing.T, dir string){
 		"ignored file": func(t *testing.T, dir string) {
@@ -281,7 +294,7 @@ func TestBuildMissRunsBuildx(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cache := b.Repo + ":cache-arm64"
+	cache := b.Repo + ":cache-demo-arm64"
 	want := [][]string{{
 		"docker", "buildx", "build",
 		"--platform", "linux/arm64",
@@ -368,7 +381,7 @@ func TestBuildDevcontainerRunsTheDevcontainerCLI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cache := b.Repo + ":cache-amd64"
+	cache := b.Repo + ":cache-demo-amd64"
 	want := [][]string{{
 		"devcontainer", "build",
 		"--workspace-folder", dir,
@@ -388,9 +401,67 @@ func TestBuildDevcontainerRunsTheDevcontainerCLI(t *testing.T) {
 	}
 }
 
+func TestBuildDeniedHeadOnANewRepositoryIsAMiss(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var created atomic.Bool
+			inner := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !created.Load() && strings.Contains(r.URL.Path, "/manifests/") {
+					w.WriteHeader(status)
+					return
+				}
+				inner.ServeHTTP(w, r)
+			}))
+			t.Cleanup(server.Close)
+			b, cli := builder(t)
+			b.Repo = strings.TrimPrefix(server.URL, "http://") + "/sbx/new"
+			b.CLI = func(ctx context.Context, args []string) error {
+				created.Store(true)
+				return cli.run(ctx, args)
+			}
+			if _, err := b.Build(context.Background(), demoProject(t), demoSpec(), []string{"amd64"}); err != nil {
+				t.Fatalf("Build: %v", err)
+			}
+			if len(cli.calls) != 1 {
+				t.Errorf("calls = %q, want one build", cli.calls)
+			}
+		})
+	}
+}
+
 //----//
 // TESTS FOR Builder.Build (errors)
 //----//
+
+func TestBuildThatPushesNothingIsACLIError(t *testing.T) {
+	b, _ := builder(t)
+	var ran []string
+	b.CLI = func(_ context.Context, args []string) error {
+		ran = args
+		return nil
+	}
+	_, err := b.Build(context.Background(), demoProject(t), demoSpec(), []string{"amd64"})
+	var got *build.CLIError
+	if !errors.As(err, &got) || got.Err == nil || !slices.Equal(got.Args, ran) {
+		t.Fatalf("Build error = %v, want a *CLIError naming the command that pushed nothing", err)
+	}
+}
+
+func TestBuildInvalidIgnorePatternIsAnIgnoreFileError(t *testing.T) {
+	for _, pattern := range []string{"[a-", "[z-a]"} {
+		t.Run(pattern, func(t *testing.T) {
+			dir := demoProject(t)
+			file := filepath.Join(dir, ".dockerignore")
+			writeFile(t, file, pattern+"\n")
+			_, err := build.Builder{}.Build(context.Background(), dir, demoSpec(), nil)
+			var got *build.IgnoreFileError
+			if !errors.As(err, &got) || got.File != file || got.Err == nil {
+				t.Fatalf("Build error = %v, want an *IgnoreFileError naming %s with its cause", err, file)
+			}
+		})
+	}
+}
 
 func TestBuildRegistryFailureIsARegistryError(t *testing.T) {
 	closed := httptest.NewServer(registry.New())

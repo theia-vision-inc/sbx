@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -15,6 +16,16 @@ import (
 	"github.com/moby/patternmatcher/ignorefile"
 	"github.com/theia-vision-inc/sbx/spec"
 )
+
+// IgnoreFileError is a .dockerignore that can't be read or holds an invalid pattern.
+type IgnoreFileError struct {
+	File string
+	Err  error
+}
+
+func (e *IgnoreFileError) Error() string { return fmt.Sprintf("ignore file %s: %v", e.File, e.Err) }
+
+func (e *IgnoreFileError) Unwrap() error { return e.Err }
 
 type keyInputs struct {
 	Dockerfile   string        `json:"dockerfile"`
@@ -43,11 +54,11 @@ func imageKey(dir string, s *spec.Spec) (ImageKey, error) {
 	if err != nil {
 		return "", err
 	}
-	ignored, err := ignoreMatcher(ignoreFiles)
+	ignored, ignoreFile, err := ignoreMatcher(ignoreFiles)
 	if err != nil {
 		return "", err
 	}
-	files, err := contextFiles(dir, ignored)
+	files, err := contextFiles(dir, ignored, ignoreFile)
 	if err != nil {
 		return "", err
 	}
@@ -72,28 +83,37 @@ func imageKey(dir string, s *spec.Spec) (ImageKey, error) {
 	return ImageKey(hex.EncodeToString(hash.Sum(nil))), nil
 }
 
-func ignoreMatcher(candidates []string) (*patternmatcher.PatternMatcher, error) {
+func ignoreMatcher(candidates []string) (*patternmatcher.PatternMatcher, string, error) {
 	for _, path := range candidates {
 		file, err := os.Open(path)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, "", &IgnoreFileError{File: path, Err: err}
 		}
 		patterns, err := ignorefile.ReadAll(file)
 		file.Close()
 		if err != nil {
-			return nil, err
+			return nil, "", &IgnoreFileError{File: path, Err: err}
 		}
-		return patternmatcher.New(patterns)
+		matcher, err := patternmatcher.New(patterns)
+		if err != nil {
+			return nil, "", &IgnoreFileError{File: path, Err: err}
+		}
+		return matcher, path, nil
 	}
-	return patternmatcher.New(nil)
+	matcher, err := patternmatcher.New(nil)
+	return matcher, "", err
 }
 
-func contextFiles(dir string, ignored *patternmatcher.PatternMatcher) ([]contextFile, error) {
+func contextFiles(dir string, ignored *patternmatcher.PatternMatcher, ignoreFile string) ([]contextFile, error) {
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, err
+	}
 	var files []contextFile
-	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+	err = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil || path == dir {
 			return err
 		}
@@ -104,7 +124,7 @@ func contextFiles(dir string, ignored *patternmatcher.PatternMatcher) ([]context
 		rel = filepath.ToSlash(rel)
 		skip, err := ignored.MatchesOrParentMatches(rel)
 		if err != nil {
-			return err
+			return &IgnoreFileError{File: ignoreFile, Err: err}
 		}
 		if skip {
 			if entry.IsDir() && !ignored.Exclusions() {
