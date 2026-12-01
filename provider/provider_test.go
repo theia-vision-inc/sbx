@@ -3,21 +3,22 @@ package provider
 import (
 	"context"
 	"errors"
-	"net/http"
+	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/theia-vision-inc/sbx/spec"
 )
 
-// routeOnly answers Route for every sandbox and fails the test on any other call.
-type routeOnly struct {
+// routes records each Route call and answers it; any other Provider method panics.
+type routes struct {
 	Provider
 	calls []string
 }
 
-func (r *routeOnly) Route(_ context.Context, id string, _ int) (Route, error) {
-	r.calls = append(r.calls, id)
-	return Route{Endpoint: "wss://vm.example/tcp/" + id, Header: http.Header{}}, nil
+func (r *routes) Route(_ context.Context, id string, guest int) (Route, error) {
+	r.calls = append(r.calls, fmt.Sprintf("%s:%d", id, guest))
+	return Route{Endpoint: "wss://vm.example"}, nil
 }
 
 func portsSpec() *spec.Spec {
@@ -36,62 +37,29 @@ func portsSpec() *spec.Spec {
 // TESTS FOR Resolver (public name to a provider route)
 //----//
 
-func TestResolverRoutesHTTPSAndTLSPorts(t *testing.T) {
-	p := &routeOnly{}
+func TestResolverRoutesHTTPSAndTLSPortsToTheSpecGuestPort(t *testing.T) {
+	p := &routes{}
 	resolve := Resolver(p, portsSpec(), "sbx.example.com")
-	cases := []struct {
+	for _, c := range []struct {
 		host string
 		port int
-		id   string
 	}{
-		{"web-abc.sbx.example.com", 443, "abc"},
-		{"web-ui-abc.sbx.example.com", 443, "abc"},
-		{"web-microvm-0123.sbx.example.com", 443, "microvm-0123"},
-		{"iot-abc.sbx.example.com", 8883, "abc"},
-	}
-	for _, c := range cases {
-		route, err := resolve(context.Background(), c.host, c.port)
-		if err != nil {
+		{"web-abc.sbx.example.com", 443},
+		{"web-ui-abc.sbx.example.com", 443},
+		{"web-microvm-0123.sbx.example.com", 443},
+		{"iot-abc.sbx.example.com", 8883},
+	} {
+		if _, err := resolve(context.Background(), c.host, c.port); err != nil {
 			t.Fatalf("Resolve(%s, %d): %v", c.host, c.port, err)
 		}
-		if route.Endpoint != "wss://vm.example/tcp/"+c.id {
-			t.Errorf("Resolve(%s, %d) endpoint = %q, want sandbox %q", c.host, c.port, route.Endpoint, c.id)
-		}
 	}
-	if got := p.calls; len(got) != len(cases) {
-		t.Fatalf("Route calls = %v, want %d", got, len(cases))
+	if want := []string{"abc:8080", "abc:3000", "microvm-0123:8080", "abc:8883"}; !slices.Equal(p.calls, want) {
+		t.Fatalf("Route calls = %v, want %v", p.calls, want)
 	}
-}
-
-func TestResolverPassesTheSpecGuestPort(t *testing.T) {
-	var guests []int
-	p := &guestRecorder{guests: &guests}
-	resolve := Resolver(p, portsSpec(), "sbx.example.com")
-	for _, host := range []string{"web-abc.sbx.example.com", "web-ui-abc.sbx.example.com"} {
-		if _, err := resolve(context.Background(), host, 443); err != nil {
-			t.Fatalf("Resolve(%s): %v", host, err)
-		}
-	}
-	if _, err := resolve(context.Background(), "iot-abc.sbx.example.com", 8883); err != nil {
-		t.Fatalf("Resolve(iot): %v", err)
-	}
-	if want := []int{8080, 3000, 8883}; len(guests) != 3 || guests[0] != want[0] || guests[1] != want[1] || guests[2] != want[2] {
-		t.Fatalf("guest ports = %v, want %v", guests, want)
-	}
-}
-
-type guestRecorder struct {
-	Provider
-	guests *[]int
-}
-
-func (g *guestRecorder) Route(_ context.Context, _ string, guest int) (Route, error) {
-	*g.guests = append(*g.guests, guest)
-	return Route{Endpoint: "wss://vm.example"}, nil
 }
 
 func TestResolverRefusesUnknownNames(t *testing.T) {
-	p := &routeOnly{}
+	p := &routes{}
 	resolve := Resolver(p, portsSpec(), "sbx.example.com")
 	for _, c := range []struct {
 		host string

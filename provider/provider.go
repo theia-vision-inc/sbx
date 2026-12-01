@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -50,24 +51,23 @@ type Provider interface {
 
 // Capabilities is what a provider can do, the only thing the CLI branches on.
 type Capabilities struct {
-	Isolation      string        `json:"isolation"`
-	Hosting        string        `json:"hosting"`
-	MemorySnapshot bool          `json:"memory_snapshot"`
-	AutoResume     bool          `json:"auto_resume"`
-	MaxLifetime    time.Duration `json:"max_lifetime"`
-	RawTCP         bool          `json:"raw_tcp"`
-	Archs          []string      `json:"archs"`
-	MemoryQuota    string        `json:"memory_quota"`
+	Isolation      string
+	Hosting        string
+	MemorySnapshot bool
+	AutoResume     bool
+	MaxLifetime    time.Duration
+	RawTCP         bool
+	Archs          []string
+	MemoryQuota    string
 }
 
 // Sandbox is one sandbox as its provider reports it; Expires is zero where the provider doesn't know it.
 type Sandbox struct {
-	ID      string         `json:"id"`
-	State   string         `json:"state"`
-	Image   build.ImageKey `json:"image"`
-	Arch    string         `json:"arch"`
-	Domain  string         `json:"domain"`
-	Expires time.Time      `json:"expires,omitzero"`
+	ID      string
+	State   string
+	Image   build.ImageKey
+	Arch    string
+	Expires time.Time
 }
 
 // LaunchOptions is what a launch needs: the image, the validated spec with its policy, and the values injected at launch.
@@ -130,11 +130,7 @@ func (e *Error) Unwrap() error { return e.Err }
 
 // Config returns the launch config for sandbox id, refusing secrets that aren't exactly the spec's names.
 func (o LaunchOptions) Config(id, domain, agentToken string) (LaunchConfig, error) {
-	names := make([]string, 0, len(o.Secrets))
-	for name := range o.Secrets {
-		names = append(names, name)
-	}
-	slices.Sort(names)
+	names := slices.Sorted(maps.Keys(o.Secrets))
 	want := slices.Sorted(slices.Values(o.Spec.Secrets))
 	if !slices.Equal(names, want) {
 		return LaunchConfig{}, fmt.Errorf("launch secrets %v are not the spec's secrets %v", names, want)
@@ -144,10 +140,7 @@ func (o LaunchOptions) Config(id, domain, agentToken string) (LaunchConfig, erro
 
 // Resolver maps a public name <port>-<id>.<domain> on a listener port to the provider's route for that guest port.
 func Resolver(p Provider, s *spec.Spec, domain string) func(ctx context.Context, host string, port int) (Route, error) {
-	names := make([]string, 0, len(s.Ports))
-	for name := range s.Ports {
-		names = append(names, name)
-	}
+	names := slices.Collect(maps.Keys(s.Ports))
 	slices.SortFunc(names, func(a, b string) int { return len(b) - len(a) })
 	return func(ctx context.Context, host string, port int) (Route, error) {
 		label, ok := strings.CutSuffix(host, "."+domain)
@@ -180,8 +173,5 @@ func Recreate(ctx context.Context, p Provider, old Sandbox, opts LaunchOptions) 
 	if err != nil {
 		return nil, err
 	}
-	if err := p.Terminate(ctx, old.ID); err != nil {
-		return fresh, err
-	}
-	return fresh, nil
+	return fresh, p.Terminate(ctx, old.ID)
 }

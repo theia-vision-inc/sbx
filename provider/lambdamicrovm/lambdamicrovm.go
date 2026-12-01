@@ -40,10 +40,7 @@ const (
 	internalError    = "Internal service error."
 )
 
-var (
-	imageName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
-	hostPort  = regexp.MustCompile(`^[A-Za-z0-9.-]+(:[0-9]+)?$`)
-)
+var imageName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 // Config names the AWS resources a lambda-microvm provider uses; the publish fields are needed only to publish.
 type Config struct {
@@ -412,7 +409,7 @@ func (p *Provider) abandon(ctx context.Context, id string, err error) error {
 }
 
 func (p *Provider) sandbox(id, state string, key build.ImageKey, started *time.Time, maxSeconds *int32) provider.Sandbox {
-	s := provider.Sandbox{ID: id, State: strings.ToLower(state), Image: key, Arch: arch, Domain: p.cfg.Domain}
+	s := provider.Sandbox{ID: id, State: strings.ToLower(state), Image: key, Arch: arch}
 	if started != nil && maxSeconds != nil {
 		s.Expires = started.Add(time.Duration(*maxSeconds) * time.Second)
 	}
@@ -523,19 +520,11 @@ func (p *Provider) Terminate(ctx context.Context, id string) error {
 	return nil
 }
 
-func endpointURL(raw string) (*url.URL, error) {
-	if !strings.Contains(raw, "://") {
-		raw = "https://" + raw
-	}
-	u, err := url.Parse(strings.TrimSuffix(raw, "/"))
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || !hostPort.MatchString(u.Host) || u.Path != "" {
-		return nil, fmt.Errorf("MicroVM endpoint %q is not a host", raw)
-	}
-	return u, nil
-}
-
 func (p *Provider) ingress(ctx context.Context, op, id, endpoint string) (*url.URL, http.Header, error) {
-	u, err := endpointURL(endpoint)
+	if !strings.Contains(endpoint, "://") {
+		endpoint = "https://" + endpoint
+	}
+	u, err := url.Parse(strings.TrimSuffix(endpoint, "/"))
 	if err != nil {
 		return nil, nil, fail(op, id, err)
 	}

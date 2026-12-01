@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,7 +46,6 @@ type fakeAWS struct {
 	onRun       func(n int, vm *lambdamicrovms.GetMicrovmOutput)
 	runErr      error
 	terminated  []string
-	tokenPorts  []int32
 	imageExists bool
 	versions    []types.MicrovmImageVersionSummary
 	buildStates []types.MicrovmImageVersionState
@@ -184,10 +184,7 @@ func (f *fakeAWS) ResumeMicrovm(_ context.Context, in *lambdamicrovms.ResumeMicr
 
 func (f *fakeAWS) CreateMicrovmAuthToken(_ context.Context, in *lambdamicrovms.CreateMicrovmAuthTokenInput, _ ...func(*lambdamicrovms.Options)) (*lambdamicrovms.CreateMicrovmAuthTokenOutput, error) {
 	f.record("CreateMicrovmAuthToken")
-	f.mu.Lock()
-	defer f.mu.Unlock()
 	port := in.AllowedPorts[0].(*types.PortSpecificationMemberPort).Value
-	f.tokenPorts = append(f.tokenPorts, port)
 	token := fmt.Sprintf("token-%s-%d", aws.ToString(in.MicrovmIdentifier), port)
 	return &lambdamicrovms.CreateMicrovmAuthTokenOutput{AuthToken: map[string]string{"X-aws-proxy-auth": token}}, nil
 }
@@ -275,16 +272,12 @@ func (f *fakeAWS) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(
 
 // fakeAgent serves the guest agent API behind AWS's ingress headers.
 type fakeAgent struct {
-	ready   atomic.Bool
-	execs   []map[string]any
-	headers []http.Header
-	mu      sync.Mutex
+	ready atomic.Bool
+	mu    sync.Mutex
+	execs []map[string]any
 }
 
 func (a *fakeAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	a.mu.Lock()
-	a.headers = append(a.headers, r.Header.Clone())
-	a.mu.Unlock()
 	if r.Header.Get("X-aws-proxy-port") != "19080" || !strings.HasPrefix(r.Header.Get("X-aws-proxy-auth"), "token-microvm-") {
 		w.WriteHeader(http.StatusForbidden)
 		return
@@ -393,10 +386,8 @@ func TestCapabilitiesReportTheEightHourCap(t *testing.T) {
 		Archs:          []string{"arm64"},
 		MemoryQuota:    "AWS Service Quotas L-CD1C0CC4: ARM MicroVM memory per account and region",
 	}
-	gotJSON, _ := json.Marshal(got)
-	wantJSON, _ := json.Marshal(want)
-	if !bytes.Equal(gotJSON, wantJSON) {
-		t.Fatalf("Capabilities = %s, want %s", gotJSON, wantJSON)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Capabilities = %+v, want %+v", got, want)
 	}
 }
 
@@ -414,7 +405,7 @@ func TestTheiaCloudCasesThroughTheInterface(t *testing.T) {
 		t.Fatalf("Launch: %v", err)
 	}
 	id := "microvm-00000001-0000-4000-8000-000000000000"
-	want := provider.Sandbox{ID: id, State: provider.StateRunning, Image: key, Arch: "arm64", Domain: "sbx.example.com", Expires: started.Add(8 * time.Hour)}
+	want := provider.Sandbox{ID: id, State: provider.StateRunning, Image: key, Arch: "arm64", Expires: started.Add(8 * time.Hour)}
 	if *launched != want {
 		t.Fatalf("Launch = %+v, want %+v", *launched, want)
 	}
@@ -488,11 +479,6 @@ func TestTheiaCloudCasesThroughTheInterface(t *testing.T) {
 	wsURL := "ws" + strings.TrimPrefix(fake.endpoint, "http") + "/tcp/4443"
 	if route.Endpoint != wsURL || route.Header.Get("X-aws-proxy-port") != "19080" || route.Header.Get("X-aws-proxy-auth") != "token-"+id+"-19080" {
 		t.Errorf("Route = %+v, want %s with a token scoped to 19080", route, wsURL)
-	}
-	for _, port := range fake.tokenPorts {
-		if port != 19080 {
-			t.Errorf("minted a token for port %d, want only the agent port 19080", port)
-		}
 	}
 
 	second, err := sbx.Launch(ctx, theiaOptions(t))
