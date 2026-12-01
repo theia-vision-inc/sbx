@@ -223,7 +223,7 @@ func startAgent(t *testing.T, specFile, guestDir, token string) string {
 	go func() {
 		done <- agent.Serve(ctx, l, agent.Config{
 			Spec:   s,
-			Launch: agent.Launch{AgentToken: token, Secrets: map[string]string{"API_KEY": "k"}},
+			Launch: &agent.Launch{AgentToken: token, Secrets: map[string]string{"API_KEY": "k"}},
 			Dir:    guestDir,
 			Log:    slog.New(slog.DiscardHandler),
 		})

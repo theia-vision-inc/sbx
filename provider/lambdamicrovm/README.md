@@ -21,4 +21,4 @@ The MicroVM image itself is named by `Image` and created by the first publish. L
 
 ## What the guest answers
 
-The image's hooks listener is the guest agent's port 19080. AWS posts the run hook to `/aws/lambda-microvms/runtime/v1/run` with the payload and the MicroVM's `microvmId`, which the guest writes as the launch config with `id` set to that `microvmId`; image builds wait on `/aws/lambda-microvms/runtime/v1/ready` before the snapshot. The agent also bridges a WebSocket at `/tcp/<port>` to that guest port, which is how the ingress reaches `tls` ports and HTTPS services.
+The image's hooks listener is the guest agent's port 19080. AWS posts the run hook to `/aws/lambda-microvms/runtime/v1/run` with the payload and the MicroVM's `microvmId`, which the guest's [`guest`](guest/README.md) handler delivers to the agent as its launch config with `id` set to that `microvmId`; image builds wait on `/aws/lambda-microvms/runtime/v1/ready` before the snapshot. The agent also bridges a WebSocket at `/tcp/<port>` to that guest port, which is how the ingress reaches `tls` ports and HTTPS services.

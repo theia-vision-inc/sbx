@@ -15,3 +15,4 @@ Architecture decision records, one per topic, in [MADR](https://adr.github.io/ma
 | [0009](0009-local-provider.md) | The local provider runs QEMU with HVF or KVM over a packaged golden. |
 | [0010](0010-cli.md) | One `sbx` binary prints JSON, reads one config file and names providers in one registry. |
 | [0011](0011-ci-recipe.md) | A composite action runs a tested script that publishes on push and keeps one sandbox and one comment per pull request. |
+| [0012](0012-guest-lifecycle.md) | The guest prepares with no secrets, seeds once and takes its launch config later; provider hooks deliver it. |

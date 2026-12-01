@@ -25,7 +25,7 @@ type process struct {
 	name    string
 	argv    []string
 	dir     string
-	env     []string
+	env     func() []string
 	logs    *logBuffer
 	restart chan chan struct{}
 	log     *slog.Logger
@@ -35,7 +35,7 @@ func (p *process) supervise(ctx context.Context) {
 	var restarted chan struct{}
 	for {
 		run, stop := context.WithCancel(ctx)
-		cmd := command(run, p.dir, p.argv, p.env)
+		cmd := command(run, p.dir, p.argv, p.env())
 		stdout, stderr := p.logs.writer(p.name, "stdout"), p.logs.writer(p.name, "stderr")
 		cmd.Stdout, cmd.Stderr = stdout, stderr
 		exited := make(chan error, 1)
@@ -60,7 +60,7 @@ func (p *process) supervise(ctx context.Context) {
 			<-exited
 			stdout.flush()
 			stderr.flush()
-			p.log.Info("Service restarted for a deploy", "service", p.name)
+			p.log.Info("Service restarted", "service", p.name)
 			continue
 		case <-exited:
 			stop()
@@ -77,10 +77,11 @@ func (p *process) supervise(ctx context.Context) {
 	}
 }
 
-func (p *process) restartNow(ctx context.Context) {
+// restartNow asks a supervisor to restart its service and waits until it has.
+func restartNow(ctx context.Context, restart chan chan struct{}) {
 	restarted := make(chan struct{})
 	select {
-	case p.restart <- restarted:
+	case restart <- restarted:
 	case <-ctx.Done():
 		return
 	}
@@ -164,7 +165,46 @@ func (w *lineWriter) flush() {
 
 func containerName(service string) string { return "sbx-" + service }
 
-func (a *agent) runContainer(ctx context.Context, name string, service spec.Service) {
+type container struct {
+	name    string
+	service spec.Service
+	restart chan chan struct{}
+}
+
+// superviseContainer starts c and recreates it on each restart request, abandoning a start still in progress.
+func (a *Agent) superviseContainer(ctx context.Context, c *container) {
+	var waiting []chan struct{}
+	for {
+		attempt, stop := context.WithCancel(ctx)
+		started := make(chan struct{})
+		go func() {
+			defer close(started)
+			a.runContainer(attempt, c.name, c.service)
+		}()
+		select {
+		case next := <-c.restart:
+			stop()
+			<-started
+			waiting = append(waiting, next)
+			continue
+		case <-started:
+			stop()
+		}
+		for _, w := range waiting {
+			close(w)
+		}
+		waiting = nil
+		select {
+		case <-ctx.Done():
+			return
+		case next := <-c.restart:
+			waiting = append(waiting, next)
+			a.cfg.Log.Info("Container recreated", "service", c.name)
+		}
+	}
+}
+
+func (a *Agent) runContainer(ctx context.Context, name string, service spec.Service) {
 	for {
 		err := a.startContainer(ctx, name, service)
 		if err == nil {
@@ -183,7 +223,7 @@ func (a *agent) runContainer(ctx context.Context, name string, service spec.Serv
 	}
 }
 
-func (a *agent) startContainer(ctx context.Context, name string, service spec.Service) error {
+func (a *Agent) startContainer(ctx context.Context, name string, service spec.Service) error {
 	container := containerName(name)
 	if err := docker(ctx, []string{"rm", "--force", container}, nil, io.Discard, io.Discard); err != nil {
 		return err
@@ -205,7 +245,7 @@ func (a *agent) startContainer(ctx context.Context, name string, service spec.Se
 	return docker(ctx, args, env, io.Discard, io.Discard)
 }
 
-func (a *agent) containerLogs(ctx context.Context, name string, follow bool, s *stream) {
+func (a *Agent) containerLogs(ctx context.Context, name string, follow bool, s *stream) {
 	args := []string{"logs", "--tail", strconv.Itoa(logLines)}
 	if follow {
 		args = append(args, "--follow")

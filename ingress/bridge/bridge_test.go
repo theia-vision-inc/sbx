@@ -1,4 +1,4 @@
-package ingress_test
+package bridge_test
 
 import (
 	"context"
@@ -11,8 +11,29 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/theia-vision-inc/sbx/ingress"
+	"github.com/theia-vision-inc/sbx/ingress/bridge"
 )
+
+func listen(t *testing.T) net.Listener {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+// serve serves bridge.Handler to target and returns its ws:// endpoint.
+func serve(t *testing.T, target, token string) string {
+	t.Helper()
+	server := httptest.NewServer(bridge.Handler(target, token))
+	t.Cleanup(server.Close)
+	return "ws" + strings.TrimPrefix(server.URL, "http") + "/"
+}
+
+func tokenHeader(token string) http.Header {
+	return http.Header{bridge.TokenHeader: []string{token}}
+}
 
 // echoTarget accepts TCP connections and answers each with its name, then echoes.
 func echoTarget(t *testing.T, name string) string {
@@ -65,7 +86,7 @@ func readLine(t *testing.T, conn net.Conn) string {
 }
 
 func TestBridgeCarriesBytesToItsTarget(t *testing.T) {
-	endpoint := bridge(t, echoTarget(t, "fixed"), "tok")
+	endpoint := serve(t, echoTarget(t, "fixed"), "tok")
 	conn, _, err := dialBridge(t, endpoint, tokenHeader("tok"))
 	if err != nil {
 		t.Fatalf("dial: %v", err)
@@ -82,7 +103,7 @@ func TestBridgeCarriesBytesToItsTarget(t *testing.T) {
 
 func TestBridgeHeadersCannotSelectAnotherTarget(t *testing.T) {
 	other := echoTarget(t, "other")
-	endpoint := bridge(t, echoTarget(t, "fixed"), "")
+	endpoint := serve(t, echoTarget(t, "fixed"), "")
 	header := http.Header{
 		"X-Forwarded-Host": {other},
 		"X-Aws-Proxy-Port": {strings.Split(other, ":")[1]},
@@ -112,7 +133,7 @@ func TestBridgeRefuses(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.test, func(t *testing.T) {
-			_, resp, err := dialBridge(t, bridge(t, target, c.token)+c.path, c.header)
+			_, resp, err := dialBridge(t, serve(t, target, c.token)+c.path, c.header)
 			if err == nil {
 				t.Fatal("dial succeeded, want a refusal")
 			}
@@ -127,14 +148,14 @@ func TestBridgeUnreachableTarget(t *testing.T) {
 	l := listen(t)
 	dead := l.Addr().String()
 	l.Close()
-	_, resp, err := dialBridge(t, bridge(t, dead, ""), nil)
+	_, resp, err := dialBridge(t, serve(t, dead, ""), nil)
 	if err == nil || resp == nil || resp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("dial = %v, %v; want status 502", resp, err)
 	}
 }
 
 func TestBridgeUnderStripPrefix(t *testing.T) {
-	server := httptest.NewServer(http.StripPrefix("/tcp/8883", ingress.Bridge(echoTarget(t, "fixed"), "")))
+	server := httptest.NewServer(http.StripPrefix("/tcp/8883", bridge.Handler(echoTarget(t, "fixed"), "")))
 	t.Cleanup(server.Close)
 	endpoint := "ws" + strings.TrimPrefix(server.URL, "http") + "/tcp/8883"
 	conn, _, err := dialBridge(t, endpoint, nil)

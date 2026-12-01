@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/theia-vision-inc/sbx/ingress"
+	"github.com/theia-vision-inc/sbx/ingress/bridge"
 )
 
 const domain = "sbx.test"
@@ -195,16 +196,16 @@ func listen(t *testing.T) net.Listener {
 	return l
 }
 
-// bridge serves ingress.Bridge to target and returns its ws:// endpoint.
-func bridge(t *testing.T, target, token string) string {
+// serveBridge serves bridge.Handler to target and returns its ws:// endpoint.
+func serveBridge(t *testing.T, target, token string) string {
 	t.Helper()
-	server := httptest.NewServer(ingress.Bridge(target, token))
+	server := httptest.NewServer(bridge.Handler(target, token))
 	t.Cleanup(server.Close)
 	return "ws" + strings.TrimPrefix(server.URL, "http") + "/"
 }
 
 func tokenHeader(token string) http.Header {
-	return http.Header{ingress.TokenHeader: []string{token}}
+	return http.Header{bridge.TokenHeader: []string{token}}
 }
 
 // browser trusts only ca and resolves every name to addr, as a wildcard DNS record would.
@@ -228,7 +229,7 @@ func TestBrowserReachesHTTPSName(t *testing.T) {
 	}))
 	t.Cleanup(guest.Close)
 	table := &routes{table: map[lookup]ingress.Route{
-		{"web-abc." + domain, 443}: {Endpoint: bridge(t, guest.Listener.Addr().String(), "tok"), Header: tokenHeader("tok")},
+		{"web-abc." + domain, 443}: {Endpoint: serveBridge(t, guest.Listener.Addr().String(), "tok"), Header: tokenHeader("tok")},
 	}}
 	in := start(t, ingress.Config{Certs: wildcard(t, ca), Resolve: table.resolve})
 
@@ -294,7 +295,7 @@ func TestMutualTLSPassesThrough(t *testing.T) {
 			guest, _ := mtlsGuest(t, deviceCA, name)
 			endpoint := "tcp://" + guest
 			if via == "bridge" {
-				endpoint = bridge(t, guest, "")
+				endpoint = serveBridge(t, guest, "")
 			}
 			table := &routes{table: map[lookup]ingress.Route{{name, 8883}: {Endpoint: endpoint}}}
 			in := start(t, ingress.Config{Certs: wildcard(t, newCA(t, "public")), Resolve: table.resolve}, 8883)

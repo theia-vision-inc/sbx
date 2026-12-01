@@ -94,7 +94,7 @@ type sandbox struct {
 
 func config(t *testing.T, s *spec.Spec) agent.Config {
 	t.Helper()
-	return agent.Config{Spec: s, Launch: agent.Launch{ID: "abc", Domain: "sbx.example.com"}, Dir: t.TempDir()}
+	return agent.Config{Spec: s, Launch: &agent.Launch{ID: "abc", Domain: "sbx.example.com"}, Dir: t.TempDir()}
 }
 
 func boot(t *testing.T, cfg agent.Config) *sandbox {
@@ -120,7 +120,7 @@ func boot(t *testing.T, cfg agent.Config) *sandbox {
 	}
 	t.Cleanup(stop)
 	headers := http.Header{}
-	if cfg.Launch.AgentToken != "" {
+	if cfg.Launch != nil && cfg.Launch.AgentToken != "" {
 		headers.Set(agent.TokenHeader, cfg.Launch.AgentToken)
 	}
 	return &sandbox{
