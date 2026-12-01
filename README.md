@@ -33,6 +33,10 @@ A build is content-addressed: the spec's image inputs and build context hash to 
 
 CI publishes a build by moving a pin, a name such as `theia/main` that points at an image key, and `sbx new` reads the pin to launch the latest published image. Pins live in a directory, in AWS SSM Parameter Store, or as tags in an OCI repository, picked by one location string; the location syntax and name rule are in [pin/README.md](pin/README.md), and why in [ADR 0003](docs/decisions/0003-pin-store.md).
 
+## The guest agent
+
+Inside every sandbox, `sbx-agent` starts the spec's services with the launch config's secrets and env injected, runs the readiness check, and serves exec, logs and deploy on port 19080, the API providers and the CLI reach through the `agent` client. `sbx deploy` sends the project files to it, and it runs the deploy hook and waits for ready again, so new code is live in seconds. The API and its rules are in [agent/README.md](agent/README.md), and why in [ADR 0006](docs/decisions/0006-guest-agent.md).
+
 ## Design defaults
 
 These are defaults, not requirements; each provider declares where it differs.

@@ -7,6 +7,8 @@
 | Project spec (`sbx.toml`): fields, loader, Theia fixture | [spec/](spec/README.md) |
 | Image builder: image key, registry cache check, buildx and devcontainer builds | [build/](build/README.md) |
 | Pin store: named image keys in a directory, SSM or an OCI tag | [pin/](pin/README.md) |
+| Guest agent: services, ready check, exec, logs, deploy, its client | [agent/](agent/README.md) |
+| The `sbx-agent` binary that runs in the guest | [cmd/](cmd/sbx-agent/README.md) |
 | Decisions | [docs/decisions/](docs/decisions/README.md) |
 | The local and CI gate | [bin/verify](bin/verify) |
 | CI, PR template, dependency updates | [.github/](.github/) |

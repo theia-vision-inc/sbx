@@ -7,3 +7,4 @@ Architecture decision records, one per topic, in [MADR](https://adr.github.io/ma
 | [0001](0001-project-spec.md) | The project spec is one TOML file of services, hooks and ports. |
 | [0002](0002-image-builder.md) | Images are keyed by their inputs and built per architecture with buildx. |
 | [0003](0003-pin-store.md) | A pin is a named image key in a directory, SSM or an OCI tag. |
+| [0006](0006-guest-agent.md) | A guest agent supervises the services and serves ready, exec, logs and deploy on port 19080. |

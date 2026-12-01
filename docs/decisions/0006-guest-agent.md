@@ -1,0 +1,35 @@
+# 0006 — A guest agent supervises the services and serves ready, exec, logs and deploy on port 19080
+
+## Context
+
+Every provider boots the same sandbox image, and something inside it has to turn the spec into a running stack: start each service as a process or a container, inject the secrets and per-sandbox config that must never be baked into the image, decide when the sandbox is ready, put new project files live for `sbx deploy`, and answer `exec` and `logs` for the provider interface. Providers differ in how they reach the guest (AWS's MicroVM ingress with a port-scoped token, a local port forward, a hosted SDK), so the guest side has to be one plain HTTP surface they all can front. Theia's reference is a Python deploy listener on 19080 beside a boot script that drives its stack; sbx needs the same for any spec, in the single static Go binary the project ships.
+
+## Decision
+
+[`agent`](../../agent/README.md) is one Go package with the server and its client, and [`cmd/sbx-agent`](../../cmd/sbx-agent/README.md) is the binary the image starts.
+
+- **One HTTP API on guest port 19080**: `GET /healthz`, `POST /exec`, `GET /logs`, `POST /deploy`, with NDJSON streams for everything that produces output over time. Plain HTTP, because the provider's ingress authenticates the port; a provider without one sets `agent_token` in the launch config, and every request must then carry `X-Sbx-Agent-Token`, compared in constant time, or gets 403.
+- **The launch config is the only source of secrets.** The agent reads `/run/sbx/launch.json` (or `--launch`) once at boot and refuses to start unless its `secrets` names are exactly the spec's. Values travel only in process environments: each service, the ready command, the deploy command and every exec get the agent's environment plus `SBX_ID`, `SBX_DOMAIN`, the service's `env`, the launch `env`, the secrets and an exec's own `env`, later entries winning. A container gets them as `docker run --env NAME` with the value in the docker CLI's environment, so no value appears on a command line. The agent logs names, programs and exit codes, never values, and writes nothing to disk but the project files and the deploy's spooled archive.
+- **Process services are supervised by the agent.** Each runs in its own process group from the project directory; when it exits the agent restarts it after a backoff that doubles from 1 s to 30 s and resets after a 30 s run, and stopping sends SIGTERM to the group, then SIGKILL after 5 s. Output lines go into a bounded per-service buffer of the last 1000 lines that `/logs` serves and follows; a follower that falls 256 lines behind loses lines rather than stalling the service.
+- **Container services are Docker's to supervise.** The agent removes any leftover `sbx-<service>` and runs `docker run --detach --name sbx-<service> --restart unless-stopped --network host`, with `--volume` per spec volume; host networking keeps every service on guest loopback, where the ready check and the ingress bridges expect it. `/logs` streams `docker logs`. The docker CLI is a seam: `Docker` runs it, and its failures are a `DockerError` with the command, exit status and last stderr line. A container that fails to start is logged and the agent keeps serving, so `exec` and `logs` can diagnose a sandbox that never turns ready.
+- **Ready is the spec's ready command exiting 0** since boot or the last deploy, retried every 500 ms within the ready timeout (`--ready-timeout`, 60 s by default, since the spec sets none). A deploy starts a new ready generation, so a check still running from before it can never mark the new code ready.
+- **Deploy swaps project files in place.** One deploy at a time; another gets 409. The gzip tar body is spooled to a temporary file before the first progress line, because Go's HTTP/1 server closes the request body once the response starts. Every entry is checked before any is written, with the rules of Python tarfile's `data` filter: absolute or escaping paths, symlinks or hard links that leave the project directory, and devices or pipes are refused; files keep only `0755` mode bits plus owner read and write. Extraction goes through `os.Root`, so no write follows an existing symlink out of the project. The agent then runs the spec's deploy command, streaming its output as progress, restarts every process service, and waits for ready, ending with `{"revision"}` or `{"error"}`.
+- **The client is the seam providers call.** `NewClient(baseURL, headers)` carries the provider's ingress headers and the agent token on every call; `Exec`, `Logs`, `Ready` and `Deploy` return one `*agent.Error` holding the HTTP status of a refusal, the sentence the agent reported, or the transport's cause.
+
+## Consequences
+
+- Deploy overlays the archive: files it lacks stay in the project directory, and the deploy command is where a project removes them.
+- A failed deploy leaves the sandbox not ready until a later deploy passes its ready check, since the stack may be half updated.
+- Process services restart on every deploy; a container whose code comes from the project files is restarted by the project's deploy command (`docker restart sbx-<service>`), because its image does not change.
+- The launch config is read once at boot: a sandbox restored from a snapshot keeps the secrets and env its agent booted with.
+- Docker keeps a container's environment in its own state on the guest disk; that disk belongs to the running sandbox, never to the image the builder pushes.
+- The agent and its process control are Unix-only (process groups and signals), which matches every guest and every host the CLI targets.
+
+## Alternatives
+
+- **systemd units generated from the spec.** systemd restarts and logs services well, but not every base image runs it as PID 1 (a container-built image or a devcontainer often does not), and exec, deploy and the ready report still need an API, so the agent would exist anyway with systemd beside it.
+- **supervisord or s6.** Both supervise processes, but each is another runtime in every image (Python for supervisord), neither serves exec or deploy, and s6's service directories would be generated from the spec just as the agent reads it directly.
+- **Docker's restart policy for every service.** It covers containers, which is why containers use it, but process services built into the image have no Docker around them, and Docker is supported, not required.
+- **gRPC or a WebSocket protocol.** Streaming NDJSON over plain HTTP passes through every provider ingress, including AWS's MicroVM ingress, and needs nothing beyond the standard library on either side.
+- **Writing secrets into an env file the services source.** It puts values on the guest disk and in every snapshot taken after boot; process environments hold them only in memory.
+- **Extracting with a library such as `mholt/archives`.** It unpacks many formats but does not apply tarfile's `data` rules; the standard library's `archive/tar` with `os.Root` enforces them in one small function.
