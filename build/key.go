@@ -27,12 +27,18 @@ func (e *IgnoreFileError) Error() string { return fmt.Sprintf("ignore file %s: %
 
 func (e *IgnoreFileError) Unwrap() error { return e.Err }
 
-type keyInputs struct {
+type baseInputs struct {
 	Dockerfile   string        `json:"dockerfile"`
 	Devcontainer string        `json:"devcontainer"`
 	Recipe       string        `json:"recipe"`
 	Pinned       []string      `json:"pinned"`
 	Files        []contextFile `json:"files"`
+}
+
+type imageInputs struct {
+	Base   string            `json:"base"`
+	Spec   string            `json:"spec"`
+	Agents map[string]string `json:"agents"`
 }
 
 type contextFile struct {
@@ -41,7 +47,26 @@ type contextFile struct {
 	Digest string      `json:"digest"`
 }
 
-func imageKey(dir string, s *spec.Spec) (ImageKey, error) {
+// imageKey is the key of the sandbox image: the base key, the spec file and every configured agent binary.
+func imageKey(base string, specFile []byte, agents map[string][]byte) (ImageKey, error) {
+	inputs := imageInputs{Base: base, Spec: hashOf(specFile), Agents: map[string]string{}}
+	for arch, binary := range agents {
+		inputs.Agents[arch] = hashOf(binary)
+	}
+	hash := sha256.New()
+	if err := json.NewEncoder(hash).Encode(inputs); err != nil {
+		return "", err
+	}
+	return ImageKey(hex.EncodeToString(hash.Sum(nil))), nil
+}
+
+func hashOf(body []byte) string {
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])
+}
+
+// baseKey is the key of the user image the Dockerfile or devcontainer.json builds.
+func baseKey(dir string, s *spec.Spec) (string, error) {
 	recipe := s.Image.Dockerfile
 	var ignoreFiles []string
 	if recipe != "" {
@@ -70,7 +95,7 @@ func imageKey(dir string, s *spec.Spec) (ImageKey, error) {
 	}
 	slices.Sort(pinned)
 	hash := sha256.New()
-	err = json.NewEncoder(hash).Encode(keyInputs{
+	err = json.NewEncoder(hash).Encode(baseInputs{
 		Dockerfile:   s.Image.Dockerfile,
 		Devcontainer: s.Image.Devcontainer,
 		Recipe:       recipeDigest,
@@ -80,7 +105,7 @@ func imageKey(dir string, s *spec.Spec) (ImageKey, error) {
 	if err != nil {
 		return "", err
 	}
-	return ImageKey(hex.EncodeToString(hash.Sum(nil))), nil
+	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 func ignoreMatcher(candidates []string) (*patternmatcher.PatternMatcher, string, error) {
@@ -139,8 +164,7 @@ func contextFiles(dir string, ignored *patternmatcher.PatternMatcher, ignoreFile
 		case entry.Type()&fs.ModeSymlink != 0:
 			var target string
 			target, err = os.Readlink(path)
-			sum := sha256.Sum256([]byte(target))
-			digest = hex.EncodeToString(sum[:])
+			digest = hashOf([]byte(target))
 		default:
 			return nil
 		}

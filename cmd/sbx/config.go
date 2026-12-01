@@ -23,6 +23,10 @@ type config struct {
 			Bucket string `toml:"bucket"`
 			Region string `toml:"region"`
 		} `toml:"s3_cache"`
+		Agent struct {
+			ARM64 string `toml:"arm64"`
+			AMD64 string `toml:"amd64"`
+		} `toml:"agent"`
 	} `toml:"build"`
 	Ingress struct {
 		Listen  string `toml:"listen"`

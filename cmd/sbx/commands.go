@@ -61,16 +61,27 @@ func (s *session) build(ctx context.Context, c *config, archs []string) (*spec.S
 	if err := c.need("build.repo", c.Build.Repo, "names the OCI repository images are pushed to"); err != nil {
 		return nil, "", err
 	}
-	sp, dir, err := s.spec()
+	agents := map[string]string{}
+	for arch, path := range map[string]string{"arm64": c.Build.Agent.ARM64, "amd64": c.Build.Agent.AMD64} {
+		if path != "" {
+			agents[arch] = path
+		}
+	}
+	for _, arch := range archs {
+		if err := c.need("build.agent."+arch, agents[arch], "names the sbx-agent binary built for linux/"+arch); err != nil {
+			return nil, "", err
+		}
+	}
+	sp, _, err := s.spec()
 	if err != nil {
 		return nil, "", err
 	}
-	b := build.Builder{Repo: c.Build.Repo, CLI: s.sys.build}
+	b := build.Builder{Repo: c.Build.Repo, CLI: s.sys.build, Agent: agents}
 	if cache := c.Build.S3Cache; cache != nil {
 		b.S3 = &build.S3Cache{Bucket: cache.Bucket, Region: cache.Region}
 	}
 	s.log.Info("Building the sandbox image", "spec", s.specFile, "archs", archs)
-	key, err := b.Build(ctx, dir, sp, archs)
+	key, err := b.Build(ctx, s.specFile, sp, archs)
 	return sp, key, err
 }
 
