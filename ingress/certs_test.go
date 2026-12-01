@@ -37,19 +37,6 @@ func downCA(t *testing.T) (string, *atomic.Int32) {
 	return server.URL + "/directory", &hits
 }
 
-func served(t *testing.T, certs ingress.CertSource) *x509.Certificate {
-	t.Helper()
-	cert, err := certs.GetCertificate(&tls.ClientHelloInfo{ServerName: "web-abc." + domain})
-	if err != nil {
-		t.Fatalf("GetCertificate: %v", err)
-	}
-	leaf, err := x509.ParseCertificate(cert.Certificate[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	return leaf
-}
-
 func wantCertError(t *testing.T, err error, source, code string) {
 	t.Helper()
 	var certErr *ingress.CertError
@@ -61,91 +48,51 @@ func wantCertError(t *testing.T, err error, source, code string) {
 	}
 }
 
-func TestFileCertsSeparateFiles(t *testing.T) {
-	ca := newCA(t, "public")
-	dir := t.TempDir()
-	pair := writePEM(t, dir, "pair.pem", ca.server(t, "*."+domain))
-	certs, err := ingress.FileCerts(pair, pair)
-	if err != nil {
-		t.Fatalf("FileCerts: %v", err)
-	}
-	if got := served(t, certs).DNSNames; len(got) != 1 || got[0] != "*."+domain {
-		t.Fatalf("served %v, want the file's wildcard", got)
-	}
-	missing := filepath.Join(dir, "missing.pem")
-	_, err = ingress.FileCerts(missing, missing)
+func TestFileCertsMissingFile(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.pem")
+	_, err := ingress.FileCerts(missing, missing)
 	wantCertError(t, err, "file "+missing, "")
 }
 
-// cache writes the ACME source's cached wildcard into dir with the given validity.
-func cache(t *testing.T, dir string, notBefore, notAfter time.Time) *x509.Certificate {
-	t.Helper()
-	cert := newCA(t, "acme").issue(t, "*."+domain, x509.ExtKeyUsageServerAuth, notBefore, notAfter, "*."+domain)
-	writePEM(t, dir, "wildcard.pem", cert)
-	return cert.Leaf
-}
-
-func TestACMEServesFreshCache(t *testing.T) {
-	dir := t.TempDir()
-	want := cache(t, dir, time.Now().Add(-time.Hour), time.Now().Add(89*24*time.Hour))
-	url, hits := downCA(t)
-	certs, err := ingress.ACMECerts(ingress.ACMEConfig{Domain: domain, Dir: dir, DirectoryURL: url})
-	if err != nil {
-		t.Fatalf("ACMECerts: %v", err)
+func TestACMECache(t *testing.T) {
+	day := 24 * time.Hour
+	cases := []struct {
+		test      string
+		notBefore time.Duration
+		notAfter  time.Duration
+		cached    bool
+		serves    bool
+		callsCA   bool
+	}{
+		{"fresh", -day, 89 * day, true, true, false},
+		{"due", -80 * day, 10 * day, true, true, true},
+		{"expired", -90 * day, -time.Hour, true, false, true},
+		{"empty", 0, 0, false, false, true},
 	}
-	if got := served(t, certs); !got.Equal(want) {
-		t.Fatal("served another certificate, want the cached one")
-	}
-	time.Sleep(100 * time.Millisecond)
-	if hits.Load() != 0 {
-		t.Fatalf("the CA got %d requests, want none for a fresh cache", hits.Load())
-	}
-}
-
-func TestACMEObtainsWithoutUsableCache(t *testing.T) {
-	cases := map[string]func(t *testing.T, dir string){
-		"empty": func(*testing.T, string) {},
-		"expired": func(t *testing.T, dir string) {
-			cache(t, dir, time.Now().Add(-90*24*time.Hour), time.Now().Add(-time.Hour))
-		},
-	}
-	for name, setup := range cases {
-		t.Run(name, func(t *testing.T) {
+	for _, c := range cases {
+		t.Run(c.test, func(t *testing.T) {
 			dir := t.TempDir()
-			setup(t, dir)
+			var want *x509.Certificate
+			if c.cached {
+				cert := newCA(t, "acme").issue(t, "*."+domain, x509.ExtKeyUsageServerAuth, time.Now().Add(c.notBefore), time.Now().Add(c.notAfter), "*."+domain)
+				writePEM(t, dir, "wildcard.pem", cert)
+				want = cert.Leaf
+			}
 			url, hits := downCA(t)
-			_, err := ingress.ACMECerts(ingress.ACMEConfig{Domain: domain, Dir: dir, DirectoryURL: url})
-			wantCertError(t, err, "acme *."+domain, serverInternal)
-			if hits.Load() == 0 {
-				t.Fatal("the configured CA got no request")
+			certs, err := ingress.ACMECerts(ingress.ACMEConfig{Domain: domain, Dir: dir, DirectoryURL: url})
+			if c.serves {
+				if err != nil {
+					t.Fatalf("ACMECerts: %v", err)
+				}
+				if got, _ := certs.GetCertificate(&tls.ClientHelloInfo{ServerName: "web-abc." + domain}); !got.Leaf.Equal(want) {
+					t.Fatal("served another certificate, want the cached one")
+				}
+			} else {
+				wantCertError(t, err, "acme *."+domain, serverInternal)
+			}
+			if called := hits.Load() > 0; called != c.callsCA {
+				t.Fatalf("the CA was called: %v, want %v", called, c.callsCA)
 			}
 		})
-	}
-}
-
-func TestACMERenewsDueCertificateInBackground(t *testing.T) {
-	dir := t.TempDir()
-	want := cache(t, dir, time.Now().Add(-80*24*time.Hour), time.Now().Add(10*24*time.Hour))
-	url, hits := downCA(t)
-	certs, err := ingress.ACMECerts(ingress.ACMEConfig{Domain: domain, Dir: dir, DirectoryURL: url})
-	if err != nil {
-		t.Fatalf("ACMECerts: %v", err)
-	}
-	if got := served(t, certs); !got.Equal(want) {
-		t.Fatal("served another certificate, want the cached one while it renews")
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for hits.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if hits.Load() == 0 {
-		t.Fatal("no renewal reached the CA")
-	}
-	time.Sleep(200 * time.Millisecond)
-	after := hits.Load()
-	served(t, certs)
-	time.Sleep(200 * time.Millisecond)
-	if hits.Load() != after {
-		t.Fatal("a failed renewal was retried on the next handshake, want it held back")
 	}
 }

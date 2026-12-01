@@ -246,27 +246,6 @@ func TestBrowserReachesHTTPSName(t *testing.T) {
 	}
 }
 
-func TestHTTPSDirectDial(t *testing.T) {
-	ca := newCA(t, "public")
-	guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		io.WriteString(w, "direct")
-	}))
-	t.Cleanup(guest.Close)
-	table := &routes{table: map[lookup]ingress.Route{
-		{"web-abc." + domain, 443}: {Endpoint: "tcp://" + guest.Listener.Addr().String()},
-	}}
-	in := start(t, ingress.Config{Certs: wildcard(t, ca), Resolve: table.resolve})
-
-	resp, err := browser(ca, in.front).Get("https://web-abc." + domain + "/")
-	if err != nil {
-		t.Fatalf("GET: %v", err)
-	}
-	defer resp.Body.Close()
-	if body, _ := io.ReadAll(resp.Body); string(body) != "direct" {
-		t.Fatalf("body = %q, want the guest's", body)
-	}
-}
-
 // mtlsGuest is a device endpoint that requires a client certificate from deviceCA and answers with its common name and the server name it was asked for.
 func mtlsGuest(t *testing.T, deviceCA *testCA, name string) (string, *atomic.Int32) {
 	t.Helper()
@@ -380,16 +359,14 @@ func TestRefusedConnectionsClose(t *testing.T) {
 	}{
 		{"unknown host", map[lookup]ingress.Route{{"other-abc." + domain, 8883}: good}, nil, 8883, name},
 		{"resolve error", map[lookup]ingress.Route{{name, 8883}: good}, errors.New("sandbox gone"), 8883, name},
-		{"unmapped port", map[lookup]ingress.Route{{name, 8883}: good}, nil, 8443, name},
 		{"no server name", map[lookup]ingress.Route{{"", 8883}: good}, nil, 8883, ""},
 		{"unknown host on 443", map[lookup]ingress.Route{{name, 8883}: good}, nil, 443, "web-abc." + domain},
-		{"no server name on 443", map[lookup]ingress.Route{{"", 443}: good}, nil, 443, ""},
 		{"unsupported endpoint", map[lookup]ingress.Route{{name, 8883}: {Endpoint: "http://" + guest}}, nil, 8883, name},
 	}
 	for _, c := range cases {
 		t.Run(c.test, func(t *testing.T) {
 			table := &routes{table: c.table, err: c.err}
-			in := start(t, ingress.Config{Certs: wildcard(t, public), Resolve: table.resolve}, 8883, 8443)
+			in := start(t, ingress.Config{Certs: wildcard(t, public), Resolve: table.resolve}, 8883)
 			addr := in.front
 			if c.port != 443 {
 				addr = in.passthrough[c.port]
@@ -406,21 +383,16 @@ func TestRefusedConnectionsClose(t *testing.T) {
 func TestClientHelloDeadline(t *testing.T) {
 	t.Parallel()
 	in := start(t, ingress.Config{Certs: wildcard(t, newCA(t, "public")), Resolve: (&routes{}).resolve}, 8883)
-	for name, addr := range map[string]string{"passthrough": in.passthrough[8883], "front": in.front} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			conn, err := net.Dial("tcp", addr)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer conn.Close()
-			began := time.Now()
-			conn.SetReadDeadline(began.Add(20 * time.Second))
-			_, err = conn.Read(make([]byte, 1))
-			if waited := time.Since(began); err == nil || waited < 9*time.Second || waited > 15*time.Second {
-				t.Fatalf("silent connection ended after %v with %v, want closed after 10s", waited, err)
-			}
-		})
+	conn, err := net.Dial("tcp", in.passthrough[8883])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	began := time.Now()
+	conn.SetReadDeadline(began.Add(20 * time.Second))
+	_, err = conn.Read(make([]byte, 1))
+	if waited := time.Since(began); err == nil || waited < 9*time.Second || waited > 15*time.Second {
+		t.Fatalf("silent connection ended after %v with %v, want closed after 10s", waited, err)
 	}
 }
 

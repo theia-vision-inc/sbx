@@ -15,7 +15,7 @@ Every sandbox gets a public HTTPS name, `<port>-<id>.<domain>`, that a browser o
 - **The bridge is bound to one target.** `Bridge(target, token)` answers only `/` with no query, checks `X-Sbx-Bridge-Token` in constant time when it has a token, dials its fixed target before accepting the upgrade and has no other handler, so no request chooses where it connects. A provider whose own ingress authenticates and strips its credentials runs it with no token.
 - **No WebSocket pings.** Neither side sends them, so an idle connection carries only the application's own keepalives and an idle sandbox can suspend.
 - **Idle stop.** `Run` returns once `Idle` has passed with no connection open, counting from its start and from each last close, so the process starts and stops with demand.
-- **Certificates come from one `CertSource` with two implementations.** `FileCerts` loads a PEM chain and key, the private-CA option and any certificate obtained elsewhere. `ACMECerts` obtains `*.<domain>` from an ACME CA by DNS-01 with `go-acme/lego` v4 and its Route 53 provider, caches the certificate and account key in a directory so a restart after idle reuses them, obtains before serving when the cache is missing or expired, and renews in the background once two thirds of the certificate's life has passed, retrying a failure hourly. A failure is a `CertError` with the ACME problem type as its code.
+- **Certificates come from one `CertSource` with two implementations.** `FileCerts` loads a PEM chain and key, the private-CA option and any certificate obtained elsewhere. `ACMECerts` obtains `*.<domain>` from an ACME CA by DNS-01 with `go-acme/lego` v4 and its Route 53 provider, caches the certificate in a directory so a restart after idle reuses it, and at start obtains a new one, under a new account key, once two thirds of the cached one's life has passed or when there is none. A failure is a `CertError` with the ACME problem type as its code.
 
 ## Consequences
 
@@ -23,7 +23,8 @@ Every sandbox gets a public HTTPS name, `<port>-<id>.<domain>`, that a browser o
 - The front does not add `X-Forwarded-*` headers or check a request's `Host` against the server name; the guest sees the browser's own request.
 - ACME DNS-01 works with Route 53 only. Another DNS host is one more lego provider import, or a wildcard issued by any ACME client and served through `FileCerts`.
 - lego v4.33.0 is the last release whose module declares Go 1.24; a later one needs the module's Go version raised.
-- A renewal starts from a handshake, so an ingress with no traffic never renews; it stops when idle, and the next start renews a certificate that has expired.
+- Renewal happens only at start, which idle stop makes frequent. A run longer than a third of the certificate's life, such as one held up by devices that never disconnect, serves it until it expires; the next start renews it.
+- With one issuance every two thirds of a certificate's life, a new ACME account each time costs nothing, so no account key is kept.
 - The tests run the front, the router and the bridges end to end over loopback with an in-test CA, and the ACME source against a fake directory that refuses; issuance against a real CA and DNS-01 through Route 53 are not exercised by them.
 
 ## Alternatives

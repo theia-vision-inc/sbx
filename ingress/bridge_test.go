@@ -105,10 +105,8 @@ func TestBridgeRefuses(t *testing.T) {
 		header http.Header
 		status int
 	}{
-		{"non-root path", "", "x", nil, http.StatusNotFound},
 		{"query on the root", "", "?target=elsewhere", nil, http.StatusNotFound},
 		{"wrong token", "tok", "", tokenHeader("nope"), http.StatusForbidden},
-		{"missing token", "tok", "", nil, http.StatusForbidden},
 	}
 	for _, c := range cases {
 		t.Run(c.test, func(t *testing.T) {

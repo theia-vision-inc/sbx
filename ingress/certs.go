@@ -6,14 +6,11 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
-	"sync"
 	"time"
 
 	"github.com/go-acme/lego/v4/acme"
@@ -23,8 +20,6 @@ import (
 	"github.com/go-acme/lego/v4/providers/dns/route53"
 	"github.com/go-acme/lego/v4/registration"
 )
-
-const renewRetry = time.Hour
 
 // CertSource serves the front's certificate for *.<domain>.
 type CertSource interface {
@@ -53,94 +48,57 @@ func FileCerts(certFile, keyFile string) (CertSource, error) {
 	if err != nil {
 		return nil, &CertError{Source: "file " + certFile, Err: err}
 	}
-	return fileCerts{cert: &cert}, nil
+	return staticCert{cert: &cert}, nil
 }
 
-type fileCerts struct{ cert *tls.Certificate }
+type staticCert struct{ cert *tls.Certificate }
 
-func (f fileCerts) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) { return f.cert, nil }
+func (s staticCert) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	return s.cert, nil
+}
 
-// ACMEConfig names the wildcard's domain, the directory caching it and its account key, and the CA's directory URL (empty for Let's Encrypt).
+// ACMEConfig names the wildcard's domain, the directory caching it, and the CA's directory URL (empty for Let's Encrypt).
 type ACMEConfig struct {
 	Domain       string
 	Dir          string
 	DirectoryURL string
 }
 
-// ACMECerts serves a wildcard for *.<Domain> obtained by DNS-01 through Route 53, cached in Dir and renewed in the background once two thirds of its life has passed.
+// ACMECerts serves a wildcard for *.<Domain> obtained by DNS-01 through Route 53 and cached in Dir, obtained again at start once two thirds of its life has passed.
 func ACMECerts(cfg ACMEConfig) (CertSource, error) {
-	a := &acmeCerts{cfg: cfg}
-	cached, err := tls.LoadX509KeyPair(a.path(), a.path())
-	if err == nil && time.Now().Before(cached.Leaf.NotAfter) {
-		a.cert = &cached
-		return a, nil
+	path := filepath.Join(cfg.Dir, "wildcard.pem")
+	cached, cacheErr := tls.LoadX509KeyPair(path, path)
+	if cacheErr == nil && time.Since(cached.Leaf.NotBefore) < cached.Leaf.NotAfter.Sub(cached.Leaf.NotBefore)*2/3 {
+		return staticCert{cert: &cached}, nil
 	}
-	if err := a.obtain(); err != nil {
+	pair, err := obtain(cfg, path)
+	if err == nil {
+		return staticCert{cert: pair}, nil
+	}
+	code := ""
+	if problem := (*acme.ProblemDetails)(nil); errors.As(err, &problem) {
+		code = problem.Type
+	}
+	err = &CertError{Source: "acme *." + cfg.Domain, Code: code, Err: err}
+	if cacheErr == nil && time.Now().Before(cached.Leaf.NotAfter) {
+		slog.Warn("Certificate renewal failed, serving the cached one", "domain", cfg.Domain, "not_after", cached.Leaf.NotAfter, "error", err)
+		return staticCert{cert: &cached}, nil
+	}
+	return nil, err
+}
+
+func obtain(cfg ACMEConfig, path string) (*tls.Certificate, error) {
+	if err := os.MkdirAll(cfg.Dir, 0o700); err != nil {
 		return nil, err
 	}
-	return a, nil
-}
-
-type acmeCerts struct {
-	cfg      ACMEConfig
-	mu       sync.Mutex
-	cert     *tls.Certificate
-	renewing bool
-	nextTry  time.Time
-}
-
-func (a *acmeCerts) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	leaf := a.cert.Leaf
-	renewAt := leaf.NotAfter.Add(-leaf.NotAfter.Sub(leaf.NotBefore) / 3)
-	if now := time.Now(); now.After(renewAt) && now.After(a.nextTry) && !a.renewing {
-		a.renewing = true
-		go a.renew()
-	}
-	return a.cert, nil
-}
-
-func (a *acmeCerts) renew() {
-	err := a.obtain()
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.renewing = false
-	if err != nil {
-		a.nextTry = time.Now().Add(renewRetry)
-		slog.Warn("Certificate renewal failed", "domain", a.cfg.Domain, "retry_in", renewRetry.String(), "error", err)
-	}
-}
-
-func (a *acmeCerts) path() string { return filepath.Join(a.cfg.Dir, "wildcard.pem") }
-
-func (a *acmeCerts) obtain() error {
-	pair, err := a.request()
-	if err != nil {
-		code := ""
-		if problem := (*acme.ProblemDetails)(nil); errors.As(err, &problem) {
-			code = problem.Type
-		}
-		return &CertError{Source: "acme *." + a.cfg.Domain, Code: code, Err: err}
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.cert = pair
-	return nil
-}
-
-func (a *acmeCerts) request() (*tls.Certificate, error) {
-	if err := os.MkdirAll(a.cfg.Dir, 0o700); err != nil {
-		return nil, err
-	}
-	key, err := a.accountKey()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}
 	user := &acmeUser{key: key}
 	config := lego.NewConfig(user)
-	if a.cfg.DirectoryURL != "" {
-		config.CADirURL = a.cfg.DirectoryURL
+	if cfg.DirectoryURL != "" {
+		config.CADirURL = cfg.DirectoryURL
 	}
 	config.Certificate.KeyType = certcrypto.EC256
 	client, err := lego.NewClient(config)
@@ -157,7 +115,7 @@ func (a *acmeCerts) request() (*tls.Certificate, error) {
 	if user.reg, err = client.Registration.Register(registration.RegisterOptions{TermsOfServiceAgreed: true}); err != nil {
 		return nil, err
 	}
-	res, err := client.Certificate.Obtain(certificate.ObtainRequest{Domains: []string{"*." + a.cfg.Domain}, Bundle: true})
+	res, err := client.Certificate.Obtain(certificate.ObtainRequest{Domains: []string{"*." + cfg.Domain}, Bundle: true})
 	if err != nil {
 		return nil, err
 	}
@@ -166,43 +124,11 @@ func (a *acmeCerts) request() (*tls.Certificate, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := writeFile(a.path(), combined); err != nil {
+	if err := writeFile(path, combined); err != nil {
 		return nil, err
 	}
-	slog.Info("Certificate obtained", "domain", a.cfg.Domain, "not_after", pair.Leaf.NotAfter)
+	slog.Info("Certificate obtained", "domain", cfg.Domain, "not_after", pair.Leaf.NotAfter)
 	return &pair, nil
-}
-
-func (a *acmeCerts) accountKey() (crypto.Signer, error) {
-	path := filepath.Join(a.cfg.Dir, "account.key")
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err != nil {
-			return nil, err
-		}
-		der, err := x509.MarshalPKCS8PrivateKey(key)
-		if err != nil {
-			return nil, err
-		}
-		return key, writeFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
-	}
-	if err != nil {
-		return nil, err
-	}
-	block, _ := pem.Decode(data)
-	if block == nil {
-		return nil, fmt.Errorf("%s holds no PEM key", path)
-	}
-	key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-	if err != nil {
-		return nil, err
-	}
-	signer, ok := key.(crypto.Signer)
-	if !ok {
-		return nil, fmt.Errorf("%s holds a key that cannot sign", path)
-	}
-	return signer, nil
 }
 
 func writeFile(path string, data []byte) error {
