@@ -14,6 +14,7 @@ import (
 )
 
 const minimal = `
+ready = ["true"]
 name = "demo"
 
 [image]
@@ -21,9 +22,6 @@ dockerfile = "Dockerfile"
 
 [services.web]
 command = ["./web"]
-
-[ready]
-command = ["true"]
 `
 
 func write(t *testing.T, body string) string {
@@ -65,7 +63,7 @@ func TestLoadTheiaStack(t *testing.T) {
 	if got.Name != "theia" {
 		t.Errorf("Name = %q", got.Name)
 	}
-	if got.Image.Dockerfile != "infra/sandbox/Dockerfile" || got.Image.Context != "." || len(got.Image.Pull) != 2 {
+	if got.Image.Dockerfile != "infra/sandbox/Dockerfile" || len(got.Image.Pull) != 2 {
 		t.Errorf("Image = %+v", got.Image)
 	}
 	floci := got.Services["floci"]
@@ -75,11 +73,8 @@ func TestLoadTheiaStack(t *testing.T) {
 	if chrome := got.Services["chrome"]; chrome.Image != "" || chrome.Command[0] != "google-chrome" {
 		t.Errorf("chrome = %+v", chrome)
 	}
-	if got.Ready.Timeout != 25*time.Second {
-		t.Errorf("Ready.Timeout = %v", got.Ready.Timeout)
-	}
-	if got.Deploy == nil || len(got.Deploy.Paths) != 5 {
-		t.Errorf("Deploy = %+v", got.Deploy)
+	if got.Ready[0] != "curl" || got.Deploy[0] != "/opt/theia/.venv/bin/python" {
+		t.Errorf("Ready = %v, Deploy = %v", got.Ready, got.Deploy)
 	}
 	wantPorts := map[string]spec.Port{
 		"core":   {Protocol: spec.ProtocolHTTPS, Guest: 4443},
@@ -100,29 +95,13 @@ func TestLoadTheiaStack(t *testing.T) {
 	}
 }
 
-func TestLoadAppliesDefaults(t *testing.T) {
-	got, err := spec.Load(write(t, minimal))
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if got.Image.Context != "." {
-		t.Errorf("Image.Context = %q, want .", got.Image.Context)
-	}
-	if got.Ready.Timeout != spec.DefaultReadyTimeout {
-		t.Errorf("Ready.Timeout = %v", got.Ready.Timeout)
-	}
-	if got.Deploy != nil || got.Policy != (spec.Policy{}) || len(got.Ports) != 0 {
-		t.Errorf("optional sections = %+v %+v %+v", got.Deploy, got.Policy, got.Ports)
-	}
-}
-
 func TestLoadAcceptsDevcontainer(t *testing.T) {
 	body := strings.Replace(minimal, `dockerfile = "Dockerfile"`, `devcontainer = ".devcontainer/devcontainer.json"`, 1)
 	got, err := spec.Load(write(t, body))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if got.Image.Devcontainer != ".devcontainer/devcontainer.json" || got.Image.Context != "" {
+	if got.Image.Devcontainer != ".devcontainer/devcontainer.json" {
 		t.Errorf("Image = %+v", got.Image)
 	}
 }
@@ -139,37 +118,25 @@ func TestLoadNamesTheInvalidField(t *testing.T) {
 		{"name not a DNS label", `name = "demo"`, `name = "Demo_App"`, "name"},
 		{"no image source", `dockerfile = "Dockerfile"`, ``, "image"},
 		{"two image sources", `dockerfile = "Dockerfile"`, "dockerfile = \"Dockerfile\"\ndevcontainer = \"d.json\"", "image"},
-		{"context with devcontainer", `dockerfile = "Dockerfile"`, "devcontainer = \"d.json\"\ncontext = \".\"", "image.context"},
 		{"dockerfile outside the project", `dockerfile = "Dockerfile"`, `dockerfile = "../Dockerfile"`, "image.dockerfile"},
-		{"absolute context", `dockerfile = "Dockerfile"`, "dockerfile = \"Dockerfile\"\ncontext = \"/src\"", "image.context"},
 		{"unpinned pull", `dockerfile = "Dockerfile"`, "dockerfile = \"Dockerfile\"\npull = [\"postgres:18\"]", "image.pull[0]"},
 		{"no services", "[services.web]\ncommand = [\"./web\"]", ``, "services"},
 		{"service with image and command", `command = ["./web"]`, "command = [\"./web\"]\nimage = \"a@sha256:" + strings.Repeat("a", 64) + "\"", "services.web"},
 		{"service with neither", `command = ["./web"]`, `env = { A = "b" }`, "services.web"},
 		{"unpinned container", `command = ["./web"]`, `image = "nginx:latest"`, "services.web.image"},
-		{"args on a process", `command = ["./web"]`, "command = [\"./web\"]\nargs = [\"-v\"]", "services.web.args"},
 		{"volumes on a process", `command = ["./web"]`, "command = [\"./web\"]\nvolumes = [\"/a:/b\"]", "services.web.volumes"},
-		{"relative volume", `command = ["./web"]`, "image = \"a@sha256:" + strings.Repeat("a", 64) + "\"\nvolumes = [\"data:/data\"]", "services.web.volumes[0]"},
-		{"bad env name", `command = ["./web"]`, "command = [\"./web\"]\nenv = { \"1A\" = \"b\" }", "services.web.env.1A"},
 		{"empty command", `command = ["./web"]`, `command = []`, "services.web"},
-		{"service name not a DNS label", "[services.web]", "[services.Web_1]", "services.Web_1"},
-		{"missing ready", "[ready]\ncommand = [\"true\"]", ``, "ready.command"},
-		{"bad ready timeout", `command = ["true"]`, "command = [\"true\"]\ntimeout = \"soon\"", "ready.timeout"},
-		{"negative ready timeout", `command = ["true"]`, "command = [\"true\"]\ntimeout = \"-1s\"", "ready.timeout"},
-		{"empty seed", `name = "demo"`, "name = \"demo\"\nseed = []", "seed"},
-		{"deploy without command", `name = "demo"`, "name = \"demo\"\n[deploy]\npaths = [\"src\"]", "deploy.command"},
-		{"deploy path outside", `name = "demo"`, "name = \"demo\"\n[deploy]\ncommand = [\"d\"]\npaths = [\"../x\"]", "deploy.paths[0]"},
+		{"missing ready", `ready = ["true"]`, ``, "ready"},
 		{"unknown protocol", `name = "demo"`, "name = \"demo\"\n[ports.web]\nprotocol = \"udp\"\nguest = 80", "ports.web.protocol"},
 		{"guest port out of range", `name = "demo"`, "name = \"demo\"\n[ports.web]\nprotocol = \"https\"\nguest = 70000", "ports.web.guest"},
 		{"public on https", `name = "demo"`, "name = \"demo\"\n[ports.web]\nprotocol = \"https\"\nguest = 80\npublic = 443", "ports.web.public"},
 		{"tls without public", `name = "demo"`, "name = \"demo\"\n[ports.mqtt]\nprotocol = \"tls\"\nguest = 8883", "ports.mqtt.public"},
 		{"port name not a DNS label", `name = "demo"`, "name = \"demo\"\n[ports.Web]\nprotocol = \"https\"\nguest = 80", "ports.Web"},
 		{"bad secret name", `name = "demo"`, "name = \"demo\"\nsecrets = [\"api-key\"]", "secrets[0]"},
-		{"duplicate secret", `name = "demo"`, "name = \"demo\"\nsecrets = [\"KEY\", \"KEY\"]", "secrets[1]"},
 		{"bad policy duration", `name = "demo"`, "name = \"demo\"\n[policy]\nidle = \"15 minutes\"", "policy.idle"},
 		{"negative max lifetime", `name = "demo"`, "name = \"demo\"\n[policy]\nmax_lifetime = \"-8h\"", "policy.max_lifetime"},
 		{"unknown key", `name = "demo"`, "name = \"demo\"\nservics = 1", "servics"},
-		{"wrong type", `command = ["true"]`, `command = "true"`, "ready.command"},
+		{"wrong type", `ready = ["true"]`, `ready = "true"`, "ready"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -202,7 +169,7 @@ func TestLoadNamesTheFileAndLineOfASyntaxError(t *testing.T) {
 	if !errors.As(err, &specErr) || specErr.File != path || errors.Unwrap(err) == nil {
 		t.Fatalf("Load error = %#v", err)
 	}
-	if !strings.Contains(err.Error(), path+":") || !strings.Contains(err.Error(), "line 13") {
+	if !strings.Contains(err.Error(), path+":") || !strings.Contains(err.Error(), "line 11") {
 		t.Errorf("Error() = %q", err.Error())
 	}
 }

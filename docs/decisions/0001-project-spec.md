@@ -21,7 +21,7 @@ A project describes itself in one `sbx.toml` file, loaded by [`spec`](../../spec
 
 - One spec runs unchanged on every provider; anything provider-specific belongs to the provider, never the spec.
 - A floating tag such as `postgres:18` is refused, so authors resolve digests before committing a spec.
-- A container that needs flags beyond `args`, `env` and `volumes` is started from the seed step or wrapped as a process service.
+- A container that needs settings beyond `env` and `volumes` is started from the seed step or wrapped as a process service.
 
 ## Alternatives
 

@@ -8,6 +8,7 @@ A project describes its sandbox in one `sbx.toml`: the base image, its services,
 
 ```toml
 name = "demo"
+ready = ["curl", "-fsS", "http://127.0.0.1:8080/healthz"]
 secrets = ["API_KEY"]
 
 [image]
@@ -18,9 +19,6 @@ image = "docker.io/library/postgres:18@sha256:<64 hex>"
 
 [services.web]
 command = ["./web"]
-
-[ready]
-command = ["curl", "-fsS", "http://127.0.0.1:8080/healthz"]
 
 [ports.web]
 protocol = "https"

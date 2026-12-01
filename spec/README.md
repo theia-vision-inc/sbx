@@ -5,7 +5,7 @@ The project spec: one `sbx.toml` that says what goes into a sandbox image and ho
 | File | What it does |
 | :--- | :--- |
 | `spec.go` | The `Spec` types, `Load`, and the validation behind every rule below. |
-| `spec_test.go` | Loads Theia's stack, checks the defaults, and checks that each invalid spec fails naming its field. |
+| `spec_test.go` | Loads Theia's stack and a devcontainer spec, and checks that each invalid spec fails naming its field. |
 | `testdata/theia.toml` | Theia's sandbox stack written as a spec, the fixture that proves a real multi-service stack fits. |
 
 ## Fields
@@ -14,14 +14,12 @@ The project spec: one `sbx.toml` that says what goes into a sandbox image and ho
 | :--- | :--- | :--- |
 | `name` | yes | A DNS label: lowercase letters, digits and hyphens, at most 63. |
 | `image.dockerfile` or `image.devcontainer` | exactly one | A relative path inside the project. |
-| `image.context` | no | Dockerfile only; a relative path inside the project, `.` by default. |
 | `image.pull` | no | Extra images pre-pulled into the sandbox image, each pinned as `<image>@sha256:<64 hex>`. |
-| `services.<name>` | at least one | A DNS-label name, and either `image` (a container, pinned by digest, with optional `args` and `volumes` of `<guest path>:<container path>`) or `command` (a process built into the image), never both. `env` sets variables for either. |
+| `services.<name>` | at least one | Either `image` (a container, pinned by digest, with optional `volumes`) or `command` (a process built into the image), never both. `env` sets variables for either. |
 | `seed` | no | A command run once while preparing the image, after the services start. |
-| `ready.command` | yes | The readiness check: the sandbox is ready once it exits 0. |
-| `ready.timeout` | no | A positive Go duration, 60s by default. |
-| `deploy.command`, `deploy.paths` | no | The hook that puts new project files live, and the relative paths it is sent. |
-| `ports.<name>` | no | A DNS-label name, a `guest` port and a `protocol`. `https` is served on 443 at `https://<name>-<id>.<domain>` with the wildcard certificate. `tls` passes raw TLS through untouched on its `public` port, routed by the same name as SNI, so clients can do their own mutual TLS. |
+| `ready` | yes | The readiness check: the sandbox is ready once it exits 0. |
+| `deploy` | no | The hook that puts new project files live in a running sandbox. |
+| `ports.<name>` | no | A DNS-label name, a `guest` port and a `protocol`: `https` (served on 443 at `<name>-<id>.<domain>`) or `tls` (passed through untouched on its `public` port). |
 | `secrets` | no | Environment variable names whose values are injected at launch into every service, seed, ready and deploy command, and never baked into the image. |
 | `policy.idle`, `policy.suspended_ttl`, `policy.max_lifetime` | no | Go durations for idle suspend, how long a suspended sandbox lives, and total lifetime; unset leaves the provider's default. |
 

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -22,56 +21,39 @@ const (
 	ProtocolTLS   = "tls"
 )
 
-// DefaultReadyTimeout bounds the readiness check when the spec sets no timeout.
-const DefaultReadyTimeout = 60 * time.Second
-
 // Spec is a validated project spec.
 type Spec struct {
-	Name     string
-	Image    Image
-	Services map[string]Service
-	Seed     []string
-	Ready    Ready
-	Deploy   *Deploy
-	Ports    map[string]Port
-	Secrets  []string
-	Policy   Policy
+	Name     string             `toml:"name"`
+	Image    Image              `toml:"image"`
+	Services map[string]Service `toml:"services"`
+	Seed     []string           `toml:"seed"`
+	Ready    []string           `toml:"ready"`
+	Deploy   []string           `toml:"deploy"`
+	Ports    map[string]Port    `toml:"ports"`
+	Secrets  []string           `toml:"secrets"`
+	Policy   Policy             `toml:"-"`
 }
 
-// Image is the base the sandbox image builds from: a Dockerfile with its context, or a devcontainer.
+// Image is the base the sandbox image builds from, plus images pre-pulled into it.
 type Image struct {
-	Dockerfile   string
-	Devcontainer string
-	Context      string
-	Pull         []string
+	Dockerfile   string   `toml:"dockerfile"`
+	Devcontainer string   `toml:"devcontainer"`
+	Pull         []string `toml:"pull"`
 }
 
 // Service runs either as a container from a pinned Image or as a Command built into the sandbox image.
 type Service struct {
-	Image   string
-	Args    []string
-	Command []string
-	Env     map[string]string
-	Volumes []string
-}
-
-// Ready is the project's readiness check: the sandbox is ready once Command exits 0 within Timeout.
-type Ready struct {
-	Command []string
-	Timeout time.Duration
-}
-
-// Deploy is the hook that puts new project files, taken from Paths, live in a running sandbox.
-type Deploy struct {
-	Command []string
-	Paths   []string
+	Image   string            `toml:"image"`
+	Command []string          `toml:"command"`
+	Env     map[string]string `toml:"env"`
+	Volumes []string          `toml:"volumes"`
 }
 
 // Port is a guest port published under the port's name; Public is set only for TLS passthrough.
 type Port struct {
-	Protocol string
-	Guest    int
-	Public   int
+	Protocol string `toml:"protocol"`
+	Guest    int    `toml:"guest"`
+	Public   int    `toml:"public"`
 }
 
 // Policy is the sandbox lifecycle; a zero duration leaves the provider's own default.
@@ -112,44 +94,12 @@ func (e *Error) Error() string {
 func (e *Error) Unwrap() error { return e.Err }
 
 type document struct {
-	Name     string                     `toml:"name"`
-	Image    imageDocument              `toml:"image"`
-	Services map[string]serviceDocument `toml:"services"`
-	Seed     *[]string                  `toml:"seed"`
-	Ready    struct {
-		Command []string `toml:"command"`
-		Timeout *string  `toml:"timeout"`
-	} `toml:"ready"`
-	Deploy *struct {
-		Command []string `toml:"command"`
-		Paths   []string `toml:"paths"`
-	} `toml:"deploy"`
-	Ports map[string]struct {
-		Protocol string `toml:"protocol"`
-		Guest    int    `toml:"guest"`
-		Public   int    `toml:"public"`
-	} `toml:"ports"`
-	Secrets []string `toml:"secrets"`
-	Policy  struct {
+	Spec
+	Policy struct {
 		Idle         string `toml:"idle"`
 		SuspendedTTL string `toml:"suspended_ttl"`
 		MaxLifetime  string `toml:"max_lifetime"`
 	} `toml:"policy"`
-}
-
-type imageDocument struct {
-	Dockerfile   string   `toml:"dockerfile"`
-	Devcontainer string   `toml:"devcontainer"`
-	Context      *string  `toml:"context"`
-	Pull         []string `toml:"pull"`
-}
-
-type serviceDocument struct {
-	Image   string            `toml:"image"`
-	Args    []string          `toml:"args"`
-	Command []string          `toml:"command"`
-	Env     map[string]string `toml:"env"`
-	Volumes []string          `toml:"volumes"`
 }
 
 var (
@@ -206,24 +156,21 @@ func (v *validator) fail(field, format string, args ...any) {
 }
 
 func (v *validator) spec(doc *document) *Spec {
-	if !dnsLabel.MatchString(doc.Name) {
+	spec := &doc.Spec
+	if !dnsLabel.MatchString(spec.Name) {
 		v.fail("name", "must be a DNS label: lowercase letters, digits and hyphens, at most 63")
 	}
-	spec := &Spec{
-		Name:     doc.Name,
-		Image:    v.image(doc.Image),
-		Services: v.services(doc.Services),
+	v.image(spec.Image)
+	v.services(spec.Services)
+	if len(spec.Ready) == 0 {
+		v.fail("ready", "must name the readiness check")
 	}
-	if doc.Seed != nil {
-		if len(*doc.Seed) == 0 {
-			v.fail("seed", "must name a command when set")
+	v.ports(spec.Ports)
+	for i, name := range spec.Secrets {
+		if !envName.MatchString(name) {
+			v.fail(fmt.Sprintf("secrets[%d]", i), "must be an environment variable name")
 		}
-		spec.Seed = *doc.Seed
 	}
-	spec.Ready = v.ready(doc)
-	spec.Deploy = v.deploy(doc)
-	spec.Ports = v.ports(doc)
-	spec.Secrets = v.secrets(doc.Secrets)
 	spec.Policy = Policy{
 		Idle:         v.duration("policy.idle", doc.Policy.Idle),
 		SuspendedTTL: v.duration("policy.suspended_ttl", doc.Policy.SuspendedTTL),
@@ -232,108 +179,46 @@ func (v *validator) spec(doc *document) *Spec {
 	return spec
 }
 
-func (v *validator) image(doc imageDocument) Image {
-	image := Image{Dockerfile: doc.Dockerfile, Devcontainer: doc.Devcontainer, Pull: doc.Pull}
+func (v *validator) image(image Image) {
 	switch {
-	case doc.Dockerfile == "" && doc.Devcontainer == "":
+	case image.Dockerfile == "" && image.Devcontainer == "":
 		v.fail("image", "needs a dockerfile or a devcontainer")
-	case doc.Dockerfile != "" && doc.Devcontainer != "":
+	case image.Dockerfile != "" && image.Devcontainer != "":
 		v.fail("image", "takes a dockerfile or a devcontainer, not both")
-	case doc.Devcontainer != "":
-		v.projectPath("image.devcontainer", doc.Devcontainer)
-		if doc.Context != nil {
-			v.fail("image.context", "applies only to a dockerfile")
-		}
+	case image.Devcontainer != "":
+		v.projectPath("image.devcontainer", image.Devcontainer)
 	default:
-		v.projectPath("image.dockerfile", doc.Dockerfile)
-		image.Context = "."
-		if doc.Context != nil {
-			image.Context = *doc.Context
-		}
-		v.projectPath("image.context", image.Context)
+		v.projectPath("image.dockerfile", image.Dockerfile)
 	}
-	for i, ref := range doc.Pull {
+	for i, ref := range image.Pull {
 		v.pinned(fmt.Sprintf("image.pull[%d]", i), ref)
 	}
-	return image
 }
 
-func (v *validator) services(docs map[string]serviceDocument) map[string]Service {
-	if len(docs) == 0 {
+func (v *validator) services(services map[string]Service) {
+	if len(services) == 0 {
 		v.fail("services", "needs at least one service")
 	}
-	services := make(map[string]Service, len(docs))
-	for _, name := range sortedKeys(docs) {
+	for _, name := range sortedKeys(services) {
 		field := "services." + name
-		doc := docs[name]
-		if !dnsLabel.MatchString(name) {
-			v.fail(field, "name must be a DNS label")
-		}
+		service := services[name]
 		switch {
-		case doc.Image != "" && len(doc.Command) > 0:
+		case service.Image != "" && len(service.Command) > 0:
 			v.fail(field, "takes an image or a command, not both")
-		case doc.Image != "":
-			v.pinned(field+".image", doc.Image)
-			for i, volume := range doc.Volumes {
-				host, guest, ok := strings.Cut(volume, ":")
-				if !ok || !path.IsAbs(host) || !path.IsAbs(guest) {
-					v.fail(fmt.Sprintf("%s.volumes[%d]", field, i), "must be <absolute guest path>:<absolute container path>")
-				}
-			}
-		case len(doc.Command) > 0:
-			if len(doc.Args) > 0 {
-				v.fail(field+".args", "applies only to a container image")
-			}
-			if len(doc.Volumes) > 0 {
-				v.fail(field+".volumes", "applies only to a container image")
-			}
-		default:
+		case service.Image != "":
+			v.pinned(field+".image", service.Image)
+		case len(service.Command) == 0:
 			v.fail(field, "needs a container image or a command")
+		case len(service.Volumes) > 0:
+			v.fail(field+".volumes", "applies only to a container image")
 		}
-		for _, key := range sortedKeys(doc.Env) {
-			if !envName.MatchString(key) {
-				v.fail(field+".env."+key, "must be an environment variable name")
-			}
-		}
-		services[name] = Service(doc)
 	}
-	return services
 }
 
-func (v *validator) ready(doc *document) Ready {
-	ready := Ready{Command: doc.Ready.Command, Timeout: DefaultReadyTimeout}
-	if len(ready.Command) == 0 {
-		v.fail("ready.command", "must name the readiness check")
-	}
-	if doc.Ready.Timeout != nil {
-		timeout, err := time.ParseDuration(*doc.Ready.Timeout)
-		if err != nil || timeout <= 0 {
-			v.fail("ready.timeout", "must be a positive duration such as 25s")
-		}
-		ready.Timeout = timeout
-	}
-	return ready
-}
-
-func (v *validator) deploy(doc *document) *Deploy {
-	if doc.Deploy == nil {
-		return nil
-	}
-	if len(doc.Deploy.Command) == 0 {
-		v.fail("deploy.command", "must name the deploy hook")
-	}
-	for i, p := range doc.Deploy.Paths {
-		v.projectPath(fmt.Sprintf("deploy.paths[%d]", i), p)
-	}
-	return &Deploy{Command: doc.Deploy.Command, Paths: doc.Deploy.Paths}
-}
-
-func (v *validator) ports(doc *document) map[string]Port {
-	ports := make(map[string]Port, len(doc.Ports))
-	for _, name := range sortedKeys(doc.Ports) {
+func (v *validator) ports(ports map[string]Port) {
+	for _, name := range sortedKeys(ports) {
 		field := "ports." + name
-		port := Port(doc.Ports[name])
-		ports[name] = port
+		port := ports[name]
 		if !dnsLabel.MatchString(name) {
 			v.fail(field, "name must be a DNS label")
 			continue
@@ -354,22 +239,6 @@ func (v *validator) ports(doc *document) map[string]Port {
 			v.fail(field+".protocol", "must be %q or %q", ProtocolHTTPS, ProtocolTLS)
 		}
 	}
-	return ports
-}
-
-func (v *validator) secrets(secrets []string) []string {
-	seen := map[string]bool{}
-	for i, name := range secrets {
-		field := fmt.Sprintf("secrets[%d]", i)
-		switch {
-		case !envName.MatchString(name):
-			v.fail(field, "must be an environment variable name")
-		case seen[name]:
-			v.fail(field, "repeats %s", name)
-		}
-		seen[name] = true
-	}
-	return secrets
 }
 
 func (v *validator) duration(field, value string) time.Duration {
@@ -377,15 +246,10 @@ func (v *validator) duration(field, value string) time.Duration {
 		return 0
 	}
 	d, err := time.ParseDuration(value)
-	switch {
-	case err != nil:
-		v.fail(field, "must be a duration such as 15m or 8h")
-	case d < 0:
-		v.fail(field, "must not be negative")
-	default:
-		return d
+	if err != nil || d < 0 {
+		v.fail(field, "must be a non-negative duration such as 15m or 8h")
 	}
-	return 0
+	return d
 }
 
 func (v *validator) pinned(field, ref string) {
