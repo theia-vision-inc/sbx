@@ -27,7 +27,7 @@ Modal publishes a Go SDK, `github.com/modal-labs/modal-client/go` (formerly `git
 - Every launch is a cold boot of the image and the spec's services, so this provider is not held to the 20-second start, and recorded start times show it.
 - An idle sandbox is ended, not suspended, and its state is lost; `provider.Recreate` relaunches the same image key. Modal counts an open tunnel connection as activity, so a connected browser or device keeps a sandbox alive.
 - The agent token is a sandbox tag, readable by anyone in the Modal workspace, who can already exec into the sandbox through Modal; it guards the agent against the public internet, not against the workspace.
-- Modal never runs an image's entrypoint, so `Agent` names the guest command, `provider.AgentCommand` when unset; whatever it runs must also start `dockerd` for container services.
+- Modal never runs an image's entrypoint, so `Agent` names the guest command, `provider.AgentCommand` when unset. A spec with container services needs `dockerd` (Docker Engine) in the image, which the agent starts and supervises when no Docker daemon answers ([ADR 0006](0006-guest-agent.md)), so `Agent` need not start it.
 - The SDK carries image platforms and experimental memory snapshots; declaring arm64 or a memory snapshot waits on Modal documenting them for VM sandboxes.
 
 ## Alternatives

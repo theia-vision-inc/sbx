@@ -51,7 +51,7 @@ type Provider interface {
 }
 
 // AgentCommand is the in-guest command that starts the guest agent, every image's ENTRYPOINT.
-func AgentCommand() []string { return []string{"/usr/local/bin/sbx-agent", "/sbx/sbx.toml"} }
+func AgentCommand() []string { return []string{build.AgentPath, build.SpecPath} }
 
 // Capabilities is what a provider can do, the only thing the CLI branches on.
 type Capabilities struct {

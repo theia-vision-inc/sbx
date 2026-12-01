@@ -122,7 +122,7 @@ func userImage(t *testing.T) v1.Image {
 	if err != nil {
 		t.Fatal(err)
 	}
-	img, err = mutate.Config(img, v1.Config{Entrypoint: []string{"/init"}, Cmd: []string{"serve"}, Env: []string{"APP=1"}})
+	img, err = mutate.Config(img, v1.Config{Entrypoint: []string{"/init"}, Cmd: []string{"serve"}, Env: []string{"APP=1"}, User: "node"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -625,6 +625,9 @@ func TestBuildComposesTheAgentAndSpecIntoTheUserImage(t *testing.T) {
 			}
 			if !slices.Equal(config.Config.Env, []string{"APP=1"}) {
 				t.Errorf("env = %q; want the user image's APP=1 kept", config.Config.Env)
+			}
+			if config.Config.User != "" {
+				t.Errorf("user = %q; want root, so the agent can write /sbx and reach the Docker socket", config.Config.User)
 			}
 		})
 	}

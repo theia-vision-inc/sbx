@@ -215,7 +215,8 @@ func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch st
 	if inFlight != "" {
 		return p.awaitBuild(ctx, inFlight)
 	}
-	artifact, err := dockerfileZip(fmt.Sprintf("FROM %s:%s-%s\n", p.cfg.Repo, key, arch))
+	dockerfile := fmt.Sprintf("FROM %s:%s-%s\nENTRYPOINT [%q, %q, %q, %q]\n", p.cfg.Repo, key, arch, build.AgentPath, "--hooks", name, build.SpecPath)
+	artifact, err := dockerfileZip(dockerfile)
 	if err != nil {
 		return fail("publish", "", err)
 	}

@@ -851,7 +851,7 @@ func TestPublishCreatesTheImageFromTheBuiltOCIImage(t *testing.T) {
 	}
 	r, _ := archive.File[0].Open()
 	dockerfile, _ := io.ReadAll(r)
-	if want := "FROM " + p.cfg.Repo + ":" + string(key) + "-arm64\n"; string(dockerfile) != want {
+	if want := "FROM " + p.cfg.Repo + ":" + string(key) + "-arm64\n" + `ENTRYPOINT ["/usr/local/bin/sbx-agent", "--hooks", "lambda-microvm", "/sbx/sbx.toml"]` + "\n"; string(dockerfile) != want {
 		t.Errorf("Dockerfile = %q, want %q", dockerfile, want)
 	}
 	if len(fake.creates) != 1 || len(fake.updates) != 0 {

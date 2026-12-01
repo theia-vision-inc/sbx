@@ -16,12 +16,13 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/types"
 )
 
+// AgentPath and SpecPath are where the sandbox image holds the guest agent and the spec.
 const (
-	agentPath = "/usr/local/bin/sbx-agent"
-	specPath  = "/sbx/sbx.toml"
+	AgentPath = "/usr/local/bin/sbx-agent"
+	SpecPath  = "/sbx/sbx.toml"
 )
 
-// compose pushes to tag the image at baseTag plus one layer holding the agent and the spec, with the agent as its entrypoint.
+// compose pushes to tag the image at baseTag plus one layer holding the agent and the spec, with the agent as its entrypoint, run as root.
 func compose(ctx context.Context, baseTag, tag, arch string, agent, specFile []byte) error {
 	options := []remote.Option{remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain)}
 	baseRef, err := name.NewTag(baseTag)
@@ -59,8 +60,9 @@ func compose(ctx context.Context, baseTag, tag, arch string, agent, specFile []b
 		return &RegistryError{Ref: baseTag, Err: err}
 	}
 	guest := config.Config
-	guest.Entrypoint = []string{agentPath, specPath}
+	guest.Entrypoint = []string{AgentPath, SpecPath}
 	guest.Cmd = nil
+	guest.User = ""
 	if img, err = mutate.Config(img, guest); err != nil {
 		return &RegistryError{Ref: baseTag, Err: err}
 	}
@@ -82,7 +84,7 @@ func guestLayer(agent, specFile []byte) ([]byte, error) {
 		path string
 		mode int64
 		body []byte
-	}{{agentPath, 0o755, agent}, {specPath, 0o644, specFile}} {
+	}{{AgentPath, 0o755, agent}, {SpecPath, 0o644, specFile}} {
 		header := &tar.Header{Typeflag: tar.TypeReg, Name: file.path[1:], Mode: file.mode, Size: int64(len(file.body)), ModTime: time.Unix(0, 0)}
 		if err := tw.WriteHeader(header); err != nil {
 			return nil, err

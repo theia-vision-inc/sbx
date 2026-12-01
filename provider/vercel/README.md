@@ -21,4 +21,4 @@ The `vercel` provider: each sandbox is a named, persistent Vercel Sandbox, a Fir
 
 ## What the guest needs
 
-The image is `linux/amd64` with `/bin/sh` and `sbx-agent`. Launch and resume run, as root, a shell that writes the launch config from the sandbox's `SBX_LAUNCH` environment variable to `/run/sbx/launch.json` with mode 0600, unsets the variable and execs `Agent`. The agent listens on 19080, checks `X-Sbx-Agent-Token` on every request, and bridges a WebSocket at `/tcp/<port>` to that guest port.
+The image is `linux/amd64` with `/bin/sh` and `sbx-agent`, plus `dockerd` (Docker Engine) when the spec has container services; the agent starts and supervises it when no Docker daemon answers. Launch and resume run, as root, a shell that writes the launch config from the sandbox's `SBX_LAUNCH` environment variable to `/run/sbx/launch.json` with mode 0600, unsets the variable and execs `Agent`. The agent listens on 19080, checks `X-Sbx-Agent-Token` on every request, and bridges a WebSocket at `/tcp/<port>` to that guest port.

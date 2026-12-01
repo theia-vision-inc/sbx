@@ -26,7 +26,7 @@ Vercel ships SDKs for JavaScript (`@vercel/sandbox`) and Python, and no Go SDK. 
 - Every start pays a cold boot of the whole stack; the 20-second start target applies only to memory-snapshot providers.
 - `tls` ports and HTTPS services reach the guest only through the shared ingress's bridges over the agent's route, so Vercel's per-port URLs are not used for services.
 - A sandbox costs one exposed port, leaving 14 of Vercel's 15 unused.
-- The image needs `/bin/sh`, `sbx-agent` and the agent command in `Config.Agent`, `provider.AgentCommand` when unset; Vercel never runs its entrypoint.
+- The image needs `/bin/sh`, `sbx-agent` and the agent command in `Config.Agent`, `provider.AgentCommand` when unset; Vercel never runs its entrypoint. A spec with container services also needs `dockerd` (Docker Engine) in the image, which the agent starts and supervises when no Docker daemon answers ([ADR 0006](0006-guest-agent.md)).
 - Anyone with a token for the team can list, exec into and delete every sandbox in the project; there is no per-user ownership.
 - An `idle` policy is silently a no-op on this provider; the capabilities have no field that says so.
 - A suspended sandbox keeps its snapshot for at least a day, whatever shorter `suspended_ttl` the spec sets.
