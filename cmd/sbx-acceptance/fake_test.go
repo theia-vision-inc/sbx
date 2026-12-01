@@ -138,7 +138,18 @@ func fakeSbx(scriptFile string, args []string) int {
 		return 2
 	}
 	raw, _ := json.Marshal(sandboxes)
-	if err := os.WriteFile(sc.State, raw, 0o644); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(sc.State), ".state-*")
+	if err != nil {
+		return 1
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		return 1
+	}
+	if err := tmp.Close(); err != nil {
+		return 1
+	}
+	// A case timeout kills the fake mid-call; rename keeps the state whole.
+	if err := os.Rename(tmp.Name(), sc.State); err != nil {
 		return 1
 	}
 	line, _ := json.Marshal(out)
