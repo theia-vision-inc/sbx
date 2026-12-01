@@ -36,7 +36,7 @@ type config struct {
 	file string
 }
 
-// sharedKeys are the settings a provider's Config takes from the top of the file, never from its own table.
+// sharedKeys are the settings a provider's Config takes from the top of the file, never from its own table, in any letter case.
 var sharedKeys = map[string]string{"domain": "domain", "repo": "build.repo"}
 
 type problem struct {
@@ -119,9 +119,9 @@ func (c *config) decodeProvider(name string, target any) error {
 	table := c.Providers[name]
 	prefix := "providers." + name + "."
 	var problems []problem
-	for _, key := range slices.Sorted(maps.Keys(sharedKeys)) {
-		if _, ok := table[key]; ok {
-			problems = append(problems, problem{Field: prefix + key, Message: "is set once, as " + sharedKeys[key] + " at the top of the file"})
+	for _, key := range slices.Sorted(maps.Keys(table)) {
+		if shared, ok := sharedKeys[strings.ToLower(key)]; ok {
+			problems = append(problems, problem{Field: prefix + key, Message: "is set once, as " + shared + " at the top of the file"})
 		}
 	}
 	raw, err := toml.Marshal(table)

@@ -470,6 +470,15 @@ func TestNewRefusesAMissingPin(t *testing.T) {
 	}
 }
 
+func TestNewRefusesAnArchitectureNobodyBuilt(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\n")
+	w.ok("publish")
+	writeFile(t, w.config, strings.Replace(mustRead(t, w.config), `archs = ["arm64"]`, `archs = ["amd64"]`, 1))
+	if stderr := w.fails("new"); !strings.Contains(stderr, "amd64") || !strings.Contains(stderr, "sbx publish --provider fake") {
+		t.Errorf("new on an architecture the pin was never built for = %q; want the architecture and sbx publish --provider fake named", stderr)
+	}
+}
+
 func TestNewRefusesMissingSecrets(t *testing.T) {
 	w := newWorld(t, "archs = [\"arm64\"]\n")
 	w.ok("publish")
@@ -484,9 +493,11 @@ func TestConfigErrorsNameTheField(t *testing.T) {
 	if stderr := w.fails("ls"); !strings.Contains(stderr, "providers.fake.colour") {
 		t.Errorf("an unknown provider field = %q", stderr)
 	}
-	w = newWorld(t, "archs = [\"arm64\"]\ndomain = \"x\"\n")
-	if stderr := w.fails("ls"); !strings.Contains(stderr, "providers.fake.domain") {
-		t.Errorf("a shared field in a provider table = %q", stderr)
+	for _, key := range []string{"domain", "Domain", "REPO"} {
+		w = newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\n%s = \"x\"\n", key))
+		if stderr := w.fails("ls"); !strings.Contains(stderr, "providers.fake."+key) {
+			t.Errorf("a shared field %s in a provider table = %q", key, stderr)
+		}
 	}
 	w = newWorld(t, "archs = [\"arm64\"]\n[providers.nope]\n")
 	if stderr := w.fails("ls"); !strings.Contains(stderr, "providers.nope") || !strings.Contains(stderr, "lambda-microvm") {
@@ -533,23 +544,124 @@ func TestDeployNeedsACommit(t *testing.T) {
 	}
 }
 
+func TestDeployNamesTheRoutesFailure(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\nroute = \"tcp://127.0.0.1:1\"\n")
+	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
+	gitCommit(t, w.project, "first")
+	stderr := w.fails("deploy", "abc")
+	if _, failure, _ := strings.Cut(stderr, "sbx: "); !strings.Contains(failure, "127.0.0.1:1") || !strings.Contains(failure, "connection refused") {
+		t.Errorf("deploy over a dead route = %q; want its failure to name the route's refusal", stderr)
+	}
+}
+
 //----//
 // TESTS FOR ingress
 //----//
 
+const mqttPort = "[ports.mqtt]\nprotocol = \"tls\"\nguest = 8883\npublic = 8883\n"
+
 func TestIngressRoutesPublicNamesAndStopsWhenIdle(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "hello from the guest") }))
-	t.Cleanup(upstream.Close)
-	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\nroute = %q\n", "tcp://"+strings.TrimPrefix(upstream.URL, "http://")))
+	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\nroute = %q\n", guest(t, "hello from the guest")))
 	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
+	writeFile(t, w.specArg, strings.Replace(sbxToml, mqttPort, "", 1))
+	front, done := startIngress(t, w)
+	if body := getThrough(t, front, "https://web-abc.sbx.test/"); body != "hello from the guest" {
+		t.Errorf("web-abc answered %q", body)
+	}
+	stopsWhenIdle(t, done)
+}
+
+func TestIngressResolvesNamesThroughEveryProvider(t *testing.T) {
+	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\nroute = %q\n", guest(t, "on fake")))
+	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
+	other := filepath.Join(t.TempDir(), "other.json")
+	writeFile(t, other, `{"sandboxes":[{"ID":"def","State":"running"}]}`)
+	writeFile(t, w.config, mustRead(t, w.config)+fmt.Sprintf("\n[providers.fake-other]\nstate = %q\narchs = [\"amd64\"]\nroute = %q\n", other, guest(t, "on fake-other")))
+	writeFile(t, w.specArg, strings.Replace(sbxToml, mqttPort, "", 1))
+	front, done := startIngress(t, w)
+	for url, want := range map[string]string{"https://web-abc.sbx.test/": "on fake", "https://web-def.sbx.test/": "on fake-other"} {
+		if body := getThrough(t, front, url); body != want {
+			t.Errorf("%s answered %q; want %q", url, body, want)
+		}
+	}
+	stopsWhenIdle(t, done)
+}
+
+func TestIngressPassesTLSPortsThroughUntouched(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(upstream.Close)
+	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\nroute = %q\n", "tcp://"+upstream.Listener.Addr().String()))
+	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
+	_, port, err := net.SplitHostPort(freeAddress(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, w.specArg, strings.Replace(sbxToml, "public = 8883", "public = "+port, 1))
+	_, done := startIngress(t, w)
+	var conn *tls.Conn
+	deadline := time.Now().Add(5 * time.Second)
+	for conn == nil {
+		conn, err = tls.Dial("tcp", net.JoinHostPort("127.0.0.1", port), &tls.Config{ServerName: "mqtt-abc.sbx.test", InsecureSkipVerify: true})
+		if err != nil && time.Now().After(deadline) {
+			t.Fatalf("the passthrough port never reached the guest: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if peer := conn.ConnectionState().PeerCertificates; len(peer) == 0 || !bytes.Equal(peer[0].Raw, upstream.Certificate().Raw) {
+		t.Errorf("mqtt-abc presented another certificate than the guest's own")
+	}
+	conn.Close()
+	stopsWhenIdle(t, done)
+}
+
+func TestIngressFailsAndFreesTheFrontWhenAPassthroughPortIsTaken(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\n")
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { taken.Close() })
+	_, port, _ := net.SplitHostPort(taken.Addr().String())
+	writeFile(t, w.specArg, strings.Replace(sbxToml, "public = 8883", "public = "+port, 1))
+	front := ingressConfig(t, w)
+	if stderr := w.fails("ingress"); !strings.Contains(stderr, port) {
+		t.Errorf("ingress with its passthrough port taken = %q; want the port named", stderr)
+	}
+	l, err := net.Listen("tcp", front)
+	if err != nil {
+		t.Fatalf("the front address is still held after the ingress failed: %v", err)
+	}
+	l.Close()
+}
+
+// guest serves body over HTTP and returns the fake's tcp:// route to it.
+func guest(t *testing.T, body string) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, body) }))
+	t.Cleanup(server.Close)
+	return "tcp://" + strings.TrimPrefix(server.URL, "http://")
+}
+
+// ingressConfig gives the world an [ingress] table on a free front address with a self-signed wildcard, idle after a second.
+func ingressConfig(t *testing.T, w *world) string {
+	t.Helper()
 	certFile := selfSigned(t)
 	front := freeAddress(t)
-	writeFile(t, w.specArg, strings.Replace(sbxToml, "[ports.mqtt]\nprotocol = \"tls\"\nguest = 8883\npublic = 8883\n", "", 1))
 	writeFile(t, w.config, mustRead(t, w.config)+fmt.Sprintf("\n[ingress]\nlisten = %q\nidle = \"1s\"\ncert = %q\nkey = %q\n", front, certFile, certFile))
+	return front
+}
 
+func startIngress(t *testing.T, w *world) (string, <-chan result) {
+	t.Helper()
+	front := ingressConfig(t, w)
 	done := make(chan result, 1)
 	go func() { done <- w.sbx("ingress") }()
+	return front, done
+}
 
+// getThrough fetches url through the ingress at front, retrying until it answers.
+func getThrough(t *testing.T, front, url string) string {
+	t.Helper()
 	client := &http.Client{Transport: &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
@@ -557,24 +669,24 @@ func TestIngressRoutesPublicNamesAndStopsWhenIdle(t *testing.T) {
 			return d.DialContext(ctx, network, front)
 		},
 	}}
-	var body []byte
+	defer client.CloseIdleConnections()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		resp, err := client.Get("https://web-abc.sbx.test/")
+		resp, err := client.Get(url)
 		if err == nil {
-			body, _ = io.ReadAll(resp.Body)
+			body, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
-			break
+			return string(body)
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the ingress never answered: %v", err)
+			t.Fatalf("the ingress never answered %s: %v", url, err)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if string(body) != "hello from the guest" {
-		t.Errorf("web-abc answered %q", body)
-	}
-	client.CloseIdleConnections()
+}
+
+func stopsWhenIdle(t *testing.T, done <-chan result) {
+	t.Helper()
 	select {
 	case r := <-done:
 		if r.code != 0 || r.stdout != "" {

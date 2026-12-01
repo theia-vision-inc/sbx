@@ -48,7 +48,7 @@ func (b Builder) Build(ctx context.Context, dir string, s *spec.Spec, archs []st
 		return "", err
 	}
 	for _, arch := range archs {
-		tag := fmt.Sprintf("%s:%s-%s", b.Repo, key, arch)
+		tag := b.tag(key, arch)
 		built, err := exists(ctx, tag)
 		if err != nil {
 			return "", err
@@ -68,6 +68,15 @@ func (b Builder) Build(ctx context.Context, dir string, s *spec.Spec, archs []st
 		}
 	}
 	return key, nil
+}
+
+// Built reports whether the repository holds key's image for arch.
+func (b Builder) Built(ctx context.Context, key ImageKey, arch string) (bool, error) {
+	return exists(ctx, b.tag(key, arch))
+}
+
+func (b Builder) tag(key ImageKey, arch string) string {
+	return fmt.Sprintf("%s:%s-%s", b.Repo, key, arch)
 }
 
 func exists(ctx context.Context, tag string) (bool, error) {

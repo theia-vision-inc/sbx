@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"maps"
 	"net"
+	"slices"
 	"strconv"
 	"time"
 
@@ -30,6 +32,10 @@ func ingressCommand(ctx context.Context, s *session, args []string) error {
 		return err
 	}
 	if err := c.need("domain", c.Domain, "names the public domain sandboxes are named under"); err != nil {
+		return err
+	}
+	names, resolvers, err := routing(ctx, c, sp, name, p)
+	if err != nil {
 		return err
 	}
 	idle := defaultIdle
@@ -81,14 +87,35 @@ func ingressCommand(ctx context.Context, s *session, args []string) error {
 		}
 		passthrough[port.Public] = l
 	}
-	resolve := provider.Resolver(p, sp, c.Domain)
-	s.log.Info("Ingress serving", "provider", name, "domain", c.Domain, "front", front.Addr().String(), "passthrough_ports", len(passthrough), "idle", idle)
+	s.log.Info("Ingress serving", "providers", names, "domain", c.Domain, "front", front.Addr().String(), "passthrough_ports", len(passthrough), "idle", idle)
 	return ingress.Run(ctx, ingress.Config{
 		Certs: certs,
 		Resolve: func(ctx context.Context, host string, port int) (ingress.Route, error) {
-			route, err := resolve(ctx, host, port)
-			return ingress.Route(route), err
+			for i, resolve := range resolvers {
+				route, err := resolve(ctx, host, port)
+				if err == nil {
+					return ingress.Route(route), nil
+				}
+				s.log.Debug("A provider does not route the name", "provider", names[i], "host", host, "port", port, "error", err)
+			}
+			return ingress.Route{}, &provider.NotFoundError{ID: host}
 		},
 		Idle: idle,
 	}, front, passthrough)
+}
+
+// routing resolves through the chosen provider, then every other provider the config has a table for, in name order.
+func routing(ctx context.Context, c *config, sp *spec.Spec, name string, p provider.Provider) ([]string, []func(context.Context, string, int) (provider.Route, error), error) {
+	names, resolvers := []string{name}, []func(context.Context, string, int) (provider.Route, error){provider.Resolver(p, sp, c.Domain)}
+	for _, other := range slices.Sorted(maps.Keys(c.Providers)) {
+		if other == name {
+			continue
+		}
+		op, err := providers[other](ctx, c, other)
+		if err != nil {
+			return nil, nil, err
+		}
+		names, resolvers = append(names, other), append(resolvers, provider.Resolver(op, sp, c.Domain))
+	}
+	return names, resolvers, nil
 }
