@@ -1,0 +1,25 @@
+# lambdamicrovm
+
+The `lambda-microvm` provider: each sandbox is an AWS Lambda MicroVM in your own account, arm64 only, launched from a MicroVM image version that is a memory snapshot of the prepared guest. AWS suspends it when idle, resumes it on the next connection, and terminates it after at most eight hours. It calls AWS through `aws-sdk-go-v2`'s `lambdamicrovms` and `s3` clients with credentials from the SDK's default chain. Why it works this way is in [ADR 0004](../../docs/decisions/0004-providers.md).
+
+| File | What it does |
+| :--- | :--- |
+| `lambdamicrovm.go` | `Config`, `New` and `Provider`: publishing an image key as a MicroVM image version, launch with its readiness wait, single retry and cleanup, get, list, suspend, resume and idempotent terminate of MicroVMs of the configured image only, exec and logs through the guest agent, and routes through AWS's ingress; every AWS failure becomes a `provider.Error` with AWS's code and message. |
+| `agent.go` | The guest agent's HTTP API as the provider calls it through AWS's ingress: `/healthz`, `/exec` and `/logs`, reading their NDJSON streams. |
+| `lambdamicrovm_test.go` | Theia's cloud cases through the `provider.Provider` interface against a fake AWS and an `httptest` agent: capabilities, launch to terminate, policy defaults and the eight-hour cap, recreate-on-expiry, a quota refusal, the retry on `Internal service error.`, cleanup of a launch that never gets ready, the 4096-byte run hook limit, and publish's cache hit, create, update and failed build. |
+
+## Resources you create
+
+| Resource | Used by | Notes |
+| :--- | :--- | :--- |
+| An ECR repository | publish | The builder's `Repo`; the build role must be able to pull from it. |
+| An S3 bucket | publish | `Bucket`, holding the code artifacts under `sbx/`. |
+| An image build role | publish | `BuildRole`, assumed by AWS to build the image. |
+| Egress network connectors | launch | `Egress`, optional ARNs; the guest reaches the network only through them. |
+| A DNS zone | the ingress | `Domain`; `*.<domain>` points at the shared ingress. |
+
+The MicroVM image itself is named by `Image` and created by the first publish. Launching needs `lambda:RunMicrovm`, `lambda:GetMicrovm`, `lambda:ListMicrovms`, `lambda:SuspendMicrovm`, `lambda:ResumeMicrovm`, `lambda:TerminateMicrovm`, `lambda:CreateMicrovmAuthToken`, `lambda:ListMicrovmImageVersions`, `lambda:GetMicrovmImageVersion` and `lambda:PassNetworkConnector` on the connectors; publishing also needs `lambda:CreateMicrovmImage`, `lambda:UpdateMicrovmImage`, `s3:PutObject` on the bucket and `iam:PassRole` on the build role. Running memory is bounded by the account's ARM MicroVM memory quota (`L-CD1C0CC4`), and a launch past it fails with AWS's `ServiceQuotaExceededException` and its reason.
+
+## What the guest answers
+
+The image's hooks listener is the guest agent's port 19080. AWS posts the run hook to `/aws/lambda-microvms/runtime/v1/run` with the payload and the MicroVM's `microvmId`, which the guest writes as the launch config with `id` set to that `microvmId`; image builds wait on `/aws/lambda-microvms/runtime/v1/ready` before the snapshot. The agent also bridges a WebSocket at `/tcp/<port>` to that guest port, which is how the ingress reaches `tls` ports and HTTPS services.

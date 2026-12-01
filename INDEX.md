@@ -7,6 +7,8 @@
 | Project spec (`sbx.toml`): fields, loader, Theia fixture | [spec/](spec/README.md) |
 | Image builder: image key, registry cache check, buildx and devcontainer builds | [build/](build/README.md) |
 | Pin store: named image keys in a directory, SSM or an OCI tag | [pin/](pin/README.md) |
+| Provider interface, capabilities, public-name routing, recreate-on-expiry | [provider/](provider/README.md) |
+| lambda-microvm provider: AWS Lambda MicroVMs, resources it needs | [provider/lambdamicrovm/](provider/lambdamicrovm/README.md) |
 | Decisions | [docs/decisions/](docs/decisions/README.md) |
 | The local and CI gate | [bin/verify](bin/verify) |
 | CI, PR template, dependency updates | [.github/](.github/) |

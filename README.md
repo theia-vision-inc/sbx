@@ -33,6 +33,10 @@ A build is content-addressed: the spec's image inputs and build context hash to 
 
 CI publishes a build by moving a pin, a name such as `theia/main` that points at an image key, and `sbx new` reads the pin to launch the latest published image. Pins live in a directory, in AWS SSM Parameter Store, or as tags in an OCI repository, picked by one location string; the location syntax and name rule are in [pin/README.md](pin/README.md), and why in [ADR 0003](docs/decisions/0003-pin-store.md).
 
+## Providers
+
+Every host sits behind one provider interface: publish an image key, launch, get, list, suspend, resume, terminate, exec and logs. Each provider declares its capabilities, such as memory snapshots, auto-resume and a maximum lifetime, and the CLI branches only on those; the interface and the capabilities are in [provider/README.md](provider/README.md). `lambda-microvm` runs each sandbox as an AWS Lambda MicroVM in your own account, arm64 only, for at most eight hours; the AWS resources it needs are in [provider/lambdamicrovm/README.md](provider/lambdamicrovm/README.md), and why both work this way is in [ADR 0004](docs/decisions/0004-providers.md).
+
 ## Design defaults
 
 These are defaults, not requirements; each provider declares where it differs.
