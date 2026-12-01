@@ -133,6 +133,102 @@ func TestDeployReportsAFailingDeployCommand(t *testing.T) {
 	if !strings.Contains(progress.String(), "nope\n") {
 		t.Errorf("progress = %q; want the command's output", progress.String())
 	}
+	if ready, err := sb.client.Ready(context.Background()); err != nil || ready {
+		t.Errorf("Ready after a failed deploy = %v, %v; want false", ready, err)
+	}
+}
+
+func TestDeployNeverLetsAReadyCheckFromBeforeItMarkTheNewCodeReady(t *testing.T) {
+	gate := t.TempDir()
+	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
+	s.Ready = []string{"sh", "-c", `while [ ! -f "$GATE/ready" ]; do sleep 0.05; done; touch "$GATE/passed"`}
+	s.Deploy = []string{"sh", "-c", `while [ ! -f "$GATE/deploy" ]; do sleep 0.05; done`}
+	cfg := config(t, s)
+	cfg.Launch.Env = map[string]string{"GATE": gate}
+	sb := boot(t, cfg)
+
+	progress := &syncBuffer{}
+	deployed := make(chan error, 1)
+	go func() {
+		deployed <- sb.client.Deploy(context.Background(), "rev-g", bytes.NewReader(archive(t, file("a.txt", "a"))), progress)
+	}()
+	eventually(t, "the deploy command", func() bool { return strings.Contains(progress.String(), "Running the deploy command") })
+	if err := os.WriteFile(filepath.Join(gate, "ready"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the boot ready check to pass", func() bool {
+		_, err := os.Stat(filepath.Join(gate, "passed"))
+		return err == nil
+	})
+	for range 10 {
+		if ready, err := sb.client.Ready(context.Background()); err != nil || ready {
+			t.Fatalf("Ready during the deploy = %v, %v; want false", ready, err)
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if err := os.WriteFile(filepath.Join(gate, "deploy"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-deployed; err != nil {
+		t.Fatalf("Deploy = %v", err)
+	}
+	waitReady(t, sb)
+}
+
+func TestReadyCheckOutlivesADeployWhoseClientLeft(t *testing.T) {
+	gate := t.TempDir()
+	up := filepath.Join(gate, "up")
+	if err := os.WriteFile(up, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
+	s.Ready = []string{"test", "-f", up}
+	sb := boot(t, config(t, s))
+	waitReady(t, sb)
+	if err := os.Remove(up); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	progress := &syncBuffer{}
+	deployed := make(chan error, 1)
+	go func() {
+		deployed <- sb.client.Deploy(ctx, "rev-l", bytes.NewReader(archive(t, file("a.txt", "a"))), progress)
+	}()
+	eventually(t, "the ready wait", func() bool { return strings.Contains(progress.String(), "Waiting for the ready check") })
+	cancel()
+	<-deployed
+	time.Sleep(200 * time.Millisecond)
+	if err := os.WriteFile(up, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitReady(t, sb)
+}
+
+func TestDeployKeepsTheArchivesModificationTimes(t *testing.T) {
+	sb := boot(t, config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})))
+	waitReady(t, sb)
+	stamp := time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC)
+	h := file("lib/main.c", "int main;")
+	h.ModTime = stamp
+	if err := sb.client.Deploy(context.Background(), "rev-m", bytes.NewReader(archive(t, h)), io.Discard); err != nil {
+		t.Fatalf("Deploy = %v", err)
+	}
+	info, err := os.Stat(filepath.Join(sb.dir, "lib/main.c"))
+	if err != nil || !info.ModTime().Equal(stamp) {
+		t.Fatalf("lib/main.c mtime = %v, %v; want %v", info, err, stamp)
+	}
+}
+
+func TestDeployRestartKillsAServicesChildren(t *testing.T) {
+	cfg := config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sh", "-c", orphanScript}}}))
+	sb := boot(t, cfg)
+	waitReady(t, sb)
+	pid := childPID(t, cfg.Dir)
+	if err := sb.client.Deploy(context.Background(), "rev-k", bytes.NewReader(archive(t, file("a.txt", "a"))), io.Discard); err != nil {
+		t.Fatalf("Deploy = %v", err)
+	}
+	eventually(t, "the old child to die", func() bool { return !alive(pid) })
 }
 
 func TestDeployRefusesASecondDeployWhileOneRuns(t *testing.T) {
@@ -161,6 +257,17 @@ func TestDeployRefusesASecondDeployWhileOneRuns(t *testing.T) {
 	}
 	if err := <-first; err != nil {
 		t.Errorf("first Deploy = %v", err)
+	}
+}
+
+func TestDeployAcceptsTheNextDeployOnceOneHasAnswered(t *testing.T) {
+	sb := boot(t, config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})))
+	for range 50 {
+		err := sb.client.Deploy(context.Background(), "rev", bytes.NewReader(archive(t, &tar.Header{Name: "link", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"})), io.Discard)
+		var agentErr *agent.Error
+		if !errors.As(err, &agentErr) || agentErr.Status == http.StatusConflict {
+			t.Fatalf("Deploy right after another answered = %v; want the agent's error, not a 409", err)
+		}
 	}
 }
 

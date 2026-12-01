@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -163,6 +164,25 @@ func (w *lineWriter) flush() {
 
 func containerName(service string) string { return "sbx-" + service }
 
+func (a *agent) runContainer(ctx context.Context, name string, service spec.Service) {
+	for {
+		err := a.startContainer(ctx, name, service)
+		if err == nil {
+			a.cfg.Log.Info("Container started", "service", name)
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		a.cfg.Log.Error("Container failed to start", "service", name, "error", err, "retry_in", restartDelay)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(restartDelay):
+		}
+	}
+}
+
 func (a *agent) startContainer(ctx context.Context, name string, service spec.Service) error {
 	container := containerName(name)
 	if err := docker(ctx, []string{"rm", "--force", container}, nil, io.Discard, io.Discard); err != nil {
@@ -186,7 +206,7 @@ func (a *agent) startContainer(ctx context.Context, name string, service spec.Se
 }
 
 func (a *agent) containerLogs(ctx context.Context, name string, follow bool, s *stream) {
-	args := []string{"logs"}
+	args := []string{"logs", "--tail", strconv.Itoa(logLines)}
 	if follow {
 		args = append(args, "--follow")
 	}
