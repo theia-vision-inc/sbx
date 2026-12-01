@@ -236,7 +236,7 @@ func (f *fakeAWS) ListMicrovmImageVersions(_ context.Context, in *lambdamicrovms
 		return nil, err
 	}
 	if !f.imageExists {
-		return nil, notFound()
+		return &lambdamicrovms.ListMicrovmImageVersionsOutput{}, nil
 	}
 	i := 0
 	if in.NextToken != nil {

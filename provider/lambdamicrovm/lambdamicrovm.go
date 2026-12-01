@@ -177,24 +177,21 @@ func (p *Provider) imageARN(ctx context.Context, op string) (*string, error) {
 	return aws.String(p.arn), nil
 }
 
-func (p *Provider) imageVersions(ctx context.Context, op string) ([]types.MicrovmImageVersionSummary, bool, error) {
+func (p *Provider) imageVersions(ctx context.Context, op string) ([]types.MicrovmImageVersionSummary, error) {
 	image, err := p.imageARN(ctx, op)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	var items []types.MicrovmImageVersionSummary
 	in := &lambdamicrovms.ListMicrovmImageVersionsInput{ImageIdentifier: image}
 	for {
 		out, err := p.vms.ListMicrovmImageVersions(ctx, in)
-		if missing(err) {
-			return nil, false, nil
-		}
 		if err != nil {
-			return nil, false, fail(op, "", err)
+			return nil, fail(op, "", err)
 		}
 		items = append(items, out.Items...)
 		if out.NextToken == nil {
-			return items, true, nil
+			return items, nil
 		}
 		in.NextToken = out.NextToken
 	}
@@ -209,10 +206,11 @@ func building(v types.MicrovmImageVersionSummary) bool {
 }
 
 func (p *Provider) version(ctx context.Context, op string, key build.ImageKey) (active, inFlight string, exists bool, err error) {
-	versions, exists, err := p.imageVersions(ctx, op)
+	versions, err := p.imageVersions(ctx, op)
 	if err != nil {
 		return "", "", false, err
 	}
+	exists = len(versions) > 0
 	for _, v := range versions {
 		if aws.ToString(v.Description) != string(key) {
 			continue
@@ -516,7 +514,7 @@ func (p *Provider) Get(ctx context.Context, id string) (*provider.Sandbox, error
 
 // List returns the image's sandboxes that are not terminating or terminated; AWS's listing gives no expiry.
 func (p *Provider) List(ctx context.Context) ([]provider.Sandbox, error) {
-	versions, _, err := p.imageVersions(ctx, "list")
+	versions, err := p.imageVersions(ctx, "list")
 	if err != nil {
 		return nil, err
 	}
