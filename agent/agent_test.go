@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -39,44 +40,42 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-type dockerCall struct {
-	args []string
-	env  []string
+const fakeDockerScript = `#!/bin/sh
+dir=$(dirname "$0")
+printf 'docker %s\n' "$*" >> "$dir/calls"
+case "$1" in
+run)
+	env > "$dir/env"
+	[ -z "$FAKE_DOCKER_FAIL_RUN" ] || { echo "run failed" >&2; exit 125; } ;;
+logs)
+	[ -z "$FAKE_DOCKER_FAIL_LOGS" ] || { echo "Error: No such container: sbx-db" >&2; exit 1; }
+	echo "db up"
+	echo "db warning" >&2 ;;
+esac
+`
+
+type fakeDocker struct{ dir string }
+
+func installFakeDocker(t *testing.T) *fakeDocker {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(fakeDockerScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return &fakeDocker{dir: dir}
 }
 
-type fakeDocker struct {
-	mu       sync.Mutex
-	calls    []dockerCall
-	fail     error
-	failLogs error
-}
-
-func (f *fakeDocker) run(_ context.Context, args, env []string, stdout, stderr io.Writer) error {
-	f.mu.Lock()
-	f.calls = append(f.calls, dockerCall{args: slices.Clone(args), env: slices.Clone(env)})
-	fail, failLogs := f.fail, f.failLogs
-	f.mu.Unlock()
-	if args[1] == "logs" && failLogs != nil {
-		return failLogs
+func (f *fakeDocker) read(t *testing.T, name string) []string {
+	t.Helper()
+	body, err := os.ReadFile(filepath.Join(f.dir, name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
 	}
-	if args[1] == "logs" {
-		if _, err := io.WriteString(stdout, "db up\n"); err != nil {
-			return err
-		}
-		if _, err := io.WriteString(stderr, "db warning\n"); err != nil {
-			return err
-		}
+	if err != nil {
+		t.Fatal(err)
 	}
-	if args[1] == "run" && fail != nil {
-		return fail
-	}
-	return nil
-}
-
-func (f *fakeDocker) recorded() []dockerCall {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return slices.Clone(f.calls)
+	return strings.Split(strings.TrimSuffix(string(body), "\n"), "\n")
 }
 
 type sandbox struct {
@@ -90,22 +89,14 @@ type sandbox struct {
 
 func config(t *testing.T, s *spec.Spec) agent.Config {
 	t.Helper()
-	return agent.Config{
-		Spec:         s,
-		Launch:       agent.Launch{ID: "abc", Domain: "sbx.example.com"},
-		Dir:          t.TempDir(),
-		ReadyTimeout: 10 * time.Second,
-	}
+	return agent.Config{Spec: s, Launch: agent.Launch{ID: "abc", Domain: "sbx.example.com"}, Dir: t.TempDir()}
 }
 
 func boot(t *testing.T, cfg agent.Config) *sandbox {
 	t.Helper()
 	logs := &syncBuffer{}
-	docker := &fakeDocker{}
+	docker := installFakeDocker(t)
 	cfg.Log = slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	if cfg.Docker == nil {
-		cfg.Docker = docker.run
-	}
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -232,22 +223,23 @@ func TestContainerServiceRunsThroughTheDockerCLI(t *testing.T) {
 	sb := boot(t, cfg)
 	waitReady(t, sb)
 
-	calls := sb.docker.recorded()
+	calls := sb.docker.read(t, "calls")
 	if len(calls) != 2 {
 		t.Fatalf("docker calls = %v; want rm then run", calls)
 	}
-	if got := strings.Join(calls[0].args, " "); got != "docker rm --force sbx-db" {
-		t.Errorf("first docker call = %q", got)
+	if calls[0] != "docker rm --force sbx-db" {
+		t.Errorf("first docker call = %q", calls[0])
 	}
 	want := "docker run --detach --name sbx-db --restart unless-stopped --network host" +
 		" --env SBX_ID --env SBX_DOMAIN --env POSTGRES_DB --env STAGE --env API_KEY" +
 		" --volume /var/lib/sbx/db:/var/lib/postgresql/data docker.io/library/postgres@sha256:" + strings.Repeat("a", 64)
-	if got := strings.Join(calls[1].args, " "); got != want {
-		t.Errorf("docker run = %q\nwant        %q", got, want)
+	if calls[1] != want {
+		t.Errorf("docker run = %q\nwant        %q", calls[1], want)
 	}
+	env := sb.docker.read(t, "env")
 	for _, kv := range []string{"API_KEY=" + secret, "POSTGRES_DB=app", "STAGE=dev", "SBX_ID=abc", "SBX_DOMAIN=sbx.example.com"} {
-		if !slices.Contains(calls[1].env, kv) {
-			t.Errorf("docker run env %v lacks %q", calls[1].env, kv)
+		if !slices.Contains(env, kv) {
+			t.Errorf("docker run env lacks %q", kv)
 		}
 	}
 
@@ -255,18 +247,15 @@ func TestContainerServiceRunsThroughTheDockerCLI(t *testing.T) {
 	if got != "db up\ndb warning\n" && got != "db warning\ndb up\n" {
 		t.Errorf("container logs = %q", got)
 	}
-	last := sb.docker.recorded()[2]
-	if strings.Join(last.args, " ") != "docker logs sbx-db" {
-		t.Errorf("docker logs call = %v", last.args)
+	if last := sb.docker.read(t, "calls")[2]; last != "docker logs sbx-db" {
+		t.Errorf("docker logs call = %q", last)
 	}
 }
 
 func TestContainerThatFailsToStartLeavesTheAgentServing(t *testing.T) {
 	s := processSpec(map[string]spec.Service{"db": {Image: "img@sha256:" + strings.Repeat("b", 64)}})
-	cfg := config(t, s)
-	docker := &fakeDocker{fail: &agent.DockerError{Args: []string{"docker", "run"}, ExitCode: 125, Err: errors.New("exit status 125")}}
-	cfg.Docker = docker.run
-	sb := boot(t, cfg)
+	t.Setenv("FAKE_DOCKER_FAIL_RUN", "1")
+	sb := boot(t, config(t, s))
 	waitReady(t, sb)
 	if !strings.Contains(sb.log.String(), "Container failed to start") {
 		t.Errorf("agent log = %q; want the failure logged", sb.log.String())
@@ -370,33 +359,10 @@ func TestLogsOfAnUnknownServiceIs404(t *testing.T) {
 	}
 }
 
-func TestLogsOfAContainerDockerCannotReadIs502(t *testing.T) {
-	cfg := config(t, processSpec(map[string]spec.Service{"db": {Image: "img@sha256:" + strings.Repeat("d", 64)}}))
-	docker := &fakeDocker{failLogs: &agent.DockerError{Args: []string{"docker", "logs", "sbx-db"}, ExitCode: 1, Stderr: "No such container: sbx-db", Err: errors.New("exit status 1")}}
-	cfg.Docker = docker.run
-	sb := boot(t, cfg)
-	err := sb.client.Logs(context.Background(), "db", false, io.Discard)
-	var agentErr *agent.Error
-	if !errors.As(err, &agentErr) || agentErr.Status != http.StatusBadGateway || !strings.Contains(agentErr.Message, "No such container") {
-		t.Fatalf("Logs = %v; want a 502 *agent.Error with docker's reason", err)
-	}
-}
-
-//----//
-// TESTS FOR DockerExec (the docker CLI seam)
-//----//
-
-func TestDockerExecKeepsTheExitStatusAndStderr(t *testing.T) {
-	err := agent.DockerExec(context.Background(), []string{"sh", "-c", "echo noise >&2; echo boom >&2; exit 7"}, []string{"X=1"}, io.Discard, io.Discard)
-	var dockerErr *agent.DockerError
-	if !errors.As(err, &dockerErr) {
-		t.Fatalf("DockerExec = %v; want a *agent.DockerError", err)
-	}
-	if dockerErr.ExitCode != 7 || dockerErr.Stderr != "boom" || !strings.Contains(err.Error(), "exit status 7") {
-		t.Errorf("DockerError = %+v (%q)", dockerErr, err)
-	}
-	var out bytes.Buffer
-	if err := agent.DockerExec(context.Background(), []string{"sh", "-c", `printf %s "$X"`}, []string{"X=1"}, &out, io.Discard); err != nil || out.String() != "1" {
-		t.Errorf("DockerExec = %v, %q; want the extra environment passed", err, out.String())
+func TestLogsOfAContainerDockerCannotReadCarryDockersReason(t *testing.T) {
+	t.Setenv("FAKE_DOCKER_FAIL_LOGS", "1")
+	sb := boot(t, config(t, processSpec(map[string]spec.Service{"db": {Image: "img@sha256:" + strings.Repeat("d", 64)}})))
+	if got := logLines(t, sb, "db"); !strings.Contains(got, "No such container") {
+		t.Fatalf("Logs = %q; want docker's reason", got)
 	}
 }

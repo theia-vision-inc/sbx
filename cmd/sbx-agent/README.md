@@ -1,6 +1,6 @@
 # sbx-agent
 
-The guest agent binary, the process the sandbox image starts at boot: `sbx-agent [--launch /run/sbx/launch.json] [--listen :19080] [--ready-timeout 60s] <path to sbx.toml>`. It loads the spec, reads the launch config the provider wrote, takes the spec's directory as the project directory, and runs [`agent.Serve`](../../agent/README.md) with the real docker CLI and JSON logs on stderr until SIGINT or SIGTERM.
+The guest agent binary, the process the sandbox image starts at boot: `sbx-agent [--launch /run/sbx/launch.json] [--listen :19080] <path to sbx.toml>`. It loads the spec, reads the launch config the provider wrote, takes the spec's directory as the project directory, and runs [`agent.Serve`](../../agent/README.md) with JSON logs on stderr until SIGINT or SIGTERM.
 
 | File | What it does |
 | :--- | :--- |

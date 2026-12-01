@@ -49,22 +49,12 @@ func (a *agent) deploy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *agent) apply(ctx context.Context, body io.Reader, progress func(string)) error {
-	// Go's HTTP/1 server closes the request body once the response starts, so it is spooled before any progress.
-	spool, err := os.CreateTemp("", "sbx-deploy-*.tar.gz")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(spool.Name())
-	defer spool.Close()
-	size, err := io.Copy(spool, body)
-	if err != nil {
-		return fmt.Errorf("receiving the project files failed: %v", err)
-	}
 	gen := a.unready()
-	progress(fmt.Sprintf("Received %d bytes of project files; unpacking them", size))
-	if err := a.unpack(spool); err != nil {
+	// Go's HTTP/1 server closes the request body once the response starts, so it is unpacked before any progress.
+	if err := a.unpack(body); err != nil {
 		return err
 	}
+	progress("Unpacked the project files")
 	if len(a.cfg.Spec.Deploy) > 0 {
 		progress("Running the deploy command")
 		cmd := command(ctx, a.cfg.Dir, a.cfg.Spec.Deploy, a.commandEnv(nil))
@@ -89,10 +79,7 @@ func (a *agent) apply(ctx context.Context, body io.Reader, progress func(string)
 	return a.waitReady(ctx, gen)
 }
 
-func (a *agent) unpack(spool *os.File) error {
-	if err := eachEntry(spool, func(h *tar.Header, _ io.Reader) error { _, err := entryPath(h); return err }); err != nil {
-		return err
-	}
+func (a *agent) unpack(body io.Reader) error {
 	root, err := os.OpenRoot(a.cfg.Dir)
 	if err != nil {
 		return err
@@ -102,14 +89,7 @@ func (a *agent) unpack(spool *os.File) error {
 	if err != nil {
 		return err
 	}
-	return eachEntry(spool, func(h *tar.Header, r io.Reader) error { return extract(root, dir, h, r) })
-}
-
-func eachEntry(spool *os.File, each func(*tar.Header, io.Reader) error) error {
-	if _, err := spool.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	gz, err := gzip.NewReader(spool)
+	gz, err := gzip.NewReader(body)
 	if err != nil {
 		return fmt.Errorf("the project files are not a gzip tar: %v", err)
 	}
@@ -125,7 +105,7 @@ func eachEntry(spool *os.File, each func(*tar.Header, io.Reader) error) error {
 		if h.Typeflag == tar.TypeXGlobalHeader {
 			continue
 		}
-		if err := each(h, archive); err != nil {
+		if err := extract(root, dir, h, archive); err != nil {
 			return err
 		}
 	}
@@ -133,7 +113,7 @@ func eachEntry(spool *os.File, each func(*tar.Header, io.Reader) error) error {
 
 func entryPath(h *tar.Header) (string, error) {
 	name := filepath.FromSlash(path.Clean(h.Name))
-	if strings.HasPrefix(h.Name, "/") || !filepath.IsLocal(name) && name != "." {
+	if !filepath.IsLocal(name) {
 		return "", fmt.Errorf("the archive entry %q is outside the project directory", h.Name)
 	}
 	switch h.Typeflag {
@@ -142,12 +122,8 @@ func entryPath(h *tar.Header) (string, error) {
 		if strings.HasPrefix(h.Linkname, "/") || !filepath.IsLocal(filepath.Join(filepath.Dir(name), filepath.FromSlash(h.Linkname))) {
 			return "", fmt.Errorf("the archive symlink %q points outside the project directory", h.Name)
 		}
-	case tar.TypeLink:
-		if strings.HasPrefix(h.Linkname, "/") || !filepath.IsLocal(filepath.FromSlash(path.Clean(h.Linkname))) {
-			return "", fmt.Errorf("the archive hard link %q points outside the project directory", h.Name)
-		}
 	default:
-		return "", fmt.Errorf("the archive entry %q is not a file, directory or link", h.Name)
+		return "", fmt.Errorf("the archive entry %q is not a file, directory or symlink", h.Name)
 	}
 	return name, nil
 }
@@ -166,38 +142,26 @@ func extract(root *os.Root, dir string, h *tar.Header, r io.Reader) error {
 	if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	switch h.Typeflag {
-	case tar.TypeReg:
-		f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if err != nil {
-			return err
-		}
-		if _, err := io.Copy(f, r); err != nil {
-			f.Close()
-			return err
-		}
-		if err := f.Chmod(fs.FileMode(h.Mode)&0o755 | 0o600); err != nil {
-			f.Close()
-			return err
-		}
-		return f.Close()
-	case tar.TypeSymlink:
+	if h.Typeflag == tar.TypeSymlink {
 		parent, err := inside(dir, filepath.Dir(name))
 		if err != nil {
 			return err
 		}
 		return os.Symlink(h.Linkname, filepath.Join(parent, filepath.Base(name)))
-	default:
-		parent, err := inside(dir, filepath.Dir(name))
-		if err != nil {
-			return err
-		}
-		target, err := inside(dir, filepath.FromSlash(path.Clean(h.Linkname)))
-		if err != nil {
-			return err
-		}
-		return os.Link(target, filepath.Join(parent, filepath.Base(name)))
 	}
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(f, r); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Chmod(fs.FileMode(h.Mode)&0o755 | 0o600); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func mkdirAll(root *os.Root, name string) error {

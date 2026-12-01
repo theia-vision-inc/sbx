@@ -16,7 +16,6 @@ import (
 	"os"
 	"os/exec"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -38,6 +37,7 @@ const (
 
 const (
 	readyInterval = 500 * time.Millisecond
+	readyTimeout  = 60 * time.Second
 	stopGrace     = 5 * time.Second
 )
 
@@ -50,14 +50,12 @@ type Launch struct {
 	Env        map[string]string `json:"env"`
 }
 
-// Config is what Serve runs: the spec, its launch config, the project directory and the docker CLI seam.
+// Config is what Serve runs: the spec, its launch config, the project directory and where the agent logs.
 type Config struct {
-	Spec         *spec.Spec
-	Launch       Launch
-	Dir          string
-	ReadyTimeout time.Duration
-	Docker       Docker
-	Log          *slog.Logger
+	Spec   *spec.Spec
+	Launch Launch
+	Dir    string
+	Log    *slog.Logger
 }
 
 type agent struct {
@@ -230,7 +228,7 @@ func (a *agent) markReady(gen uint64) {
 }
 
 func (a *agent) waitReady(ctx context.Context, gen uint64) error {
-	ctx, cancel := context.WithTimeout(ctx, a.cfg.ReadyTimeout)
+	ctx, cancel := context.WithTimeout(ctx, readyTimeout)
 	defer cancel()
 	for a.current(gen) {
 		cmd := command(ctx, a.cfg.Dir, a.cfg.Spec.Ready, a.commandEnv(nil))
@@ -240,7 +238,7 @@ func (a *agent) waitReady(ctx context.Context, gen uint64) error {
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("the ready check did not pass within %s", a.cfg.ReadyTimeout)
+			return fmt.Errorf("the ready check did not pass within %s", readyTimeout)
 		case <-time.After(readyInterval):
 		}
 	}
@@ -328,15 +326,7 @@ func (a *agent) logs(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusNotFound, fmt.Sprintf("The spec has no service named %q.", name))
 		return
 	}
-	follow := false
-	if value := r.URL.Query().Get("follow"); value != "" {
-		parsed, err := strconv.ParseBool(value)
-		if err != nil {
-			httpError(w, http.StatusBadRequest, "follow must be true or false.")
-			return
-		}
-		follow = parsed
-	}
+	follow := r.URL.Query().Get("follow") == "true"
 	s := &stream{w: w}
 	if service.Image != "" {
 		a.containerLogs(r.Context(), name, follow, s)
@@ -382,12 +372,6 @@ func (s *stream) startLocked() {
 	s.w.Header().Set("Content-Type", "application/x-ndjson")
 	s.w.WriteHeader(http.StatusOK)
 	s.err = http.NewResponseController(s.w).Flush()
-}
-
-func (s *stream) begun() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.started
 }
 
 func (s *stream) send(v any) {

@@ -3,7 +3,6 @@ package agent
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -11,41 +10,31 @@ import (
 	"strings"
 )
 
-// Docker runs one docker CLI command line, args[0] being the program, with env added to the agent's own.
-type Docker func(ctx context.Context, args, env []string, stdout, stderr io.Writer) error
-
-// DockerError is a docker CLI command that failed to start or exited non-zero, with its last stderr line.
-type DockerError struct {
-	Args     []string
-	ExitCode int
-	Stderr   string
-	Err      error
+// dockerError is a docker CLI command that failed to start or exited non-zero, with its last stderr line.
+type dockerError struct {
+	args   []string
+	stderr string
+	err    error
 }
 
-func (e *DockerError) Error() string {
-	message := fmt.Sprintf("%s: %v", strings.Join(e.Args, " "), e.Err)
-	if e.Stderr != "" {
-		message += ": " + e.Stderr
+func (e *dockerError) Error() string {
+	message := fmt.Sprintf("docker %s: %v", strings.Join(e.args, " "), e.err)
+	if e.stderr != "" {
+		message += ": " + e.stderr
 	}
 	return message
 }
 
-func (e *DockerError) Unwrap() error { return e.Err }
+func (e *dockerError) Unwrap() error { return e.err }
 
-// DockerExec is the Docker that runs the command on this machine.
-func DockerExec(ctx context.Context, args, env []string, stdout, stderr io.Writer) error {
-	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+func docker(ctx context.Context, args, env []string, stdout, stderr io.Writer) error {
+	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Env = append(os.Environ(), env...)
 	tail := &tailWriter{}
 	cmd.Stdout = stdout
 	cmd.Stderr = io.MultiWriter(stderr, tail)
 	if err := cmd.Run(); err != nil {
-		code := -1
-		var exit *exec.ExitError
-		if errors.As(err, &exit) {
-			code = exit.ExitCode()
-		}
-		return &DockerError{Args: args, ExitCode: code, Stderr: tail.lastLine(), Err: err}
+		return &dockerError{args: args, stderr: tail.lastLine(), err: err}
 	}
 	return nil
 }

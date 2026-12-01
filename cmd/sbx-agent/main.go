@@ -15,7 +15,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
-	"time"
 
 	"github.com/theia-vision-inc/sbx/agent"
 	"github.com/theia-vision-inc/sbx/spec"
@@ -36,7 +35,6 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	flags.SetOutput(stderr)
 	launchFile := flags.String("launch", "/run/sbx/launch.json", "the launch config the provider wrote")
 	listen := flags.String("listen", fmt.Sprintf(":%d", agent.Port), "the address the agent API listens on")
-	readyTimeout := flags.Duration("ready-timeout", 60*time.Second, "how long the ready check may take to pass")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -61,12 +59,10 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 		return err
 	}
 	return agent.Serve(ctx, l, agent.Config{
-		Spec:         s,
-		Launch:       launch,
-		Dir:          dir,
-		ReadyTimeout: *readyTimeout,
-		Docker:       agent.DockerExec,
-		Log:          slog.New(slog.NewJSONHandler(stderr, nil)),
+		Spec:   s,
+		Launch: launch,
+		Dir:    dir,
+		Log:    slog.New(slog.NewJSONHandler(stderr, nil)),
 	})
 }
 
