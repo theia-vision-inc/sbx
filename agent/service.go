@@ -225,10 +225,11 @@ func (a *Agent) runContainer(ctx context.Context, name string, service spec.Serv
 
 func (a *Agent) startContainer(ctx context.Context, name string, service spec.Service) error {
 	container := containerName(name)
+	_ = docker(ctx, []string{"stop", "--time", strconv.Itoa(int(stopGrace.Seconds())), container}, nil, io.Discard, io.Discard)
 	if err := docker(ctx, []string{"rm", "--force", container}, nil, io.Discard, io.Discard); err != nil {
 		return err
 	}
-	env := a.environ(service.Env, nil)
+	env := environ(a.currentLaunch(), service.Env, nil)
 	args := []string{"run", "--detach", "--name", container, "--restart", "unless-stopped", "--network", "host"}
 	var names []string
 	for _, kv := range env {

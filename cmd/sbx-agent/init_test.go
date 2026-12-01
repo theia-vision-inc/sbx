@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -14,10 +16,18 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const initScriptEnv = "SBX_AGENT_TEST_INIT_SCRIPT"
+const (
+	initScriptEnv = "SBX_AGENT_TEST_INIT_SCRIPT"
+	mainArgsEnv   = "SBX_AGENT_TEST_MAIN_ARGS"
+)
 
-// TestMain runs supervise in a subprocess made a child subreaper, the closest a test gets to PID 1.
+// TestMain runs supervise in a subprocess made a child subreaper, the closest a test gets to PID 1, or main with given args.
 func TestMain(m *testing.M) {
+	if args := os.Getenv(mainArgsEnv); args != "" {
+		os.Args = append([]string{os.Args[0]}, strings.Split(args, "\n")...)
+		main()
+		os.Exit(0)
+	}
 	if script := os.Getenv(initScriptEnv); script != "" {
 		if err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {
 			os.Exit(100)
@@ -80,5 +90,61 @@ func TestSuperviseForwardsTerminationToTheAgent(t *testing.T) {
 	}
 	if code := exitStatus(t, cmd); code != 7 {
 		t.Errorf("init exited %d after SIGTERM; want the agent's 7", code)
+	}
+}
+
+//----//
+// TESTS FOR main (the signals that stop the agent)
+//----//
+
+func TestAgentStopsItsServicesOnEveryForwardedSignal(t *testing.T) {
+	for _, sig := range stopSignals {
+		t.Run(sig.String(), func(t *testing.T) {
+			dir := t.TempDir()
+			specFile := write(t, filepath.Join(dir, "sbx.toml"), `name = "demo"
+ready = ["true"]
+
+[image]
+dockerfile = "Dockerfile"
+
+[services.web]
+command = ["sh", "-c", "echo $$ > web.pid; exec sleep 60"]
+`)
+			launch := write(t, filepath.Join(dir, "launch.json"), `{}`)
+			cmd := exec.Command(os.Args[0], "-test.run=^$")
+			cmd.Env = append(os.Environ(), mainArgsEnv+"="+strings.Join([]string{"--launch", launch, "--listen", freeAddress(t), specFile}, "\n"))
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			pidFile := filepath.Join(dir, "web.pid")
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				if body, err := os.ReadFile(pidFile); err == nil && strings.HasSuffix(string(body), "\n") {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("the service never started")
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if err := cmd.Process.Signal(sig); err != nil {
+				t.Fatal(err)
+			}
+			if code := exitStatus(t, cmd); code != 0 {
+				t.Errorf("the agent exited %d after %v; want 0, stopped cleanly", code, sig)
+			}
+			body, err := os.ReadFile(pidFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pid, err := strconv.Atoi(strings.TrimSpace(string(body)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := syscall.Kill(pid, 0); err == nil {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+				t.Errorf("the service outlived the agent stopped by %v", sig)
+			}
+		})
 	}
 }

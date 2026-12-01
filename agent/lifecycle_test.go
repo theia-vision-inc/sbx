@@ -100,6 +100,7 @@ func TestPreparedGuestIsReadyWithinTwentySecondsOfItsLaunchConfig(t *testing.T) 
 				t.Errorf("web.out in prepare = %q; want the service running with no secret and no id", got)
 			}
 			if docker {
+				eventually(t, "the prepared container", func() bool { return len(sb.docker.read(t, "started")) == 1 })
 				if env := sb.docker.read(t, "env"); slices.ContainsFunc(env, func(kv string) bool { return strings.HasPrefix(kv, "API_KEY=") }) {
 					t.Error("the prepared container's env holds API_KEY")
 				}
@@ -192,9 +193,88 @@ func TestDeliveredTokenGuardsTheAPI(t *testing.T) {
 	}
 }
 
+func TestDeliverWhileAContainerStartIsFailingRecreatesItWithTheSecret(t *testing.T) {
+	daemon := filepath.Join(t.TempDir(), "dockerd-up")
+	t.Setenv("FAKE_DOCKER_RUN_AFTER", daemon)
+	s := processSpec(map[string]spec.Service{"db": {Image: "img@sha256:" + strings.Repeat("a", 64)}})
+	s.Secrets = []string{"API_KEY"}
+	sb, a := bootHandle(t, prepareConfig(t, s))
+	eventually(t, "the failing start", func() bool { return strings.Contains(sb.log.String(), "Container failed to start") })
+
+	if err := a.Deliver(launchWith("")); err != nil {
+		t.Fatalf("Deliver = %v", err)
+	}
+	eventually(t, "a start holding the secret", func() bool { return slices.Contains(sb.docker.read(t, "env"), "API_KEY="+secret) })
+	if ready, err := sb.client.Ready(context.Background()); err != nil || ready {
+		t.Fatalf("Ready while the recreated container cannot start = %v, %v; want false", ready, err)
+	}
+	if err := os.WriteFile(daemon, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitReady(t, sb)
+	if started := sb.docker.read(t, "started"); !slices.Equal(started, []string{secret}) {
+		t.Errorf("containers started = %q; want one, recreated holding the secret", started)
+	}
+}
+
+func TestDeliverDuringTheSeedWaitsForIt(t *testing.T) {
+	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sh", "-c", `echo "$API_KEY" > web.out; exec sleep 60`}}})
+	s.Secrets = []string{"API_KEY"}
+	s.Seed = []string{"sh", "-c", `while [ ! -f gate ]; do sleep 0.05; done; echo "[$API_KEY]" >> seed.out`}
+	cfg := prepareConfig(t, s)
+	sb, a := bootHandle(t, cfg)
+	if err := a.Deliver(launchWith("")); err != nil {
+		t.Fatalf("Deliver = %v", err)
+	}
+	time.Sleep(700 * time.Millisecond)
+	if ready, err := sb.client.Ready(context.Background()); err != nil || ready {
+		t.Fatalf("Ready while the seed runs = %v, %v; want false", ready, err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg.Dir, "gate"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitReady(t, sb)
+	if got := readFile(t, filepath.Join(cfg.Dir, "seed.out")); got != "[]\n" {
+		t.Errorf("seed.out = %q; want one seed that saw no secret", got)
+	}
+	if got := readFile(t, filepath.Join(cfg.Dir, "web.out")); got != secret+"\n" {
+		t.Errorf("web.out = %q; want the service restarted holding the secret", got)
+	}
+}
+
+func TestDeliverRestartsServicesConcurrently(t *testing.T) {
+	t.Setenv("FAKE_DOCKER_RUN_BARRIER", t.TempDir())
+	s := processSpec(map[string]spec.Service{
+		"a": {Image: "img@sha256:" + strings.Repeat("a", 64)},
+		"b": {Image: "img@sha256:" + strings.Repeat("b", 64)},
+	})
+	s.Secrets = []string{"API_KEY"}
+	sb, a := bootHandle(t, prepareConfig(t, s))
+	eventually(t, "prepared", a.Prepared)
+	if err := a.Deliver(launchWith("")); err != nil {
+		t.Fatalf("Deliver = %v", err)
+	}
+	waitReady(t, sb)
+}
+
 //----//
 // TESTS FOR seed
 //----//
+
+func TestColdBootSeedSeesNoLaunchValues(t *testing.T) {
+	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
+	s.Secrets = []string{"API_KEY"}
+	s.Seed = []string{"sh", "-c", `echo "[$API_KEY][$SBX_ID][$SBX_DOMAIN][$STAGE]" > seed.out`}
+	cfg := config(t, s)
+	cfg.State = t.TempDir()
+	cfg.Launch.Secrets = map[string]string{"API_KEY": secret}
+	cfg.Launch.Env = map[string]string{"STAGE": "dev"}
+	sb := boot(t, cfg)
+	waitReady(t, sb)
+	if got := readFile(t, filepath.Join(cfg.Dir, "seed.out")); got != "[][][][]\n" {
+		t.Errorf("seed.out = %q; want the seed to see what it sees in prepare, no launch value", got)
+	}
+}
 
 func TestSeedRunsOnceAndAMarkedStateSkipsIt(t *testing.T) {
 	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})

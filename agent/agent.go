@@ -99,22 +99,28 @@ func Serve(ctx context.Context, l net.Listener, cfg Config) error {
 	for _, name := range slices.Sorted(maps.Keys(cfg.Spec.Services)) {
 		service := cfg.Spec.Services[name]
 		if service.Image != "" {
-			c := &container{name: name, service: service, restart: make(chan chan struct{})}
-			a.containers[name] = c
-			a.run(func() { a.superviseContainer(ctx, c) })
+			a.containers[name] = &container{name: name, service: service, restart: make(chan chan struct{})}
 			continue
 		}
 		p := &process{
 			name:    name,
 			argv:    service.Command,
 			dir:     cfg.Dir,
-			env:     func() []string { return append(os.Environ(), a.environ(service.Env, nil)...) },
+			env:     func() []string { return append(os.Environ(), environ(a.currentLaunch(), service.Env, nil)...) },
 			logs:    &logBuffer{followers: map[chan logLine]struct{}{}},
 			restart: make(chan chan struct{}),
 			log:     cfg.Log,
 		}
 		a.processes[name] = p
 		a.run(func() { p.supervise(ctx) })
+	}
+	if len(a.containers) > 0 {
+		a.run(func() {
+			a.startDocker(ctx)
+			for _, c := range a.containers {
+				a.run(func() { a.superviseContainer(ctx, c) })
+			}
+		})
 	}
 	a.run(a.boot)
 
@@ -188,8 +194,7 @@ func (a *Agent) currentLaunch() Launch {
 	return *a.launch
 }
 
-func (a *Agent) environ(service, request map[string]string) []string {
-	launch := a.currentLaunch()
+func environ(launch Launch, service, request map[string]string) []string {
 	env := []string{"SBX_ID=" + launch.ID, "SBX_DOMAIN=" + launch.Domain}
 	for _, m := range []map[string]string{service, launch.Env, launch.Secrets, request} {
 		for _, k := range slices.Sorted(maps.Keys(m)) {
@@ -200,7 +205,7 @@ func (a *Agent) environ(service, request map[string]string) []string {
 }
 
 func (a *Agent) commandEnv(request map[string]string) []string {
-	return append(os.Environ(), a.environ(nil, request)...)
+	return append(os.Environ(), environ(a.currentLaunch(), nil, request)...)
 }
 
 func command(ctx context.Context, dir string, argv, env []string) *exec.Cmd {
