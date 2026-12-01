@@ -9,6 +9,7 @@
 | Pin store: named image keys in a directory, SSM or an OCI tag | [pin/](pin/README.md) |
 | Provider interface, capabilities, public-name routing, recreate-on-expiry | [provider/](provider/README.md) |
 | lambda-microvm provider: AWS Lambda MicroVMs, resources it needs | [provider/lambdamicrovm/](provider/lambdamicrovm/README.md) |
+| Shared ingress: HTTPS front, SNI passthrough, TCP-over-WebSocket bridges, wildcard certificates | [ingress/](ingress/README.md) |
 | Decisions | [docs/decisions/](docs/decisions/README.md) |
 | The local and CI gate | [bin/verify](bin/verify) |
 | CI, PR template, dependency updates | [.github/](.github/) |

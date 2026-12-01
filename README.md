@@ -36,6 +36,9 @@ CI publishes a build by moving a pin, a name such as `theia/main` that points at
 ## Providers
 
 Every host sits behind one provider interface: publish an image key, launch, get, list, suspend, resume, terminate, exec and logs. Each provider declares its capabilities, such as memory snapshots, auto-resume and a maximum lifetime, and the CLI branches only on those; the interface and the capabilities are in [provider/README.md](provider/README.md). `lambda-microvm` runs each sandbox as an AWS Lambda MicroVM in your own account, arm64 only, for at most eight hours; the AWS resources it needs are in [provider/lambdamicrovm/README.md](provider/lambdamicrovm/README.md), and why both work this way is in [ADR 0004](docs/decisions/0004-providers.md).
+## Ingress
+
+Where a provider lacks public ports, one small ingress process serves every sandbox: an HTTPS front on 443 with the wildcard certificate for `*.<domain>`, an SNI router that passes extra TLS ports through untouched, and TCP-over-WebSocket bridges into the guest. It stops after a set idle time with no connection open. The routing, bridges and certificate sources are in [ingress/README.md](ingress/README.md), and why in [ADR 0005](docs/decisions/0005-ingress.md).
 
 ## Design defaults
 
