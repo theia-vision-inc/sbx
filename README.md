@@ -1,0 +1,43 @@
+# sbx
+
+sbx turns a project's dev stack into a sandbox image, builds it fast with caching, and runs it on any supported host behind one interface: AWS Lambda MicroVMs, Vercel Sandbox, Modal, or a Mac or Linux machine. Each sandbox gets a public HTTPS name, suspends when idle and starts in seconds. It is a single static Go binary, licensed under [Apache-2.0](LICENSE).
+
+## The project spec
+
+A project describes its sandbox in one `sbx.toml`: the base image, its services, a seed step, a readiness check, a deploy hook, ports, secrets and a lifecycle policy. The fields and their rules are in [spec/README.md](spec/README.md), and why the spec has this shape is in [ADR 0001](docs/decisions/0001-project-spec.md).
+
+```toml
+name = "demo"
+secrets = ["API_KEY"]
+
+[image]
+dockerfile = "Dockerfile"
+
+[services.db]
+image = "docker.io/library/postgres:18@sha256:<64 hex>"
+
+[services.web]
+command = ["./web"]
+
+[ready]
+command = ["curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+
+[ports.web]
+protocol = "https"
+guest = 8080
+```
+
+## Design defaults
+
+These are defaults, not requirements; each provider declares where it differs.
+
+- **One VM per sandbox, in your own cloud.** A provider may instead be hosted (Modal, Vercel) and isolate by other means.
+- **Docker is supported, not required.** A service runs as a container or as a process built into the image.
+- **An ACME wildcard certificate** serves every sandbox's HTTPS name. A private CA remains an option.
+- **No infrastructure tooling ships with it.** Each provider lists the cloud resources it needs, and you create them with the tool you already use.
+
+## Develop
+
+Go 1.24 or later. `./bin/verify` runs the same gate as CI: `gofmt`, `go vet`, staticcheck, `go mod tidy -diff` and `go test -race`. Run one test with `go test ./spec -run TestLoadTheiaStack`. The docs check runs with `node ../ai/bin/check-docs.mjs` from the repo root, with Theia's `ai` repo cloned beside this one.
+
+`INDEX.md` maps topics to paths.

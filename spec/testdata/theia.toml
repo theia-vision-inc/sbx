@@ -1,0 +1,55 @@
+# Theia's sandbox stack as a project spec; the Floci digest is a fixture value.
+name = "theia"
+seed = ["/opt/theia/.venv/bin/python", "-m", "theia_core.sandbox.seed"]
+secrets = ["WORKOS_API_KEY", "WORKOS_CLIENT_ID", "WORKOS_M2M_CLIENT_SECRET"]
+
+[image]
+dockerfile = "infra/sandbox/Dockerfile"
+context = "."
+pull = [
+  "docker.io/library/postgres:18.6-alpine3.24@sha256:c935aff069a7bbe5c286411a08e9678850d79be7848b190a0e4637b266478626",
+  "public.ecr.aws/lambda/python@sha256:f99d1050f745ce3a25f34a449147e9caf0b898d092f6ee2e3d7714a6ec270300",
+]
+
+[services.floci]
+image = "ghcr.io/floci/floci@sha256:0000000000000000000000000000000000000000000000000000000000000001"
+env = { FLOCI_STORAGE_MODE = "persistent", FLOCI_STORAGE_PERSISTENT_PATH = "/app/data" }
+volumes = ["/run/docker.sock:/var/run/docker.sock", "/var/lib/sbx/floci:/app/data"]
+
+[services.chrome]
+command = ["google-chrome", "--headless=new", "--remote-debugging-port=9222", "--load-extension=/extension"]
+
+[ready]
+command = ["curl", "-fsS", "--cacert", "/var/lib/theia/floci-ca.pem", "https://127.0.0.1:4443/healthz"]
+timeout = "25s"
+
+[deploy]
+command = ["/opt/theia/.venv/bin/python", "-m", "theia_core.sandbox.deploy"]
+paths = ["pyproject.toml", "uv.lock", "research/pyproject.toml", "src", "infra"]
+
+[ports.core]
+protocol = "https"
+guest = 4443
+
+[ports.config]
+protocol = "https"
+guest = 4444
+
+[ports.media]
+protocol = "https"
+guest = 4446
+
+[ports.device]
+protocol = "tls"
+guest = 4443
+public = 8443
+
+[ports.iot]
+protocol = "tls"
+guest = 8883
+public = 8883
+
+[policy]
+idle = "15m"
+suspended_ttl = "3h45m"
+max_lifetime = "8h"

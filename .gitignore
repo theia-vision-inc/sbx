@@ -1,0 +1,14 @@
+# Env and secrets
+.env
+.env.*
+
+# Build output
+/dist/
+
+# IDE and OS
+.idea/
+.vscode/
+.DS_Store
+
+# Git worktrees (CLAUDE.md: one per branch, at .worktrees/<slug>)
+.worktrees/
