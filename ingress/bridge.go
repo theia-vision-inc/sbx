@@ -12,10 +12,10 @@ import (
 // TokenHeader carries a bridge's token when the bridge was given one.
 const TokenHeader = "X-Sbx-Bridge-Token"
 
-// Bridge serves TCP over WebSocket at the root path to target, the one address it reaches, requiring token in TokenHeader when token is set.
+// Bridge serves TCP over WebSocket at the root of its mount to target, the one address it reaches, requiring token in TokenHeader when token is set.
 func Bridge(target, token string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.RequestURI != "/" {
+		if (r.URL.Path != "/" && r.URL.Path != "") || r.URL.RawQuery != "" {
 			slog.InfoContext(r.Context(), "Bridge refused a connection", "reason", "not the root path")
 			http.NotFound(w, r)
 			return

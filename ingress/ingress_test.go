@@ -438,3 +438,32 @@ func TestIdleStopWaitsForOpenConnections(t *testing.T) {
 		t.Fatal("Run did not stop after the last connection closed and the idle time passed")
 	}
 }
+
+func TestIdleStopIgnoresRefusedConnections(t *testing.T) {
+	in := start(t, ingress.Config{Certs: wildcard(t, newCA(t, "public")), Resolve: (&routes{}).resolve, Idle: 300 * time.Millisecond}, 8883)
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+			for _, addr := range []string{in.front, in.passthrough[8883]} {
+				if conn, err := net.Dial("tcp", addr); err == nil {
+					conn.Close()
+				}
+			}
+		}
+	}()
+	select {
+	case err := <-in.done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		in.done <- nil
+	case <-time.After(3 * time.Second):
+		t.Fatal("refused connections kept the ingress up past its idle time")
+	}
+}
