@@ -9,6 +9,7 @@
 | Pin store: named image keys in a directory, SSM or an OCI tag | [pin/](pin/README.md) |
 | Provider interface, capabilities, public-name routing, recreate-on-expiry | [provider/](provider/README.md) |
 | lambda-microvm provider: AWS Lambda MicroVMs, resources it needs | [provider/lambdamicrovm/](provider/lambdamicrovm/README.md) |
+| vercel provider: Vercel Sandbox, what to set up on Vercel | [provider/vercel/](provider/vercel/README.md) |
 | Decisions | [docs/decisions/](docs/decisions/README.md) |
 | The local and CI gate | [bin/verify](bin/verify) |
 | CI, PR template, dependency updates | [.github/](.github/) |

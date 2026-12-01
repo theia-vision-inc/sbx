@@ -1,0 +1,611 @@
+// Package vercel runs sandboxes on Vercel Sandbox: hosted Firecracker microVMs, amd64 only, booted cold from an image in
+// Vercel Container Registry, reached through each sandbox's public HTTPS route to the guest agent, and kept as a
+// filesystem snapshot while stopped.
+package vercel
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/crane"
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
+	"github.com/theia-vision-inc/sbx/build"
+	"github.com/theia-vision-inc/sbx/provider"
+)
+
+const (
+	providerName     = "vercel"
+	arch             = "amd64"
+	agentPort        = 19080
+	maxSession       = 24 * time.Hour
+	defaultSuspended = 13500 * time.Second
+	launchEnv        = "SBX_LAUNCH"
+	tagRepository    = "sbx-repository"
+	tagKey           = "sbx-key"
+	tagToken         = "sbx-agent-token"
+	tokenHeader      = "X-Sbx-Agent-Token"
+	startScript      = `umask 077 && mkdir -p /run/sbx && printf '%s' "$SBX_LAUNCH" > /run/sbx/launch.json && unset SBX_LAUNCH && exec "$@"`
+)
+
+// Config names what a vercel provider uses; Repo is needed only to publish.
+type Config struct {
+	Domain string
+	Repo   string
+	VCR    string
+	Agent  []string
+	VCPUs  int
+}
+
+// Provider is the vercel provider.
+type Provider struct {
+	cfg     Config
+	token   string
+	team    string
+	project string
+	api     string
+	poll    time.Duration
+	ready   time.Duration
+}
+
+var _ provider.Provider = (*Provider)(nil)
+
+// New returns a provider for cfg, with the token, team id and project id read from VERCEL_TOKEN, VERCEL_TEAM_ID and VERCEL_PROJECT_ID.
+func New(cfg Config) (*Provider, error) {
+	switch {
+	case cfg.Domain == "":
+		return nil, refuse("config", "", "needs the public domain sandboxes are named under")
+	case len(cfg.Agent) == 0:
+		return nil, refuse("config", "", "needs the guest command that starts sbx-agent")
+	}
+	if _, err := name.NewRepository(cfg.VCR, name.StrictValidation); err != nil {
+		return nil, refuse("config", "", "VCR %q must be a Vercel Container Registry repository such as vcr.vercel.com/<team>/<project>/<repository>: %v", cfg.VCR, err)
+	}
+	p := &Provider{cfg: cfg, api: "https://api.vercel.com", poll: time.Second, ready: 5 * time.Minute}
+	for variable, field := range map[string]*string{"VERCEL_TOKEN": &p.token, "VERCEL_TEAM_ID": &p.team, "VERCEL_PROJECT_ID": &p.project} {
+		if *field = os.Getenv(variable); *field == "" {
+			return nil, refuse("config", "", "needs %s in the environment", variable)
+		}
+	}
+	return p, nil
+}
+
+// apiError is a non-2xx answer from Vercel's REST API, with its status and its error code and message.
+type apiError struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func (e *apiError) Error() string {
+	return fmt.Sprintf("Vercel answered %d %s: %s", e.Status, e.Code, e.Message)
+}
+
+func fail(op, id string, err error) *provider.Error {
+	e := &provider.Error{Provider: providerName, Op: op, ID: id, Err: err}
+	var api *apiError
+	var registry *transport.Error
+	switch {
+	case errors.As(err, &api):
+		e.Code, e.Message = api.Code, api.Message
+	case errors.As(err, &registry) && len(registry.Errors) > 0:
+		e.Code, e.Message = string(registry.Errors[0].Code), registry.Errors[0].Message
+	case errors.As(err, &registry):
+		e.Code, e.Message = strconv.Itoa(registry.StatusCode), http.StatusText(registry.StatusCode)
+	}
+	return e
+}
+
+func refuse(op, id, format string, args ...any) error {
+	return &provider.Error{Provider: providerName, Op: op, ID: id, Message: fmt.Sprintf(format, args...)}
+}
+
+func status(err error, want int) bool {
+	var api *apiError
+	return errors.As(err, &api) && api.Status == want
+}
+
+func preparing(err error) bool {
+	var api *apiError
+	return errors.As(err, &api) && api.Code == "image_not_ready"
+}
+
+func token() string {
+	b := make([]byte, 32)
+	_, _ = rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func sleep(ctx context.Context, d time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(d):
+		return nil
+	}
+}
+
+func (p *Provider) call(ctx context.Context, method, route string, query url.Values, body, out any) error {
+	q := url.Values{"teamId": {p.team}}
+	for k, v := range query {
+		q[k] = v
+	}
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		reader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, p.api+route+"?"+q.Encode(), reader)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+p.token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		var answer struct {
+			Error struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&answer)
+		e := &apiError{Status: resp.StatusCode, Code: answer.Error.Code, Message: answer.Error.Message}
+		if e.Code == "" {
+			e.Code = strconv.Itoa(resp.StatusCode)
+		}
+		if e.Message == "" {
+			e.Message = http.StatusText(resp.StatusCode)
+		}
+		return e
+	}
+	if out == nil {
+		return nil
+	}
+	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+type route struct {
+	Port int    `json:"port"`
+	URL  string `json:"url"`
+}
+
+type sandboxJSON struct {
+	Name             string            `json:"name"`
+	Status           string            `json:"status"`
+	CurrentSessionID string            `json:"currentSessionId"`
+	ExpiresAt        int64             `json:"expiresAt"`
+	Tags             map[string]string `json:"tags"`
+}
+
+type sandboxResponse struct {
+	Sandbox sandboxJSON `json:"sandbox"`
+	Session struct {
+		ID         string `json:"id"`
+		StopReason string `json:"stopReason"`
+	} `json:"session"`
+	Routes  []route `json:"routes"`
+	Resumed bool    `json:"resumed"`
+}
+
+type resources struct {
+	VCPUs int `json:"vcpus"`
+}
+
+type keepLast struct {
+	Count int `json:"count"`
+}
+
+type createRequest struct {
+	ProjectID          string            `json:"projectId"`
+	Name               string            `json:"name"`
+	Image              string            `json:"image"`
+	Ports              []int             `json:"ports"`
+	Timeout            int64             `json:"timeout"`
+	Resources          *resources        `json:"resources,omitempty"`
+	Env                map[string]string `json:"env"`
+	Tags               map[string]string `json:"tags"`
+	Persistent         bool              `json:"persistent"`
+	SnapshotExpiration int64             `json:"snapshotExpiration"`
+	KeepLastSnapshots  keepLast          `json:"keepLastSnapshots"`
+}
+
+type commandRequest struct {
+	Command string   `json:"command"`
+	Args    []string `json:"args"`
+	Sudo    bool     `json:"sudo"`
+}
+
+// Capabilities reports cold boots, no raw TCP, amd64 only and the plan limits that bound running sandboxes.
+func (p *Provider) Capabilities() provider.Capabilities {
+	return provider.Capabilities{
+		Isolation:      provider.IsolationVM,
+		Hosting:        provider.HostingHosted,
+		MemorySnapshot: false,
+		AutoResume:     false,
+		MaxLifetime:    0,
+		RawTCP:         false,
+		Archs:          []string{arch},
+		MemoryQuota:    "Vercel plan limits: concurrent sandboxes (10 on Hobby, 10,000 on Pro) and 2 GB per vCPU, at most 8 vCPUs on Pro",
+	}
+}
+
+func (p *Provider) repository() string {
+	repo, _ := name.NewRepository(p.cfg.VCR, name.StrictValidation)
+	return path.Base(repo.RepositoryStr())
+}
+
+func (p *Provider) image(key build.ImageKey) string {
+	return fmt.Sprintf("%s:%s-%s", p.cfg.VCR, key, arch)
+}
+
+// vcrKeychain signs in to Vercel Container Registry with the team id and token, and to every other registry as Docker does.
+type vcrKeychain struct {
+	registry, team, token string
+}
+
+func (k vcrKeychain) Resolve(target authn.Resource) (authn.Authenticator, error) {
+	if target.RegistryStr() == k.registry {
+		return &authn.Basic{Username: k.team, Password: k.token}, nil
+	}
+	return authn.DefaultKeychain.Resolve(target)
+}
+
+// Publish copies the builder's <Repo>:<key>-amd64 image to the same tag in VCR, unless VCR already holds that digest.
+func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch string) error {
+	if imageArch != arch {
+		return refuse("publish", "", "runs %s only, not %s", arch, imageArch)
+	}
+	if p.cfg.Repo == "" {
+		return refuse("publish", "", "needs the builder's image repository")
+	}
+	vcr, _ := name.NewRepository(p.cfg.VCR, name.StrictValidation)
+	opts := []crane.Option{crane.WithContext(ctx), crane.WithAuthFromKeychain(vcrKeychain{registry: vcr.RegistryStr(), team: p.team, token: p.token})}
+	src, dst := fmt.Sprintf("%s:%s-%s", p.cfg.Repo, key, arch), p.image(key)
+	want, err := crane.Digest(src, opts...)
+	if err != nil {
+		e := fail("publish", "", err)
+		e.Message = fmt.Sprintf("reading %s: %s", src, e.Message)
+		return e
+	}
+	if have, err := crane.Digest(dst, opts...); err == nil && have == want {
+		return nil
+	}
+	if err := crane.Copy(src, dst, opts...); err != nil {
+		e := fail("publish", "", err)
+		e.Message = fmt.Sprintf("copying %s to %s: %s", src, dst, e.Message)
+		return e
+	}
+	return nil
+}
+
+func millis(d, fallback time.Duration) int64 {
+	if d == 0 {
+		d = fallback
+	}
+	return d.Milliseconds()
+}
+
+// Launch creates a sandbox from the image key's VCR image, starts the guest agent and returns once it reports ready.
+func (p *Provider) Launch(ctx context.Context, opts provider.LaunchOptions) (*provider.Sandbox, error) {
+	if opts.Arch != arch {
+		return nil, refuse("launch", "", "runs %s only, not %s", arch, opts.Arch)
+	}
+	policy := opts.Spec.Policy
+	if policy.MaxLifetime > maxSession {
+		return nil, refuse("launch", "", "max_lifetime %s is past Vercel's session cap of %s", policy.MaxLifetime, maxSession)
+	}
+	suffix := make([]byte, 8)
+	_, _ = rand.Read(suffix)
+	id := "sbx-" + hex.EncodeToString(suffix)
+	agentToken := token()
+	launch, err := opts.Config(id, p.cfg.Domain, agentToken)
+	if err != nil {
+		return nil, refuse("launch", "", "%v", err)
+	}
+	payload, err := json.Marshal(launch)
+	if err != nil {
+		return nil, fail("launch", "", err)
+	}
+	req := createRequest{
+		ProjectID:          p.project,
+		Name:               id,
+		Image:              p.image(opts.Image),
+		Ports:              []int{agentPort},
+		Timeout:            millis(policy.MaxLifetime, maxSession),
+		Env:                map[string]string{launchEnv: string(payload)},
+		Tags:               map[string]string{tagRepository: p.repository(), tagKey: string(opts.Image), tagToken: agentToken},
+		Persistent:         true,
+		SnapshotExpiration: millis(policy.SuspendedTTL, defaultSuspended),
+		KeepLastSnapshots:  keepLast{Count: 1},
+	}
+	if p.cfg.VCPUs > 0 {
+		req.Resources = &resources{VCPUs: p.cfg.VCPUs}
+	}
+	created, err := p.create(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	sandbox, err := p.boot(ctx, "launch", id, created)
+	if err != nil {
+		return nil, p.abandon(ctx, id, err)
+	}
+	return sandbox, nil
+}
+
+func (p *Provider) create(ctx context.Context, req createRequest) (*sandboxResponse, error) {
+	waiting, cancel := context.WithTimeout(ctx, p.ready)
+	defer cancel()
+	for {
+		var created sandboxResponse
+		err := p.call(ctx, http.MethodPost, "/v3/sandboxes", nil, req, &created)
+		if err == nil {
+			return &created, nil
+		}
+		if !preparing(err) {
+			return nil, fail("launch", "", err)
+		}
+		if serr := sleep(waiting, p.poll); serr != nil {
+			if ctx.Err() != nil {
+				return nil, fail("launch", "", ctx.Err())
+			}
+			return nil, fail("launch", "", err)
+		}
+	}
+}
+
+func (p *Provider) boot(ctx context.Context, op, id string, got *sandboxResponse) (*provider.Sandbox, error) {
+	start := commandRequest{Command: "/bin/sh", Args: append([]string{"-c", startScript, "sh"}, p.cfg.Agent...), Sudo: true}
+	if err := p.call(ctx, http.MethodPost, "/v2/sandboxes/sessions/"+url.PathEscape(got.Session.ID)+"/cmd", nil, start, nil); err != nil {
+		return nil, fail(op, id, err)
+	}
+	waiting, cancel := context.WithTimeout(ctx, p.ready)
+	defer cancel()
+	var last error
+	for {
+		current, err := p.sandbox(waiting, op, id)
+		if err != nil {
+			return nil, err
+		}
+		if current.Sandbox.Status != "running" {
+			return nil, refuse(op, id, "sandbox %s before ready: %s", state(current.Sandbox.Status), current.Session.StopReason)
+		}
+		agent, err := p.agent(op, id, current)
+		if err != nil {
+			return nil, err
+		}
+		ready, err := agent.Ready(waiting)
+		if ready {
+			sandbox := p.toSandbox(current.Sandbox)
+			return &sandbox, nil
+		}
+		if err != nil {
+			last = err
+		}
+		if err := sleep(waiting, p.poll); err != nil {
+			return nil, &provider.Error{Provider: providerName, Op: op, ID: id, Message: fmt.Sprintf("not ready within %s (last agent error: %v)", p.ready, last), Err: err}
+		}
+	}
+}
+
+func (p *Provider) abandon(ctx context.Context, id string, err error) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if terr := p.Terminate(cleanup, id); terr != nil {
+		return errors.Join(err, terr)
+	}
+	return err
+}
+
+func state(status string) string {
+	switch status {
+	case "running":
+		return provider.StateRunning
+	case "stopping":
+		return provider.StateSuspending
+	case "stopped":
+		return provider.StateSuspended
+	default:
+		return strings.ToLower(status)
+	}
+}
+
+func (p *Provider) toSandbox(s sandboxJSON) provider.Sandbox {
+	sandbox := provider.Sandbox{ID: s.Name, State: state(s.Status), Image: build.ImageKey(s.Tags[tagKey]), Arch: arch}
+	if s.ExpiresAt > 0 {
+		sandbox.Expires = time.UnixMilli(s.ExpiresAt).UTC()
+	}
+	return sandbox
+}
+
+func (p *Provider) sandbox(ctx context.Context, op, id string) (*sandboxResponse, error) {
+	var got sandboxResponse
+	err := p.call(ctx, http.MethodGet, "/v2/sandboxes/"+url.PathEscape(id), url.Values{"projectId": {p.project}}, nil, &got)
+	if status(err, http.StatusNotFound) {
+		return nil, &provider.NotFoundError{ID: id}
+	}
+	if err != nil {
+		return nil, fail(op, id, err)
+	}
+	if got.Sandbox.Tags[tagRepository] != p.repository() {
+		return nil, &provider.NotFoundError{ID: id}
+	}
+	return &got, nil
+}
+
+func (p *Provider) running(ctx context.Context, op, id string) (*sandboxResponse, error) {
+	got, err := p.sandbox(ctx, op, id)
+	if err == nil && got.Sandbox.Status != "running" {
+		return nil, refuse(op, id, "sandbox is %s; resume it first", state(got.Sandbox.Status))
+	}
+	return got, err
+}
+
+func (p *Provider) agent(op, id string, got *sandboxResponse) (*agentClient, error) {
+	for _, r := range got.Routes {
+		if r.Port == agentPort {
+			return &agentClient{base: strings.TrimSuffix(r.URL, "/"), header: http.Header{tokenHeader: {got.Sandbox.Tags[tagToken]}}}, nil
+		}
+	}
+	return nil, refuse(op, id, "sandbox exposes no route to the agent's port %d", agentPort)
+}
+
+// Get returns the sandbox while Vercel keeps it, a suspended one included.
+func (p *Provider) Get(ctx context.Context, id string) (*provider.Sandbox, error) {
+	got, err := p.sandbox(ctx, "get", id)
+	if err != nil {
+		return nil, err
+	}
+	sandbox := p.toSandbox(got.Sandbox)
+	return &sandbox, nil
+}
+
+// List returns the sandboxes of the configured VCR repository, running and suspended.
+func (p *Provider) List(ctx context.Context) ([]provider.Sandbox, error) {
+	sandboxes := []provider.Sandbox{}
+	query := url.Values{"project": {p.project}, "tags": {tagRepository + ":" + p.repository()}}
+	for {
+		var page struct {
+			Sandboxes  []sandboxJSON `json:"sandboxes"`
+			Pagination struct {
+				Next *string `json:"next"`
+			} `json:"pagination"`
+		}
+		if err := p.call(ctx, http.MethodGet, "/v2/sandboxes", query, nil, &page); err != nil {
+			return nil, fail("list", "", err)
+		}
+		for _, s := range page.Sandboxes {
+			if s.Tags[tagRepository] == p.repository() {
+				sandboxes = append(sandboxes, p.toSandbox(s))
+			}
+		}
+		if page.Pagination.Next == nil {
+			return sandboxes, nil
+		}
+		query.Set("cursor", *page.Pagination.Next)
+	}
+}
+
+// Suspend stops the sandbox's session, which Vercel keeps as a filesystem snapshot.
+func (p *Provider) Suspend(ctx context.Context, id string) error {
+	got, err := p.sandbox(ctx, "suspend", id)
+	if err != nil || got.Sandbox.Status != "running" {
+		return err
+	}
+	if err := p.call(ctx, http.MethodPost, "/v2/sandboxes/sessions/"+url.PathEscape(got.Sandbox.CurrentSessionID)+"/stop", nil, nil, nil); err != nil {
+		return fail("suspend", id, err)
+	}
+	return nil
+}
+
+// Resume cold-boots a suspended sandbox from its filesystem snapshot and returns once the guest agent reports ready.
+func (p *Provider) Resume(ctx context.Context, id string) error {
+	got, err := p.sandbox(ctx, "resume", id)
+	if err != nil || got.Sandbox.Status == "running" {
+		return err
+	}
+	var resumed sandboxResponse
+	query := url.Values{"projectId": {p.project}, "resume": {"true"}}
+	if err := p.call(ctx, http.MethodGet, "/v2/sandboxes/"+url.PathEscape(id), query, nil, &resumed); err != nil {
+		return fail("resume", id, err)
+	}
+	if !resumed.Resumed {
+		return nil
+	}
+	_, err = p.boot(ctx, "resume", id, &resumed)
+	return err
+}
+
+// Terminate deletes the sandbox and the snapshots only it uses; a sandbox that is gone is left as it is.
+func (p *Provider) Terminate(ctx context.Context, id string) error {
+	_, err := p.sandbox(ctx, "terminate", id)
+	var gone *provider.NotFoundError
+	if errors.As(err, &gone) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	query := url.Values{"projectId": {p.project}, "deleteOrphanSnapshots": {"true"}}
+	err = p.call(ctx, http.MethodDelete, "/v2/sandboxes/"+url.PathEscape(id), query, nil, nil)
+	if err != nil && !status(err, http.StatusNotFound) {
+		return fail("terminate", id, err)
+	}
+	return nil
+}
+
+// Exec runs command in the sandbox through its guest agent and returns the exit code.
+func (p *Provider) Exec(ctx context.Context, id string, command []string, env map[string]string, stdout, stderr io.Writer) (int, error) {
+	got, err := p.running(ctx, "exec", id)
+	if err != nil {
+		return 0, err
+	}
+	agent, err := p.agent("exec", id, got)
+	if err != nil {
+		return 0, err
+	}
+	code, err := agent.Exec(ctx, command, env, stdout, stderr)
+	if err != nil {
+		return 0, fail("exec", id, err)
+	}
+	return code, nil
+}
+
+// Logs writes a service's log lines through the guest agent, following them while follow is set.
+func (p *Provider) Logs(ctx context.Context, id, service string, follow bool, w io.Writer) error {
+	got, err := p.running(ctx, "logs", id)
+	if err != nil {
+		return err
+	}
+	agent, err := p.agent("logs", id, got)
+	if err != nil {
+		return err
+	}
+	if err := agent.Logs(ctx, service, follow, w); err != nil {
+		return fail("logs", id, err)
+	}
+	return nil
+}
+
+// Route reaches a guest port through the sandbox's public route to the guest agent's TCP-over-WebSocket bridge.
+func (p *Provider) Route(ctx context.Context, id string, guestPort int) (provider.Route, error) {
+	got, err := p.running(ctx, "route", id)
+	if err != nil {
+		return provider.Route{}, err
+	}
+	agent, err := p.agent("route", id, got)
+	if err != nil {
+		return provider.Route{}, err
+	}
+	u, err := url.Parse(agent.base)
+	if err != nil {
+		return provider.Route{}, fail("route", id, err)
+	}
+	scheme := "wss"
+	if u.Scheme == "http" {
+		scheme = "ws"
+	}
+	return provider.Route{Endpoint: fmt.Sprintf("%s://%s/tcp/%d", scheme, u.Host, guestPort), Header: agent.header}, nil
+}
