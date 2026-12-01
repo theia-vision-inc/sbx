@@ -12,9 +12,6 @@ import (
 	"time"
 )
 
-// settle is how long a device connection stays open after the handshake, so a guest that refuses the client certificate says so.
-const settle = 500 * time.Millisecond
-
 // fetch GETs target verified against roots (nil: the system trust store) and returns its body; any status answers, and no connection stays open.
 func (d *driver) fetch(ctx context.Context, target string) (string, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -33,7 +30,7 @@ func (d *driver) fetch(ctx context.Context, target string) (string, error) {
 	return string(body), err
 }
 
-// handshake completes TLS to the tls URL target with port's device credentials, then waits settle for the guest to refuse them.
+// handshake completes TLS to the tls URL target with port's device credentials, then keeps the connection open for settle so a guest that refuses them says so.
 func (d *driver) handshake(ctx context.Context, port, target string) error {
 	u, err := url.Parse(target)
 	if err != nil {
@@ -52,7 +49,7 @@ func (d *driver) handshake(ctx context.Context, port, target string) error {
 		return err
 	}
 	defer conn.Close()
-	if err := conn.SetReadDeadline(time.Now().Add(settle)); err != nil {
+	if err := conn.SetReadDeadline(time.Now().Add(d.settle)); err != nil {
 		return err
 	}
 	_, err = conn.Read(make([]byte, 1))

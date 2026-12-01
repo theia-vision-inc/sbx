@@ -95,7 +95,7 @@ func specFile(dir string) string { return filepath.Join(dir, "sbx.toml") }
 
 func keyOf(t *testing.T, dir string, s *spec.Spec) build.ImageKey {
 	t.Helper()
-	key, err := build.Builder{Agent: agents(t)}.Build(context.Background(), specFile(dir), s, nil)
+	key, _, err := build.Builder{Agent: agents(t)}.Build(context.Background(), specFile(dir), s, nil)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -436,7 +436,7 @@ func TestBuildKeyPrefersTheDockerfilesOwnIgnoreFile(t *testing.T) {
 func TestBuildMissRunsBuildx(t *testing.T) {
 	b, cli := builder(t)
 	dir := demoProject(t)
-	if _, err := b.Build(context.Background(), specFile(dir), demoSpec(), []string{"arm64"}); err != nil {
+	if _, _, err := b.Build(context.Background(), specFile(dir), demoSpec(), []string{"arm64"}); err != nil {
 		t.Fatal(err)
 	}
 	cache := b.Repo + ":cache-demo-arm64"
@@ -467,37 +467,41 @@ func TestBuildUnchangedSpecIsAFullCacheHit(t *testing.T) {
 		})
 	})
 	dir := demoProject(t)
-	first, err := b.Build(context.Background(), specFile(dir), demoSpec(), []string{"amd64"})
+	first, built, err := b.Build(context.Background(), specFile(dir), demoSpec(), []string{"amd64"})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !slices.Equal(built, []string{"amd64"}) {
+		t.Fatalf("first build reports built %v; want [amd64]", built)
 	}
 	cli.calls = nil
-	again, err := b.Build(context.Background(), specFile(dir), demoSpec(), []string{"amd64", "arm64"})
+	again, built, err := b.Build(context.Background(), specFile(dir), demoSpec(), []string{"amd64", "arm64"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := platforms(cli.calls); again != first || !slices.Equal(got, []string{"linux/arm64"}) {
-		t.Fatalf("adding arm64: key %s (want %s), built %v (want only linux/arm64)", again, first, got)
+	if got := platforms(cli.calls); again != first || !slices.Equal(got, []string{"linux/arm64"}) || !slices.Equal(built, []string{"arm64"}) {
+		t.Fatalf("adding arm64: key %s (want %s), built %v reported %v (want only linux/arm64)", again, first, got, built)
 	}
 	cli.calls = nil
 	before := writes.Load()
-	if _, err := b.Build(context.Background(), specFile(dir), demoSpec(), []string{"amd64", "arm64"}); err != nil {
+	_, built, err = b.Build(context.Background(), specFile(dir), demoSpec(), []string{"amd64", "arm64"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cli.calls) != 0 || writes.Load() != before {
-		t.Errorf("unchanged rebuild ran %q and wrote to the registry %d times; want nothing", cli.calls, writes.Load()-before)
+	if len(cli.calls) != 0 || writes.Load() != before || built == nil || len(built) != 0 {
+		t.Errorf("unchanged rebuild ran %q, wrote to the registry %d times and reports built %#v; want nothing and an empty list", cli.calls, writes.Load()-before, built)
 	}
 }
 
 func TestBuildCodeChangeRebuildsFromTheSameLayerCache(t *testing.T) {
 	b, cli := builder(t)
 	dir := demoProject(t)
-	first, err := b.Build(context.Background(), specFile(dir), demoSpec(), []string{"arm64"})
+	first, _, err := b.Build(context.Background(), specFile(dir), demoSpec(), []string{"arm64"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(dir, "app/main.go"), "package main // changed\n")
-	second, err := b.Build(context.Background(), specFile(dir), demoSpec(), []string{"arm64"})
+	second, _, err := b.Build(context.Background(), specFile(dir), demoSpec(), []string{"arm64"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -513,7 +517,7 @@ func TestBuildCodeChangeRebuildsFromTheSameLayerCache(t *testing.T) {
 func TestBuildWithS3LayerCache(t *testing.T) {
 	b, cli := builder(t)
 	b.S3 = &build.S3Cache{Bucket: "sbx-cache", Region: "us-east-1"}
-	if _, err := b.Build(context.Background(), specFile(demoProject(t)), demoSpec(), []string{"amd64"}); err != nil {
+	if _, _, err := b.Build(context.Background(), specFile(demoProject(t)), demoSpec(), []string{"amd64"}); err != nil {
 		t.Fatal(err)
 	}
 	call := cli.calls[0]
@@ -533,7 +537,7 @@ func TestBuildDevcontainerRunsTheDevcontainerCLI(t *testing.T) {
 	})
 	s := demoSpec()
 	s.Image = spec.Image{Devcontainer: ".devcontainer/devcontainer.json"}
-	key, err := b.Build(context.Background(), specFile(dir), s, []string{"amd64"})
+	key, _, err := b.Build(context.Background(), specFile(dir), s, []string{"amd64"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -576,7 +580,7 @@ func TestBuildDeniedHeadOnANewRepositoryIsAMiss(t *testing.T) {
 				created.Store(true)
 				return cli.run(ctx, args)
 			}
-			if _, err := b.Build(context.Background(), specFile(demoProject(t)), demoSpec(), []string{"amd64"}); err != nil {
+			if _, _, err := b.Build(context.Background(), specFile(demoProject(t)), demoSpec(), []string{"amd64"}); err != nil {
 				t.Fatalf("Build: %v", err)
 			}
 			if len(cli.calls) != 1 {
@@ -593,7 +597,7 @@ func TestBuildDeniedHeadOnANewRepositoryIsAMiss(t *testing.T) {
 func TestBuildComposesTheAgentAndSpecIntoTheUserImage(t *testing.T) {
 	b, cli := builder(t)
 	dir := demoProject(t)
-	key, err := b.Build(context.Background(), specFile(dir), demoSpec(), []string{"arm64", "amd64"})
+	key, _, err := b.Build(context.Background(), specFile(dir), demoSpec(), []string{"arm64", "amd64"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -636,7 +640,7 @@ func TestBuildComposesTheAgentAndSpecIntoTheUserImage(t *testing.T) {
 func TestBuildComposesTheArchitecturesImageFromABuildxIndex(t *testing.T) {
 	b, cli := builder(t)
 	cli.index = true
-	key, err := b.Build(context.Background(), specFile(demoProject(t)), demoSpec(), []string{"arm64"})
+	key, _, err := b.Build(context.Background(), specFile(demoProject(t)), demoSpec(), []string{"arm64"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -668,12 +672,12 @@ func TestBuildAgentOrSpecChangeRecomposesWithoutRebuilding(t *testing.T) {
 			b, cli := builder(t)
 			dir := demoProject(t)
 			writeFile(t, filepath.Join(dir, ".dockerignore"), "sbx.toml\n")
-			first, err := b.Build(context.Background(), specFile(dir), demoSpec(), []string{"arm64"})
+			first, _, err := b.Build(context.Background(), specFile(dir), demoSpec(), []string{"arm64"})
 			if err != nil {
 				t.Fatal(err)
 			}
 			writeFile(t, change.file(b, dir), change.body)
-			second, err := b.Build(context.Background(), specFile(dir), demoSpec(), []string{"arm64"})
+			second, _, err := b.Build(context.Background(), specFile(dir), demoSpec(), []string{"arm64"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -696,7 +700,7 @@ func TestBuildKeyCoversEveryConfiguredAgent(t *testing.T) {
 	b := build.Builder{Agent: agents(t)}
 	key := func() build.ImageKey {
 		t.Helper()
-		key, err := b.Build(context.Background(), specFile(dir), demoSpec(), nil)
+		key, _, err := b.Build(context.Background(), specFile(dir), demoSpec(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -720,7 +724,7 @@ func TestBuildRefusesAnArchitectureWithoutAnAgentBeforeBuilding(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			b, cli := builder(t)
 			change(&b)
-			_, err := b.Build(context.Background(), specFile(demoProject(t)), demoSpec(), []string{"arm64", "amd64"})
+			_, _, err := b.Build(context.Background(), specFile(demoProject(t)), demoSpec(), []string{"arm64", "amd64"})
 			if err == nil || !strings.Contains(err.Error(), "amd64") {
 				t.Fatalf("Build error = %v; want a refusal naming amd64", err)
 			}
@@ -742,7 +746,7 @@ func TestBuildComposeFailureIsARegistryError(t *testing.T) {
 			h.ServeHTTP(w, r)
 		})
 	})
-	_, err := b.Build(context.Background(), specFile(demoProject(t)), demoSpec(), []string{"arm64"})
+	_, _, err := b.Build(context.Background(), specFile(demoProject(t)), demoSpec(), []string{"arm64"})
 	var got *build.RegistryError
 	if !errors.As(err, &got) || got.Err == nil || !strings.HasSuffix(got.Ref, "-arm64") {
 		t.Fatalf("Build error = %v; want a *RegistryError naming the sandbox image's tag with its cause", err)
@@ -781,7 +785,7 @@ func TestBuildThatPushesNothingIsACLIError(t *testing.T) {
 		ran = args
 		return nil
 	}
-	_, err := b.Build(context.Background(), specFile(demoProject(t)), demoSpec(), []string{"amd64"})
+	_, _, err := b.Build(context.Background(), specFile(demoProject(t)), demoSpec(), []string{"amd64"})
 	var got *build.CLIError
 	if !errors.As(err, &got) || got.Err == nil || !slices.Equal(got.Args, ran) {
 		t.Fatalf("Build error = %v, want a *CLIError naming the command that pushed nothing", err)
@@ -794,7 +798,7 @@ func TestBuildInvalidIgnorePatternIsAnIgnoreFileError(t *testing.T) {
 			dir := demoProject(t)
 			file := filepath.Join(dir, ".dockerignore")
 			writeFile(t, file, pattern+"\n")
-			_, err := build.Builder{}.Build(context.Background(), specFile(dir), demoSpec(), nil)
+			_, _, err := build.Builder{}.Build(context.Background(), specFile(dir), demoSpec(), nil)
 			var got *build.IgnoreFileError
 			if !errors.As(err, &got) || got.File != file || got.Err == nil {
 				t.Fatalf("Build error = %v, want an *IgnoreFileError naming %s with its cause", err, file)
@@ -814,7 +818,7 @@ func TestBuildRegistryFailureIsARegistryError(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			b, cli := builder(t)
 			b.Repo = repo
-			_, err := b.Build(context.Background(), specFile(demoProject(t)), demoSpec(), []string{"amd64"})
+			_, _, err := b.Build(context.Background(), specFile(demoProject(t)), demoSpec(), []string{"amd64"})
 			var got *build.RegistryError
 			if !errors.As(err, &got) || got.Err == nil {
 				t.Fatalf("Build error = %v, want a *RegistryError with its cause", err)

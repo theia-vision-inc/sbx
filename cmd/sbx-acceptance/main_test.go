@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -63,16 +64,20 @@ ca = "ca.pem"
 // rig is one machine's acceptance setup: a committed project, a fake sbx, a web server for the https port and a mutual-TLS device server.
 type rig struct {
 	t        *testing.T
+	ctx      context.Context
+	d        driver
 	project  string
 	accept   string
 	script   string
 	sbx      string
 	sc       fakeScript
-	roots    *x509.CertPool
 	web      string
 	mqtt     string
 	initHead string
 	stdout   string
+	// dropRoot is the ordinal of the request for / that the web server answers by closing the connection; 0 drops none.
+	dropRoot int32
+	rootHits atomic.Int32
 }
 
 func newRig(t *testing.T) *rig {
@@ -86,7 +91,18 @@ func newRig(t *testing.T) *rig {
 	gitT(t, project, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "project")
 
 	serve := filepath.Join(root, "serve")
-	web := httptest.NewTLSServer(http.FileServer(http.Dir(serve)))
+	r := &rig{t: t, ctx: context.Background()}
+	files := http.FileServer(http.Dir(serve))
+	web := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/" && r.rootHits.Add(1) == r.dropRoot {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err == nil {
+				conn.Close()
+			}
+			return
+		}
+		files.ServeHTTP(w, req)
+	}))
 	t.Cleanup(web.Close)
 	roots := x509.NewCertPool()
 	roots.AddCert(web.Certificate())
@@ -139,22 +155,16 @@ func newRig(t *testing.T) *rig {
 	if err := os.Chmod(sbx, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	r := &rig{
-		t:       t,
-		project: project,
-		accept:  accept,
-		script:  script,
-		sbx:     sbx,
-		sc: fakeScript{
-			State:      filepath.Join(root, "state.json"),
-			Serve:      serve,
-			DeployFile: "static/marker.txt",
-			Providers:  map[string]*fakeProvider{},
-		},
-		roots: roots,
-		web:   web.URL,
-		mqtt:  "tls://" + l.Addr().String(),
+	r.project, r.accept, r.script, r.sbx = project, accept, script, sbx
+	r.sc = fakeScript{
+		State:      filepath.Join(root, "state.json"),
+		Registry:   filepath.Join(root, "registry.json"),
+		Serve:      serve,
+		DeployFile: "static/marker.txt",
+		Providers:  map[string]*fakeProvider{},
 	}
+	r.d = driver{roots: roots, poll: 10 * time.Millisecond, settle: 500 * time.Millisecond, startTarget: 20 * time.Second, resumeTarget: 2 * time.Second}
+	r.web, r.mqtt = web.URL, "tls://"+l.Addr().String()
 	r.initHead = strings.TrimSpace(gitT(t, project, "rev-parse", "HEAD"))
 	return r
 }
@@ -180,7 +190,7 @@ func (r *rig) run(args ...string) (report, int, string) {
 	}
 	writeFile(r.t, r.script, string(raw))
 	var stdout, stderr bytes.Buffer
-	code := run(context.Background(), append([]string{"--sbx", r.sbx, "--project", r.project, "--acceptance", r.accept}, args...), &stdout, &stderr, driver{roots: r.roots, poll: 10 * time.Millisecond})
+	code := run(r.ctx, append([]string{"--sbx", r.sbx, "--project", r.project, "--acceptance", r.accept}, args...), &stdout, &stderr, r.d)
 	var rep report
 	r.stdout = stdout.String()
 	if code != 2 {
@@ -277,6 +287,7 @@ func caseOf(t *testing.T, p providerReport, name string) caseResult {
 func TestEveryCasePassesOnEveryProviderAndTimesAreRecorded(t *testing.T) {
 	r := newRig(t)
 	alpha := r.provider("alpha", true, "arm64")
+	alpha.Capabilities["memory_snapshot"] = true
 	alpha.Delay = map[string]string{"publish": "100ms", "new": "100ms", "deploy": "100ms"}
 	r.provider("beta", false, "arm64")
 	r.provider("gamma", false, "amd64")
@@ -386,6 +397,22 @@ func TestAFailingCaseFailsTheRunWithItsReason(t *testing.T) {
 			reason: "mqtt: after 2s: the guest ended the connection after the handshake: remote error: tls: certificate required",
 		},
 		{
+			name: "a launch the case timeout interrupts, which the provider abandons",
+			setup: func(r *rig) {
+				r.provider("alpha", false, "arm64").Delay["new"] = "1h"
+			},
+			failed: "ready",
+			reason: "timed out after 2s",
+			absent: []string{"https", "devices", "deploy", "resume", "rm"},
+		},
+		{
+			name:   "a sandbox new returns not running",
+			setup:  func(r *rig) { r.provider("alpha", true, "arm64").NewState = "pending" },
+			failed: "ready",
+			reason: `state "pending"`,
+			absent: []string{"https", "devices", "deploy", "resume"},
+		},
+		{
 			name:   "a deploy that never goes live",
 			setup:  func(r *rig) { r.provider("alpha", false, "arm64").SkipDeploy = true },
 			failed: "deploy",
@@ -415,6 +442,25 @@ func TestAFailingCaseFailsTheRunWithItsReason(t *testing.T) {
 			failed:   "publish",
 			reason:   "key-2",
 			absent:   []string{"ready", "https", "devices", "deploy", "resume", "rm"},
+		},
+		{
+			name:      "a second provider that rebuilds an architecture the first published",
+			providers: []string{"alpha", "beta"},
+			setup: func(r *rig) {
+				r.provider("alpha", false, "arm64")
+				r.provider("beta", false, "arm64").Built = []string{"arm64"}
+			},
+			provider: 1,
+			failed:   "publish",
+			reason:   "rebuilt arm64, which alpha published",
+			absent:   []string{"ready"},
+		},
+		{
+			name:   "a publish that builds an architecture the provider does not run",
+			setup:  func(r *rig) { r.provider("alpha", false, "arm64").Built = []string{"arm64", "amd64"} },
+			failed: "publish",
+			reason: "built amd64, which alpha does not run",
+			absent: []string{"ready"},
 		},
 		{
 			name: "a provider sbx does not know",
@@ -499,5 +545,120 @@ func TestUsageAndConfigErrors(t *testing.T) {
 			t.Errorf("%s = exit %d, stderr %q; want exit 2 naming %q", tc.name, code, stderr, tc.want)
 		}
 		writeFile(t, r.accept, acceptanceToml)
+	}
+}
+
+func TestRmFollowsEveryLaunchedSandbox(t *testing.T) {
+	r := newRig(t)
+	r.provider("alpha", true, "arm64").NewState = "pending"
+	rep, _, _ := r.run("alpha")
+	if got := caseOf(t, rep.Providers[0], "rm"); got.Status != "pass" {
+		t.Errorf("rm after a sandbox that is not running = %+v; want pass", got)
+	}
+}
+
+//----//
+// TESTS FOR run (the cold start and resume targets of a memory-snapshot provider)
+//----//
+
+func TestMemorySnapshotProvidersAreHeldToTheTimeTargets(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		snapshot      bool
+		start, resume time.Duration
+		failed        string
+		reason        string
+	}{
+		{name: "a slow start", snapshot: true, start: 50 * time.Millisecond, resume: time.Minute, failed: "ready", reason: "past the 50ms cold start target of a memory-snapshot provider"},
+		{name: "a slow resume", snapshot: true, start: time.Minute, resume: time.Nanosecond, failed: "resume", reason: "past the 1ns resume target of a memory-snapshot provider"},
+		{name: "no memory snapshot", start: 50 * time.Millisecond, resume: time.Nanosecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			p := r.provider("alpha", true, "arm64")
+			p.Capabilities["memory_snapshot"] = tc.snapshot
+			p.Delay["new"] = "100ms"
+			r.d.startTarget, r.d.resumeTarget = tc.start, tc.resume
+			rep, code, stderr := r.run("alpha")
+			a := rep.Providers[0]
+			for _, c := range a.Cases {
+				want := "pass"
+				if c.Case == tc.failed {
+					want = "fail"
+				}
+				if c.Status != want || want == "fail" && !strings.Contains(c.Reason, tc.reason) {
+					t.Errorf("%s = %+v; want %s naming %q", c.Case, c, want, tc.reason)
+				}
+			}
+			if len(a.Cases) != 8 || (code == 0) != (tc.failed == "") {
+				t.Errorf("run = exit %d with cases %+v; want every case run, failing only %q\nstderr: %s", code, a.Cases, tc.failed, stderr)
+			}
+			if a.Times.ColdStart == nil || a.Times.Resume == nil {
+				t.Errorf("times = %+v; want cold start and resume recorded past their targets", a.Times)
+			}
+		})
+	}
+}
+
+func TestResumeIsTimedOnAShortPoll(t *testing.T) {
+	r := newRig(t)
+	r.provider("alpha", true, "arm64")
+	r.d.poll = time.Second
+	r.dropRoot = 2
+	rep, code, stderr := r.run("alpha")
+	a := rep.Providers[0]
+	if code != 0 || a.Times.Resume == nil || *a.Times.Resume >= 0.5 {
+		t.Fatalf("run = exit %d, resume %v; want the resume probe retried well inside the 1s case poll\nstderr: %s", code, a.Times.Resume, stderr)
+	}
+	if hits := r.rootHits.Load(); hits != 3 {
+		t.Errorf("/ was requested %d times; want https once, then resume's dropped probe and its retry", hits)
+	}
+}
+
+//----//
+// TESTS FOR run (an interrupt partway through a provider)
+//----//
+
+func TestAnInterruptStillRemovesTheSandboxAndTheDeployWorktree(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		locked bool
+	}{
+		{name: "while git adds the worktree", locked: true},
+		{name: "during the deploy", locked: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			r.provider("alpha", false, "arm64").Delay["deploy"] = "1h"
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			r.ctx = ctx
+			go func() {
+				for ctx.Err() == nil {
+					out, err := exec.Command("git", "-C", r.project, "worktree", "list").Output()
+					if err == nil && strings.Count(string(out), "\n") == 2 && strings.Contains(string(out), "locked") == tc.locked {
+						cancel()
+						return
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}()
+			rep, code, stderr := r.run("alpha")
+			a := rep.Providers[0]
+			if code != 1 || caseOf(t, a, "deploy").Status != "fail" {
+				t.Fatalf("run = exit %d, deploy %+v; want the interrupted deploy failed\nstderr: %s", code, caseOf(t, a, "deploy"), stderr)
+			}
+			if got := caseOf(t, a, "rm"); got.Status != "pass" {
+				t.Errorf("rm after an interrupt = %+v; want pass", got)
+			}
+			if left := r.sandboxes(); len(left) != 0 {
+				t.Errorf("an interrupted run left sandboxes %+v; want every one removed", left)
+			}
+			if trees := gitT(t, r.project, "worktree", "list"); strings.Count(trees, "\n") != 1 {
+				t.Errorf("an interrupted run left worktrees: %q", trees)
+			}
+		})
 	}
 }

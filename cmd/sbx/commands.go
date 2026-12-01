@@ -32,6 +32,7 @@ func sandboxOf(sb provider.Sandbox) sandboxJSON {
 type imageJSON struct {
 	Image build.ImageKey `json:"image"`
 	Archs []string       `json:"archs"`
+	Built []string       `json:"built"`
 	Pin   string         `json:"pin,omitempty"`
 }
 
@@ -49,17 +50,17 @@ func buildCommand(ctx context.Context, s *session, args []string) error {
 		return err
 	}
 	archs := p.Capabilities().Archs
-	_, key, err := s.build(ctx, c, archs)
+	_, key, built, err := s.build(ctx, c, archs)
 	if err != nil {
 		return err
 	}
-	return s.print(imageJSON{Image: key, Archs: archs})
+	return s.print(imageJSON{Image: key, Archs: archs, Built: built})
 }
 
-// build builds the spec's image for archs and returns the spec with the key.
-func (s *session) build(ctx context.Context, c *config, archs []string) (*spec.Spec, build.ImageKey, error) {
+// build builds the spec's image for archs and returns the spec with the key and the archs it built.
+func (s *session) build(ctx context.Context, c *config, archs []string) (*spec.Spec, build.ImageKey, []string, error) {
 	if err := c.need("build.repo", c.Build.Repo, "names the OCI repository images are pushed to"); err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	agents := map[string]string{}
 	for arch, path := range map[string]string{"arm64": c.Build.Agent.ARM64, "amd64": c.Build.Agent.AMD64} {
@@ -69,20 +70,20 @@ func (s *session) build(ctx context.Context, c *config, archs []string) (*spec.S
 	}
 	for _, arch := range archs {
 		if err := c.need("build.agent."+arch, agents[arch], "names the sbx-agent binary built for linux/"+arch); err != nil {
-			return nil, "", err
+			return nil, "", nil, err
 		}
 	}
 	sp, _, err := s.spec()
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	b := build.Builder{Repo: c.Build.Repo, CLI: s.sys.build, Agent: agents}
 	if cache := c.Build.S3Cache; cache != nil {
 		b.S3 = &build.S3Cache{Bucket: cache.Bucket, Region: cache.Region}
 	}
 	s.log.Info("Building the sandbox image", "spec", s.specFile, "archs", archs)
-	key, err := b.Build(ctx, s.specFile, sp, archs)
-	return sp, key, err
+	key, built, err := b.Build(ctx, s.specFile, sp, archs)
+	return sp, key, built, err
 }
 
 func publishCommand(ctx context.Context, s *session, args []string) error {
@@ -99,7 +100,7 @@ func publishCommand(ctx context.Context, s *session, args []string) error {
 		return err
 	}
 	archs := p.Capabilities().Archs
-	sp, key, err := s.build(ctx, c, archs)
+	sp, key, built, err := s.build(ctx, c, archs)
 	if err != nil {
 		return err
 	}
@@ -116,7 +117,7 @@ func publishCommand(ctx context.Context, s *session, args []string) error {
 		return err
 	}
 	s.log.Info("Pin moved", "pin", *pinName, "image", key)
-	return s.print(imageJSON{Image: key, Archs: archs, Pin: *pinName})
+	return s.print(imageJSON{Image: key, Archs: archs, Built: built, Pin: *pinName})
 }
 
 func newCommand(ctx context.Context, s *session, args []string) error {

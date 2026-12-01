@@ -22,7 +22,7 @@ import (
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr, driver{poll: 5 * time.Second})
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr, driver{poll: 5 * time.Second, settle: 3 * time.Second, startTarget: 20 * time.Second, resumeTarget: 2 * time.Second})
 	stop()
 	os.Exit(code)
 }

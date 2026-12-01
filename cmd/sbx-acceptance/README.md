@@ -1,23 +1,26 @@
 # sbx-acceptance
 
-The cross-provider acceptance run: one program that runs sbx's Acceptance cases against each named provider through the `sbx` CLI, from one project spec and one sbx config file, changing only `--provider`, and prints one line of JSON with each case's result and the build, cold start, resume and deploy times. It exits 0 when every case on every provider passes or does not apply, 1 when one fails, and 2 on a usage or config error. It writes nothing into the project; the report goes to stdout and sbx's own logs pass through to stderr. Why it works this way is in [ADR 0013](../../docs/decisions/0013-acceptance-run.md).
+The cross-provider acceptance run: one program that runs sbx's Acceptance cases against each named provider through the `sbx` CLI, from one project spec and one sbx config file, changing only `--provider`, and prints one line of JSON with each case's result and the build, cold start, resume and deploy times. It exits 0 when every case on every provider passes or does not apply, 1 when one fails, and 2 on a usage or config error. It never moves the project's checkout, branches or `HEAD`: the deploy case's temporary worktree is registered under `.git/worktrees` while it runs and removed afterwards, and its commit stays in the object store, unreachable, until git collects it. The report goes to stdout and sbx's own logs pass through to stderr. Why it works this way is in [ADR 0013](../../docs/decisions/0013-acceptance-run.md).
 
 | File | What it does |
 | :--- | :--- |
 | `main.go` | `main` and `run`: the flags, the project's spec at `<project>/sbx.toml`, the acceptance config, the report on stdout and the exit code. |
 | `config.go` | The acceptance config: strict TOML decoding that names an unknown or mistyped field, the deploy check and each device port checked against the spec's ports, and the device certificates and CAs loaded, relative to the config file. |
-| `driver.go` | The cases in order for each provider, each `sbx` call with its timeout and the last line of its stderr as the reason, the deploy commit in a temporary worktree, polling until the case timeout, and the report. |
-| `probe.go` | The two probes: an HTTPS GET verified against the system trust store that keeps no connection open, and a TLS handshake with a port's device credentials that waits half a second for the guest to refuse them. |
-| `fake_test.go` | A fake `sbx`, the test binary itself behind a wrapper script, answering from a JSON script of per-provider capabilities, URLs, delays and failures and keeping its sandboxes in a file. |
-| `main_test.go` | Every case passing on three providers with times recorded, a cache hit for the second provider on the same architecture and resume not applicable without `auto_resume`; each case failing with its reason and the later cases left out; usage and config errors; against a local HTTPS server and a mutual-TLS device server. |
+| `driver.go` | The cases in order for each provider, each `sbx` call with its timeout, interrupted with SIGINT, and the last line of its stderr as the reason, the `built` checks, the memory-snapshot time targets, the deploy commit in a temporary worktree, polling until the case timeout, and the report. |
+| `probe.go` | The two probes: an HTTPS GET verified against the system trust store that keeps no connection open, and a TLS handshake with a port's device credentials that waits three seconds for the guest to refuse them. |
+| `fake_test.go` | A fake `sbx`, the test binary itself behind a wrapper script, answering from a JSON script of per-provider capabilities, URLs, delays, failures and built architectures, keeping its sandboxes and its registry in files, and terminating a launch it is interrupted in. |
+| `main_test.go` | Every case passing on three providers with times recorded, a cache hit for the second provider on the same architecture and resume not applicable without `auto_resume`; each case failing with its reason and the later cases left out, including an interrupted launch, a sandbox that is not running, and a rebuild; the memory-snapshot time targets and the short resume poll; an interrupt while the deploy worktree is added and during the deploy; usage and config errors; against a local HTTPS server and a mutual-TLS device server. |
 
 ## Run it
 
-Build `sbx` and the guest agent binaries from the same checkout, then, from anywhere:
+Build `sbx`, the run and the guest agent binaries from the same checkout, with the config file's `build.agent.<arch>` naming the agent binaries ([build/README.md](../../build/README.md)), then, from anywhere:
 
 ```sh
 go build -o bin/sbx ./cmd/sbx
 go build -o bin/sbx-acceptance ./cmd/sbx-acceptance
+for arch in arm64 amd64; do
+  CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -o dist/sbx-agent-linux-$arch ./cmd/sbx-agent
+done
 SBX_CONFIG=~/.config/sbx/config.toml API_KEY=... \
   bin/sbx-acceptance --sbx bin/sbx --project ../core --acceptance ../core/acceptance.toml \
   lambda-microvm vercel modal local | jq .
@@ -55,20 +58,20 @@ A `tls` port with no `[devices.<port>]` table is reached with no client certific
 
 ## The cases
 
-Each provider runs these in order. A case that cannot run because an earlier one failed is left out of the report, and `rm` runs whenever a sandbox was launched, even after a failure or an interrupt.
+Each provider runs these in order. A failed `capabilities` or `publish` ends the provider; `https`, `devices`, `deploy` and `resume` run only on a sandbox `new` returned `running`; a case that does not run is left out of the report. `rm` runs whenever `new` printed a sandbox, even after a failure or an interrupt, and an interrupted `sbx new` gets SIGINT and a minute to let the provider terminate the sandbox it was launching.
 
 | Case | What it checks | Time |
 | :--- | :--- | :--- |
 | `capabilities` | `sbx capabilities` prints the provider's declared capabilities, which the report carries and `resume` branches on. | |
-| `publish` | `sbx publish --pin <pin>` succeeds with the same image key every earlier provider in the run published. It is a cache hit, `cache_hit: true`, when earlier providers already published every architecture this one runs. | `build` |
-| `ready` | `sbx new --pin <pin>` returns a sandbox in state `running`; `new` returns only once the spec's ready check passes. | `cold_start` |
+| `publish` | `sbx publish --pin <pin>` succeeds with the same image key every earlier provider in the run published, and its `built` holds only architectures the provider runs and none an earlier provider published. It is a cache hit, `cache_hit: true`, when `built` is empty. | `build` |
+| `ready` | `sbx new --pin <pin>` returns a sandbox in state `running`; `new` returns only once the spec's ready check passes. A provider that declares `memory_snapshot` must do so within 20 s. `cold_start` is all of `sbx new`: the pin lookup, the registry check, the provider's idempotent publish, the launch and the ready wait. | `cold_start` |
 | `https` | Every `https` URL `new` printed answers over TLS verified against the system trust store, with any HTTP status. | |
-| `devices` | For every `tls` URL, a TLS handshake to `<port>-<id>.<domain>:<public>` with that port's device credentials completes, and the guest does not end the connection within half a second. | |
+| `devices` | For every `tls` URL, a TLS handshake to `<port>-<id>.<domain>:<public>` with that port's device credentials completes, and the guest does not end the connection within three seconds. | |
 | `deploy` | The run checks the project's `HEAD` out in a temporary worktree, commits a fresh marker to `deploy.file` there, and runs `sbx deploy --spec <worktree>/sbx.toml <id>`; the case passes once `deploy` reports that commit and `deploy.port` serves the marker at `deploy.path`. The worktree is removed afterwards. | `deploy` |
-| `resume` | Not applicable when the provider declares `auto_resume` false. Otherwise the run leaves the sandbox untouched for the spec's `policy.idle`, polls `sbx ls` until it reports the sandbox `suspended`, then times the first request until it answers; a spec with no `policy.idle` fails. | `resume` |
+| `resume` | Not applicable when the provider declares `auto_resume` false. Otherwise the run leaves the sandbox untouched for the spec's `policy.idle`, polls `sbx ls` until it reports the sandbox `suspended`, then times the first request until it answers, retrying every 100 ms; a provider that declares `memory_snapshot` must answer within 2 s. A spec with no `policy.idle` fails. | `resume` |
 | `rm` | `sbx rm <id>` succeeds and `sbx ls` then no longer lists the sandbox. | |
 
-Waits poll every five seconds until the case timeout; an `sbx` call that outlives the timeout is killed.
+Other waits poll every five seconds until the case timeout; an `sbx` call that outlives the timeout gets SIGINT, then is killed if it has not exited a minute later.
 
 ## The report
 

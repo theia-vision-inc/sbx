@@ -44,53 +44,55 @@ func (e *RegistryError) Error() string { return fmt.Sprintf("registry %s: %v", e
 
 func (e *RegistryError) Unwrap() error { return e.Err }
 
-// Build returns the image key of the spec loaded from file, first building and pushing each of archs whose image the registry lacks.
-func (b Builder) Build(ctx context.Context, file string, s *spec.Spec, archs []string) (ImageKey, error) {
+// Build returns the image key of the spec loaded from file and the archs it built, first building and pushing each of archs whose image the registry lacks.
+func (b Builder) Build(ctx context.Context, file string, s *spec.Spec, archs []string) (ImageKey, []string, error) {
 	for _, arch := range archs {
 		if b.Agent[arch] == "" {
-			return "", fmt.Errorf("no sbx-agent binary for %s: Builder.Agent names none", arch)
+			return "", nil, fmt.Errorf("no sbx-agent binary for %s: Builder.Agent names none", arch)
 		}
 	}
 	dir, err := filepath.Abs(filepath.Dir(file))
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	specFile, err := os.ReadFile(file)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	agents := make(map[string][]byte, len(b.Agent))
 	for arch, path := range b.Agent {
 		if agents[arch], err = os.ReadFile(path); err != nil {
-			return "", fmt.Errorf("sbx-agent binary for %s: %w", arch, err)
+			return "", nil, fmt.Errorf("sbx-agent binary for %s: %w", arch, err)
 		}
 	}
 	base, err := baseKey(dir, s)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	key, err := imageKey(base, specFile, agents)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
+	built := []string{}
 	for _, arch := range archs {
 		tag := b.tag(key, arch)
-		built, err := exists(ctx, tag)
+		ok, err := exists(ctx, tag)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
-		if built {
+		if ok {
 			continue
 		}
 		baseTag := fmt.Sprintf("%s:%s-%s-base", b.Repo, base, arch)
 		if err := b.buildBase(ctx, dir, s, arch, baseTag); err != nil {
-			return "", err
+			return "", nil, err
 		}
 		if err := compose(ctx, baseTag, tag, arch, agents[arch], specFile); err != nil {
-			return "", err
+			return "", nil, err
 		}
+		built = append(built, arch)
 	}
-	return key, nil
+	return key, built, nil
 }
 
 // buildBase builds and pushes the user's image to baseTag unless the registry holds it already.

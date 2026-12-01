@@ -271,21 +271,23 @@ func TestEveryCommandWorksWithAnyProvider(t *testing.T) {
 			built := decode[struct {
 				Image string   `json:"image"`
 				Archs []string `json:"archs"`
+				Built []string `json:"built"`
 			}](t, w.ok("build"))
-			if len(built.Image) != 64 || !slices.Equal(built.Archs, tc.archs) {
-				t.Fatalf("build = %+v; want a key and archs %v", built, tc.archs)
+			if len(built.Image) != 64 || !slices.Equal(built.Archs, tc.archs) || !slices.Equal(built.Built, tc.archs) {
+				t.Fatalf("build = %+v; want a key, archs %v and every one built", built, tc.archs)
 			}
 			if len(w.builds) != len(tc.archs) {
 				t.Fatalf("build ran %d builds; want one per provider arch", len(w.builds))
 			}
 
 			published := decode[struct {
-				Image string   `json:"image"`
-				Archs []string `json:"archs"`
-				Pin   string   `json:"pin"`
+				Image string    `json:"image"`
+				Archs []string  `json:"archs"`
+				Built *[]string `json:"built"`
+				Pin   string    `json:"pin"`
 			}](t, w.ok("publish"))
-			if published.Image != built.Image || published.Pin != "demo" || len(w.builds) != len(tc.archs) {
-				t.Fatalf("publish = %+v after %d builds; want the same key, pin demo and a cache hit", published, len(w.builds))
+			if published.Image != built.Image || published.Pin != "demo" || len(w.builds) != len(tc.archs) || published.Built == nil || len(*published.Built) != 0 {
+				t.Fatalf("publish = %+v after %d builds; want the same key, pin demo and a cache hit that reports built []", published, len(w.builds))
 			}
 
 			r := w.ok("new")

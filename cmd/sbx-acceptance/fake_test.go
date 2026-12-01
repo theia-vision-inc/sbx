@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -24,6 +26,7 @@ func TestMain(m *testing.M) {
 // fakeScript is what the fake sbx answers: per-provider capabilities, URLs, delays and failures.
 type fakeScript struct {
 	State      string                   `json:"state"`
+	Registry   string                   `json:"registry"`
 	Serve      string                   `json:"serve"`
 	DeployFile string                   `json:"deploy_file"`
 	Providers  map[string]*fakeProvider `json:"providers"`
@@ -38,6 +41,9 @@ type fakeProvider struct {
 	SuspendAfter string            `json:"suspend_after"`
 	SkipDeploy   bool              `json:"skip_deploy"`
 	KeepAfterRm  bool              `json:"keep_after_rm"`
+	// Built replaces the architectures publish reports it built, which default to those the registry lacked.
+	Built    []string `json:"built"`
+	NewState string   `json:"new_state"`
 }
 
 type fakeSandbox struct {
@@ -65,18 +71,37 @@ func fakeSbx(scriptFile string, args []string) int {
 		fmt.Fprintf(os.Stderr, "sbx: provider %q is not one sbx knows\n", *providerName)
 		return 1
 	}
+	var sandboxes []fakeSandbox
+	if err := readJSON(sc.State, &sandboxes); err != nil && !os.IsNotExist(err) {
+		fmt.Fprintln(os.Stderr, "sbx:", err)
+		return 1
+	}
+	launched := ""
+	if command == "new" && p.Fail["new"] == "" {
+		launched = fmt.Sprintf("%s%d", *providerName, len(sandboxes)+1)
+		sandboxes = append(sandboxes, fakeSandbox{ID: launched, Provider: *providerName, Launched: time.Now()})
+		if writeJSON(sc.State, sandboxes) != nil {
+			return 1
+		}
+	}
 	if delay := p.Delay[command]; delay != "" {
 		d, _ := time.ParseDuration(delay)
-		time.Sleep(d)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		select {
+		case <-time.After(d):
+		case <-ctx.Done():
+			sandboxes = slices.DeleteFunc(sandboxes, func(sb fakeSandbox) bool { return sb.ID == launched })
+			if writeJSON(sc.State, sandboxes) != nil {
+				return 1
+			}
+			fmt.Fprintln(os.Stderr, "sbx: interrupted; the half-launched sandbox was terminated")
+			return 1
+		}
 	}
 	if msg := p.Fail[command]; msg != "" {
 		fmt.Fprintln(os.Stderr, "level=INFO msg=\"some log line\"")
 		fmt.Fprintln(os.Stderr, "sbx:", msg)
-		return 1
-	}
-	var sandboxes []fakeSandbox
-	if err := readJSON(sc.State, &sandboxes); err != nil && !os.IsNotExist(err) {
-		fmt.Fprintln(os.Stderr, "sbx:", err)
 		return 1
 	}
 	image := p.Image
@@ -89,11 +114,29 @@ func fakeSbx(scriptFile string, args []string) int {
 	case "capabilities":
 		out = p.Capabilities
 	case "publish":
-		out = map[string]any{"image": image, "archs": archs}
+		var registry []string
+		if err := readJSON(sc.Registry, &registry); err != nil && !os.IsNotExist(err) {
+			return 1
+		}
+		built := p.Built
+		if built == nil {
+			built = []string{}
+			for _, arch := range archs {
+				if a := image + "-" + arch.(string); !slices.Contains(registry, a) {
+					built, registry = append(built, arch.(string)), append(registry, a)
+				}
+			}
+		}
+		if writeJSON(sc.Registry, registry) != nil {
+			return 1
+		}
+		out = map[string]any{"image": image, "archs": archs, "built": built}
 	case "new":
-		id := fmt.Sprintf("%s%d", *providerName, len(sandboxes)+1)
-		sandboxes = append(sandboxes, fakeSandbox{ID: id, Provider: *providerName, Launched: time.Now()})
-		out = map[string]any{"id": id, "state": "running", "urls": p.URLs}
+		state := p.NewState
+		if state == "" {
+			state = "running"
+		}
+		out = map[string]any{"id": launched, "state": state, "urls": p.URLs}
 	case "ls":
 		list := []map[string]string{}
 		for _, sb := range sandboxes {
@@ -137,24 +180,31 @@ func fakeSbx(scriptFile string, args []string) int {
 	default:
 		return 2
 	}
-	raw, _ := json.Marshal(sandboxes)
-	tmp, err := os.CreateTemp(filepath.Dir(sc.State), ".state-*")
-	if err != nil {
-		return 1
-	}
-	if _, err := tmp.Write(raw); err != nil {
-		return 1
-	}
-	if err := tmp.Close(); err != nil {
-		return 1
-	}
-	// A case timeout kills the fake mid-call; rename keeps the state whole.
-	if err := os.Rename(tmp.Name(), sc.State); err != nil {
+	if writeJSON(sc.State, sandboxes) != nil {
 		return 1
 	}
 	line, _ := json.Marshal(out)
 	fmt.Println(string(line))
 	return 0
+}
+
+// writeJSON replaces file through a rename, so a fake killed mid-call never leaves it half written.
+func writeJSON(file string, v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(file), ".state-*")
+	if err != nil {
+		return err
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), file)
 }
 
 func readJSON(file string, v any) error {
