@@ -1,0 +1,306 @@
+package agent_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/theia-vision-inc/sbx/agent"
+	"github.com/theia-vision-inc/sbx/spec"
+)
+
+// bootHandle boots cfg and returns the agent handle Serve hands to Config.Hooks.
+func bootHandle(t *testing.T, cfg agent.Config) (*sandbox, *agent.Agent) {
+	t.Helper()
+	handle := make(chan *agent.Agent, 1)
+	cfg.Hooks = func(a *agent.Agent) http.Handler {
+		handle <- a
+		return http.NotFoundHandler()
+	}
+	sb := boot(t, cfg)
+	select {
+	case a := <-handle:
+		return sb, a
+	case <-time.After(10 * time.Second):
+		t.Fatal("Serve never handed over its agent")
+		return nil, nil
+	}
+}
+
+func prepareConfig(t *testing.T, s *spec.Spec) agent.Config {
+	t.Helper()
+	return agent.Config{Spec: s, Prepare: true, Dir: t.TempDir(), State: t.TempDir()}
+}
+
+func launchWith(token string) agent.Launch {
+	return agent.Launch{
+		ID: "vm-1", Domain: "sbx.example.com", AgentToken: token,
+		Secrets: map[string]string{"API_KEY": secret}, Env: map[string]string{"STAGE": "dev"},
+	}
+}
+
+// filesHolding names every regular file under dirs whose content holds text.
+func filesHolding(t *testing.T, text string, dirs ...string) []string {
+	t.Helper()
+	var holding []string
+	for _, dir := range dirs {
+		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || !d.Type().IsRegular() {
+				return err
+			}
+			if strings.Contains(readFile(t, path), text) {
+				holding = append(holding, path)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return holding
+}
+
+//----//
+// TESTS FOR prepare and Deliver (the prepared snapshot's guest half)
+//----//
+
+func TestPreparedGuestIsReadyWithinTwentySecondsOfItsLaunchConfig(t *testing.T) {
+	for name, docker := range map[string]bool{"without docker": false, "with docker": true} {
+		t.Run(name, func(t *testing.T) {
+			services := map[string]spec.Service{
+				"web": {Command: []string{"sh", "-c", `echo "$API_KEY $SBX_ID $GREETING" > web.out; exec sleep 60`}, Env: map[string]string{"GREETING": "hi"}},
+			}
+			if docker {
+				services["db"] = spec.Service{Image: "img@sha256:" + strings.Repeat("a", 64)}
+			}
+			s := processSpec(services)
+			s.Secrets = []string{"API_KEY"}
+			s.Seed = []string{"sh", "-c", `echo "seeded $API_KEY" >> seed.log`}
+			s.Ready = []string{"sh", "-c", `test "$(cat web.out)" = "$API_KEY $SBX_ID hi"`}
+			cfg := prepareConfig(t, s)
+			sb, a := bootHandle(t, cfg)
+
+			eventually(t, "prepared", a.Prepared)
+			if ready, err := sb.client.Ready(context.Background()); err != nil || ready {
+				t.Fatalf("Ready while prepared = %v, %v; want false until the launch config arrives", ready, err)
+			}
+			if got := readFile(t, filepath.Join(cfg.Dir, "web.out")); got != "  hi\n" {
+				t.Errorf("web.out in prepare = %q; want the service running with no secret and no id", got)
+			}
+			if docker {
+				if env := sb.docker.read(t, "env"); slices.ContainsFunc(env, func(kv string) bool { return strings.HasPrefix(kv, "API_KEY=") }) {
+					t.Error("the prepared container's env holds API_KEY")
+				}
+			}
+			if holding := filesHolding(t, secret, cfg.Dir, cfg.State, sb.docker.dir); len(holding) > 0 {
+				t.Fatalf("before delivery %v hold the secret", holding)
+			}
+
+			started := time.Now()
+			if err := a.Deliver(launchWith("")); err != nil {
+				t.Fatalf("Deliver = %v", err)
+			}
+			for !a.Ready() {
+				if time.Since(started) > 20*time.Second {
+					t.Fatal("not ready within 20 s of the launch config")
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			t.Logf("ready %s after the launch config", time.Since(started))
+			if got := readFile(t, filepath.Join(cfg.Dir, "web.out")); got != secret+" vm-1 hi\n" {
+				t.Errorf("web.out after delivery = %q; want the restarted service holding the secret and the id", got)
+			}
+			if got := readFile(t, filepath.Join(cfg.Dir, "seed.log")); got != "seeded \n" {
+				t.Errorf("seed.log = %q; want one seed, run before delivery", got)
+			}
+			if docker {
+				calls := sb.docker.read(t, "calls")
+				if runs := slices.DeleteFunc(slices.Clone(calls), func(c string) bool { return !strings.HasPrefix(c, "docker run ") }); len(runs) != 2 {
+					t.Errorf("docker calls = %v; want the container run in prepare and again on delivery", calls)
+				}
+				if env := sb.docker.read(t, "env"); !slices.Contains(env, "API_KEY="+secret) || !slices.Contains(env, "SBX_ID=vm-1") {
+					t.Error("the recreated container's env lacks the secret or the id")
+				}
+			}
+		})
+	}
+}
+
+func TestDeliverRefusesSecretsThatDifferFromTheSpecAndASecondConfig(t *testing.T) {
+	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
+	s.Secrets = []string{"API_KEY"}
+	_, a := bootHandle(t, prepareConfig(t, s))
+	eventually(t, "prepared", a.Prepared)
+
+	wrong := launchWith("")
+	wrong.Secrets = map[string]string{"OTHER": "x"}
+	if err := a.Deliver(wrong); err == nil || !strings.Contains(err.Error(), "API_KEY") || !strings.Contains(err.Error(), "OTHER") {
+		t.Errorf("Deliver with the wrong secrets = %v; want an error naming API_KEY and OTHER", err)
+	}
+	if a.Ready() {
+		t.Error("Ready after a refused delivery; want the agent still waiting for its launch config")
+	}
+	if err := a.Deliver(launchWith("")); err != nil {
+		t.Fatalf("Deliver = %v", err)
+	}
+	if err := a.Deliver(launchWith("")); !errors.Is(err, agent.ErrDelivered) {
+		t.Errorf("second Deliver = %v; want agent.ErrDelivered", err)
+	}
+}
+
+func TestBootWithALaunchConfigIsDeliveredAlready(t *testing.T) {
+	cfg := config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}}))
+	sb, a := bootHandle(t, cfg)
+	waitReady(t, sb)
+	if !a.Prepared() {
+		t.Error("Prepared = false after a cold boot turned ready")
+	}
+	if err := a.Deliver(agent.Launch{}); !errors.Is(err, agent.ErrDelivered) {
+		t.Errorf("Deliver after a boot with a launch config = %v; want agent.ErrDelivered", err)
+	}
+}
+
+func TestDeliveredTokenGuardsTheAPI(t *testing.T) {
+	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
+	s.Secrets = []string{"API_KEY"}
+	sb, a := bootHandle(t, prepareConfig(t, s))
+	if _, err := sb.client.Ready(context.Background()); err != nil {
+		t.Fatalf("Ready with no token in prepare = %v", err)
+	}
+	if err := a.Deliver(launchWith("tok-9")); err != nil {
+		t.Fatal(err)
+	}
+	_, err := sb.client.Ready(context.Background())
+	var agentErr *agent.Error
+	if !errors.As(err, &agentErr) || agentErr.Status != http.StatusForbidden {
+		t.Errorf("Ready without the delivered token = %v; want a 403 *agent.Error", err)
+	}
+	if _, err := agent.NewClient(sb.base, http.Header{agent.TokenHeader: {"tok-9"}}).Ready(context.Background()); err != nil {
+		t.Errorf("Ready with the delivered token = %v", err)
+	}
+}
+
+//----//
+// TESTS FOR seed
+//----//
+
+func TestSeedRunsOnceAndAMarkedStateSkipsIt(t *testing.T) {
+	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
+	s.Seed = []string{"sh", "-c", "echo x >> seed.count"}
+	cfg := config(t, s)
+	cfg.State = filepath.Join(t.TempDir(), "state")
+	sb := boot(t, cfg)
+	waitReady(t, sb)
+	sb.stop()
+	if _, err := os.Stat(filepath.Join(cfg.State, "seeded")); err != nil {
+		t.Errorf("the seed marker = %v; want it written", err)
+	}
+
+	again := boot(t, cfg)
+	waitReady(t, again)
+	if got := readFile(t, filepath.Join(cfg.Dir, "seed.count")); got != "x\n" {
+		t.Errorf("seed.count = %q; want the seed run once across both boots", got)
+	}
+	if !strings.Contains(again.log.String(), "Seed already ran") {
+		t.Errorf("agent log = %q; want the skipped seed logged", again.log.String())
+	}
+}
+
+func TestFailedSeedLeavesTheSandboxNeitherPreparedNorReady(t *testing.T) {
+	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
+	s.Seed = []string{"sh", "-c", "echo the database is down >&2; exit 2"}
+	cfg := prepareConfig(t, s)
+	sb, a := bootHandle(t, cfg)
+	eventually(t, "the failed seed logged", func() bool { return strings.Contains(sb.log.String(), "Seed failed") })
+	time.Sleep(700 * time.Millisecond)
+	if a.Prepared() {
+		t.Error("Prepared after a failed seed")
+	}
+	if !strings.Contains(sb.log.String(), "the database is down") || !strings.Contains(sb.log.String(), "exit_code=2") {
+		t.Errorf("agent log = %q; want the seed's exit code and last output line", sb.log.String())
+	}
+	if _, err := os.Stat(filepath.Join(cfg.State, "seeded")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the seed marker after a failed seed = %v; want none", err)
+	}
+}
+
+func TestServeRefusesASeedWithoutAStateDirectory(t *testing.T) {
+	s := processSpec(map[string]spec.Service{"web": {Command: []string{"true"}}})
+	s.Seed = []string{"true"}
+	cfg := config(t, s)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if err := agent.Serve(context.Background(), l, cfg); err == nil || !strings.Contains(err.Error(), "state") {
+		t.Fatalf("Serve = %v; want an error naming the state directory", err)
+	}
+}
+
+//----//
+// TESTS FOR the port bridges
+//----//
+
+func TestBridgeReachesASpecPortBehindTheAgentToken(t *testing.T) {
+	echo, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	go func() {
+		for {
+			conn, err := echo.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}()
+		}
+	}()
+	port := echo.Addr().(*net.TCPAddr).Port
+	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
+	s.Ports = map[string]spec.Port{
+		"mqtt":  {Protocol: spec.ProtocolTLS, Guest: port, Public: 8883},
+		"again": {Protocol: spec.ProtocolHTTPS, Guest: port},
+	}
+	cfg := config(t, s)
+	cfg.Launch.AgentToken = "tok-5"
+	sb := boot(t, cfg)
+	ws := "ws" + strings.TrimPrefix(sb.base, "http") + "/tcp/" + strconv.Itoa(port)
+	ctx := context.Background()
+
+	if _, resp, err := websocket.Dial(ctx, ws, nil); err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Errorf("bridge without the token = %v, %v; want 403", resp, err)
+	}
+	if _, resp, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(sb.base, "http")+"/tcp/1", &websocket.DialOptions{HTTPHeader: http.Header{agent.TokenHeader: {"tok-5"}}}); err == nil || resp == nil || resp.StatusCode != http.StatusNotFound {
+		t.Errorf("bridge to a port the spec lacks = %v, %v; want 404", resp, err)
+	}
+	conn, _, err := websocket.Dial(ctx, ws, &websocket.DialOptions{HTTPHeader: http.Header{agent.TokenHeader: {"tok-5"}}})
+	if err != nil {
+		t.Fatalf("bridge with the token = %v", err)
+	}
+	stream := websocket.NetConn(ctx, conn, websocket.MessageBinary)
+	defer stream.Close()
+	if _, err := fmt.Fprint(stream, "ping"); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 4)
+	if _, err := io.ReadFull(stream, got); err != nil || string(got) != "ping" {
+		t.Errorf("echo through the bridge = %q, %v", got, err)
+	}
+}

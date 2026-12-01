@@ -24,7 +24,7 @@ type deployLine struct {
 	Error    string `json:"error,omitempty"`
 }
 
-func (a *agent) deploy(w http.ResponseWriter, r *http.Request) {
+func (a *Agent) deploy(w http.ResponseWriter, r *http.Request) {
 	revision := r.Header.Get(RevisionHeader)
 	if revision == "" {
 		httpError(w, http.StatusBadRequest, "The "+RevisionHeader+" header must name the revision.")
@@ -50,7 +50,7 @@ func (a *agent) deploy(w http.ResponseWriter, r *http.Request) {
 	s.send(deployLine{Revision: revision})
 }
 
-func (a *agent) apply(ctx context.Context, body io.Reader, progress func(string)) error {
+func (a *Agent) apply(ctx context.Context, body io.Reader, progress func(string)) error {
 	gen := a.unready()
 	// Go's HTTP/1 server closes the request body once the response starts, so it is unpacked before any progress.
 	if err := a.unpack(body); err != nil {
@@ -74,7 +74,7 @@ func (a *agent) apply(ctx context.Context, body io.Reader, progress func(string)
 	if len(a.processes) > 0 {
 		progress("Restarting the process services")
 		for _, name := range slices.Sorted(maps.Keys(a.processes)) {
-			a.processes[name].restartNow(ctx)
+			restartNow(ctx, a.processes[name].restart)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -89,7 +89,7 @@ func (a *agent) apply(ctx context.Context, body io.Reader, progress func(string)
 	}
 }
 
-func (a *agent) unpack(body io.Reader) error {
+func (a *Agent) unpack(body io.Reader) error {
 	root, err := os.OpenRoot(a.cfg.Dir)
 	if err != nil {
 		return err

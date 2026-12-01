@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,6 +25,23 @@ dockerfile = "Dockerfile"
 [services.web]
 command = ["sleep", "60"]
 `
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 func write(t *testing.T, path, body string) string {
 	t.Helper()
@@ -78,6 +97,59 @@ func TestRunServesTheSpecWithItsLaunchConfig(t *testing.T) {
 	}
 }
 
+func TestRunWithHooksAndNoLaunchStartsPrepared(t *testing.T) {
+	dir := t.TempDir()
+	specFile := write(t, filepath.Join(dir, "sbx.toml"), strings.Replace(sbxToml, `ready = ["true"]`, `ready = ["true"]
+seed = ["sh", "-c", "echo seeded >> seed.log"]`, 1))
+	state := filepath.Join(t.TempDir(), "state")
+	address := freeAddress(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	var stderr syncBuffer
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, []string{"--hooks", "lambda-microvm", "--state", state, "--listen", address, specFile}, &stderr)
+	}()
+	hook := "http://" + address + "/aws/lambda-microvms/runtime/v1/"
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		resp, err := http.Post(hook+"ready", "", nil)
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the ready hook never answered 200; log:\n%s", stderr.String())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if _, err := os.Stat(filepath.Join(state, "seeded")); err != nil {
+		t.Errorf("the seed marker under --state = %v", err)
+	}
+	body := `{"microvmId":"vm-7","runHookPayload":"{\"secrets\":{\"API_KEY\":\"k\"}}"}`
+	resp, err := http.Post(hook+"run", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("run hook = %d; log:\n%s", resp.StatusCode, stderr.String())
+	}
+	var stdout bytes.Buffer
+	client := agent.NewClient("http://"+address, nil)
+	if code, err := client.Exec(ctx, []string{"sh", "-c", `echo "$SBX_ID $API_KEY"`}, nil, &stdout, &stdout); err != nil || code != 0 || stdout.String() != "vm-7 k\n" {
+		t.Errorf("Exec after the run hook = %d, %v, %q", code, err, stdout.String())
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Errorf("run = %v; log:\n%s", err, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "Run hook delivered the launch config") {
+		t.Errorf("log = %q; want the guest hooks logging through the agent's JSON log", stderr.String())
+	}
+}
+
 func TestRunRefusesBadInput(t *testing.T) {
 	dir := t.TempDir()
 	specFile := write(t, filepath.Join(dir, "sbx.toml"), sbxToml)
@@ -85,11 +157,13 @@ func TestRunRefusesBadInput(t *testing.T) {
 		args []string
 		want string
 	}{
-		"no spec":          {nil, "usage"},
-		"invalid spec":     {[]string{write(t, filepath.Join(dir, "bad.toml"), "name = 1\n")}, "bad.toml"},
-		"missing launch":   {[]string{"--launch", filepath.Join(dir, "none.json"), specFile}, "none.json"},
-		"malformed launch": {[]string{"--launch", write(t, filepath.Join(dir, "l.json"), "{"), specFile}, "l.json"},
-		"wrong secrets":    {[]string{"--launch", write(t, filepath.Join(dir, "s.json"), `{"secrets":{}}`), "--listen", freeAddress(t), specFile}, "API_KEY"},
+		"no spec":                    {nil, "usage"},
+		"invalid spec":               {[]string{write(t, filepath.Join(dir, "bad.toml"), "name = 1\n")}, "bad.toml"},
+		"missing launch":             {[]string{"--launch", filepath.Join(dir, "none.json"), specFile}, "none.json"},
+		"malformed launch":           {[]string{"--launch", write(t, filepath.Join(dir, "l.json"), "{"), specFile}, "l.json"},
+		"wrong secrets":              {[]string{"--launch", write(t, filepath.Join(dir, "s.json"), `{"secrets":{}}`), "--listen", freeAddress(t), specFile}, "API_KEY"},
+		"unknown hooks":              {[]string{"--hooks", "nope", specFile}, "nope"},
+		"hooks and a missing launch": {[]string{"--hooks", "lambda-microvm", "--launch", filepath.Join(dir, "gone.json"), specFile}, "gone.json"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {

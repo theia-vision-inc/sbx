@@ -1,5 +1,5 @@
-// Command sbx-agent is the guest agent: it loads the spec, reads the launch config, starts the services and serves the
-// agent API until it is signalled to stop.
+// Command sbx-agent is the guest agent: it loads the spec, reads the launch config or waits for a provider hook to
+// deliver one, starts the services and serves the agent API until it is signalled to stop. As PID 1 it also reaps.
 package main
 
 import (
@@ -11,16 +11,21 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"syscall"
 
 	"github.com/theia-vision-inc/sbx/agent"
+	"github.com/theia-vision-inc/sbx/provider/lambdamicrovm/guest"
 	"github.com/theia-vision-inc/sbx/spec"
 )
 
 func main() {
+	if os.Getpid() == 1 {
+		os.Exit(initProcess())
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	err := run(ctx, os.Args[1:], os.Stderr)
 	stop()
@@ -30,25 +35,44 @@ func main() {
 	}
 }
 
+// hooks are the provider guest hooks --hooks can mount, by provider name.
+var hooks = map[string]func(*agent.Agent) http.Handler{
+	"lambda-microvm": guest.Handler,
+}
+
 func run(ctx context.Context, args []string, stderr io.Writer) error {
 	flags := flag.NewFlagSet("sbx-agent", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	launchFile := flags.String("launch", "/run/sbx/launch.json", "the launch config the provider wrote")
 	listen := flags.String("listen", fmt.Sprintf(":%d", agent.Port), "the address the agent API listens on")
+	state := flags.String("state", "/var/lib/sbx", "the directory where the agent records that the seed ran")
+	hooksName := flags.String("hooks", "", "the provider whose guest hooks to serve (lambda-microvm); without --launch the agent then starts prepared")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 1 {
 		return errors.New("usage: sbx-agent [flags] <path to sbx.toml>")
 	}
+	var mount func(*agent.Agent) http.Handler
+	if *hooksName != "" {
+		var ok bool
+		if mount, ok = hooks[*hooksName]; !ok {
+			return fmt.Errorf("--hooks %q names no provider with guest hooks; lambda-microvm has them", *hooksName)
+		}
+	}
+	launchGiven := false
+	flags.Visit(func(f *flag.Flag) { launchGiven = launchGiven || f.Name == "launch" })
+	prepare := mount != nil && !launchGiven
 	specFile := flags.Arg(0)
 	s, err := spec.Load(specFile)
 	if err != nil {
 		return err
 	}
-	launch, err := readLaunch(*launchFile)
-	if err != nil {
-		return err
+	var launch agent.Launch
+	if !prepare {
+		if launch, err = readLaunch(*launchFile); err != nil {
+			return err
+		}
 	}
 	dir, err := filepath.Abs(filepath.Dir(specFile))
 	if err != nil {
@@ -58,11 +82,16 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	log := slog.New(slog.NewJSONHandler(stderr, nil))
+	slog.SetDefault(log)
 	return agent.Serve(ctx, l, agent.Config{
-		Spec:   s,
-		Launch: launch,
-		Dir:    dir,
-		Log:    slog.New(slog.NewJSONHandler(stderr, nil)),
+		Spec:    s,
+		Launch:  launch,
+		Prepare: prepare,
+		Dir:     dir,
+		State:   *state,
+		Log:     log,
+		Hooks:   mount,
 	})
 }
 

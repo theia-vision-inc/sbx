@@ -1,6 +1,6 @@
-// Package agent is the guest agent and its client. Serve starts a spec's services inside the sandbox with the launch
-// config injected, runs the ready check, and serves health, exec, logs and deploy over HTTP on Port; Client is how a
-// provider or the CLI reaches it.
+// Package agent is the guest agent and its client. Serve starts a spec's services inside the sandbox, seeds once, runs
+// the ready check, and serves health, exec, logs, deploy and port bridges over HTTP on Port; a launch config given at
+// boot or delivered later restarts the services with its secrets. Client is how a provider or the CLI reaches it.
 package agent
 
 import (
@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -23,6 +24,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/theia-vision-inc/sbx/ingress"
 	"github.com/theia-vision-inc/sbx/spec"
 )
 
@@ -49,46 +51,68 @@ type Launch struct {
 	Env        map[string]string `json:"env"`
 }
 
-// Config is what Serve runs: the spec, its launch config, the project directory and where the agent logs.
+// Config is what Serve runs: the spec, its launch config or Prepare, the directories, the log and any provider hooks.
 type Config struct {
-	Spec   *spec.Spec
-	Launch Launch
-	Dir    string
-	Log    *slog.Logger
+	Spec    *spec.Spec
+	Launch  Launch
+	Prepare bool
+	Dir     string
+	State   string
+	Log     *slog.Logger
+	Hooks   func(*Agent) http.Handler
 }
 
-type agent struct {
-	cfg       Config
-	ctx       context.Context
-	processes map[string]*process
-	deploying chan struct{}
-	tasks     sync.WaitGroup
+// Agent is a serving guest agent, the handle Config.Hooks receives.
+type Agent struct {
+	cfg        Config
+	ctx        context.Context
+	processes  map[string]*process
+	containers map[string]*container
+	deploying  chan struct{}
+	booted     chan struct{}
+	tasks      sync.WaitGroup
 
-	mu    sync.Mutex
-	ready bool
-	gen   uint64
+	mu       sync.Mutex
+	launch   Launch
+	launched bool
+	seeded   bool
+	prepared bool
+	ready    bool
+	gen      uint64
 }
 
-// Serve starts the spec's services, runs the ready check and serves the agent API on l until ctx ends.
+// Serve starts the spec's services, seeds once, runs the ready check and serves the agent API on l until ctx ends.
 func Serve(ctx context.Context, l net.Listener, cfg Config) error {
-	if err := checkSecrets(cfg.Spec.Secrets, cfg.Launch.Secrets); err != nil {
+	if err := validate(cfg); err != nil {
 		l.Close()
 		return err
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	a := &agent{cfg: cfg, ctx: ctx, processes: map[string]*process{}, deploying: make(chan struct{}, 1)}
+	a := &Agent{
+		cfg:        cfg,
+		ctx:        ctx,
+		processes:  map[string]*process{},
+		containers: map[string]*container{},
+		deploying:  make(chan struct{}, 1),
+		booted:     make(chan struct{}),
+	}
+	if !cfg.Prepare {
+		a.launch, a.launched = cfg.Launch, true
+	}
 	for _, name := range slices.Sorted(maps.Keys(cfg.Spec.Services)) {
 		service := cfg.Spec.Services[name]
 		if service.Image != "" {
-			a.run(func() { a.runContainer(ctx, name, service) })
+			c := &container{name: name, service: service, restart: make(chan chan struct{})}
+			a.containers[name] = c
+			a.run(func() { a.superviseContainer(ctx, c) })
 			continue
 		}
 		p := &process{
 			name:    name,
 			argv:    service.Command,
 			dir:     cfg.Dir,
-			env:     append(os.Environ(), a.environ(service.Env, nil)...),
+			env:     func() []string { return append(os.Environ(), a.environ(service.Env, nil)...) },
 			logs:    &logBuffer{followers: map[chan logLine]struct{}{}},
 			restart: make(chan chan struct{}),
 			log:     cfg.Log,
@@ -96,7 +120,7 @@ func Serve(ctx context.Context, l net.Listener, cfg Config) error {
 		a.processes[name] = p
 		a.run(func() { p.supervise(ctx) })
 	}
-	a.checkReady(0)
+	a.run(a.boot)
 
 	server := &http.Server{
 		Handler:           a.handler(),
@@ -123,12 +147,22 @@ func Serve(ctx context.Context, l net.Listener, cfg Config) error {
 	return err
 }
 
-func (a *agent) run(task func()) {
+func (a *Agent) run(task func()) {
 	a.tasks.Add(1)
 	go func() {
 		defer a.tasks.Done()
 		task()
 	}()
+}
+
+func validate(cfg Config) error {
+	if len(cfg.Spec.Seed) > 0 && cfg.State == "" {
+		return errors.New("a spec with a seed needs a state directory to record that the seed ran")
+	}
+	if cfg.Prepare {
+		return nil
+	}
+	return checkSecrets(cfg.Spec.Secrets, cfg.Launch.Secrets)
 }
 
 func checkSecrets(names []string, values map[string]string) error {
@@ -149,9 +183,16 @@ func checkSecrets(names []string, values map[string]string) error {
 	return fmt.Errorf("the launch config's secrets must be exactly the spec's: missing %v, unexpected %v", missing, unexpected)
 }
 
-func (a *agent) environ(service, request map[string]string) []string {
-	env := []string{"SBX_ID=" + a.cfg.Launch.ID, "SBX_DOMAIN=" + a.cfg.Launch.Domain}
-	for _, m := range []map[string]string{service, a.cfg.Launch.Env, a.cfg.Launch.Secrets, request} {
+func (a *Agent) currentLaunch() Launch {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.launch
+}
+
+func (a *Agent) environ(service, request map[string]string) []string {
+	launch := a.currentLaunch()
+	env := []string{"SBX_ID=" + launch.ID, "SBX_DOMAIN=" + launch.Domain}
+	for _, m := range []map[string]string{service, launch.Env, launch.Secrets, request} {
 		for _, k := range slices.Sorted(maps.Keys(m)) {
 			env = append(env, k+"="+m[k])
 		}
@@ -159,7 +200,7 @@ func (a *agent) environ(service, request map[string]string) []string {
 	return env
 }
 
-func (a *agent) commandEnv(request map[string]string) []string {
+func (a *Agent) commandEnv(request map[string]string) []string {
 	return append(os.Environ(), a.environ(nil, request)...)
 }
 
@@ -190,13 +231,21 @@ func exitCode(cmd *exec.Cmd) int {
 	return cmd.ProcessState.ExitCode()
 }
 
-func (a *agent) isReady() bool {
+// Ready reports whether the launch config has arrived and the ready check has passed since it did or since the last deploy.
+func (a *Agent) Ready() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.ready
+	return a.launched && a.ready
 }
 
-func (a *agent) unready() uint64 {
+// Prepared reports whether the seed has run and the ready check has passed since boot.
+func (a *Agent) Prepared() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.prepared
+}
+
+func (a *Agent) unready() uint64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.ready = false
@@ -204,24 +253,25 @@ func (a *agent) unready() uint64 {
 	return a.gen
 }
 
-func (a *agent) current(gen uint64) bool {
+func (a *Agent) current(gen uint64) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.gen == gen
 }
 
-func (a *agent) markReady(gen uint64) bool {
+func (a *Agent) markReady(gen uint64) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.gen != gen {
 		return false
 	}
 	a.ready = true
+	a.prepared = a.prepared || a.seeded
 	return true
 }
 
 // checkReady runs the ready command until it passes or a deploy supersedes gen; the channel closes when it passes.
-func (a *agent) checkReady(gen uint64) <-chan struct{} {
+func (a *Agent) checkReady(gen uint64) <-chan struct{} {
 	passed := make(chan struct{})
 	a.run(func() {
 		started := time.Now()
@@ -244,14 +294,27 @@ func (a *agent) checkReady(gen uint64) <-chan struct{} {
 	return passed
 }
 
-func (a *agent) handler() http.Handler {
+func (a *Agent) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", a.healthz)
 	mux.HandleFunc("POST /exec", a.exec)
 	mux.HandleFunc("GET /logs", a.logs)
 	mux.HandleFunc("POST /deploy", a.deploy)
-	token := []byte(a.cfg.Launch.AgentToken)
+	bridged := map[int]bool{}
+	for _, name := range slices.Sorted(maps.Keys(a.cfg.Spec.Ports)) {
+		port := a.cfg.Spec.Ports[name].Guest
+		if bridged[port] {
+			continue
+		}
+		bridged[port] = true
+		path := "/tcp/" + strconv.Itoa(port)
+		mux.Handle(path, http.StripPrefix(path, ingress.Bridge(net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), "")))
+	}
+	if a.cfg.Hooks != nil {
+		mux.Handle("/", a.cfg.Hooks(a))
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := []byte(a.currentLaunch().AgentToken)
 		if len(token) > 0 && subtle.ConstantTimeCompare([]byte(r.Header.Get(TokenHeader)), token) != 1 {
 			a.cfg.Log.Info("Agent request refused its token", "path", r.URL.Path)
 			httpError(w, http.StatusForbidden, "The agent token is missing or wrong.")
@@ -267,9 +330,9 @@ func httpError(w http.ResponseWriter, status int, message string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
 }
 
-func (a *agent) healthz(w http.ResponseWriter, _ *http.Request) {
+func (a *Agent) healthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(health{Ready: a.isReady()})
+	_ = json.NewEncoder(w).Encode(health{Ready: a.Ready()})
 }
 
 type health struct {
@@ -288,7 +351,7 @@ type execLine struct {
 	Error  string `json:"error,omitempty"`
 }
 
-func (a *agent) exec(w http.ResponseWriter, r *http.Request) {
+func (a *Agent) exec(w http.ResponseWriter, r *http.Request) {
 	var req execRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil || len(req.Command) == 0 {
 		httpError(w, http.StatusBadRequest, "The body must be JSON with a non-empty command.")
@@ -321,7 +384,7 @@ type logLine struct {
 	Line    string `json:"line"`
 }
 
-func (a *agent) logs(w http.ResponseWriter, r *http.Request) {
+func (a *Agent) logs(w http.ResponseWriter, r *http.Request) {
 	name := r.URL.Query().Get("service")
 	service, ok := a.cfg.Spec.Services[name]
 	if !ok {

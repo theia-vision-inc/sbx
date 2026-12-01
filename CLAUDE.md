@@ -11,7 +11,7 @@ sbx turns a project spec (`sbx.toml`) into a sandbox image and runs it on any su
 - `spec/`: the project spec and its loader.
 - `build/`: the content-addressed image builder.
 - `pin/`: the pin store, named image keys that CI moves and `sbx new` reads.
-- `provider/`: the provider interface and capabilities; `provider/lambdamicrovm/` runs sandboxes as AWS Lambda MicroVMs; `provider/vercel/` runs them on Vercel Sandbox; `provider/modal/` runs them as Modal Sandboxes; `provider/local/` runs them as QEMU VMs on this machine.
+- `provider/`: the provider interface and capabilities; `provider/lambdamicrovm/` runs sandboxes as AWS Lambda MicroVMs, and its `guest/` holds the hooks the guest agent mounts; `provider/vercel/` runs them on Vercel Sandbox; `provider/modal/` runs them as Modal Sandboxes; `provider/local/` runs them as QEMU VMs on this machine.
 - `ingress/`: the shared ingress, an HTTPS front with the wildcard certificate, SNI passthrough and TCP-over-WebSocket bridges.
 - `agent/`: the guest agent server and the client providers reach it with.
 - `cmd/sbx/`: the `sbx` CLI, its config file and the provider registry.
