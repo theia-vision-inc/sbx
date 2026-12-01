@@ -16,6 +16,7 @@ sbx turns a project spec (`sbx.toml`) into a sandbox image and runs it on any su
 - `agent/`: the guest agent server and the client providers reach it with.
 - `cmd/sbx/`: the `sbx` CLI, its config file and the provider registry.
 - `cmd/sbx-agent/`: the guest agent binary.
+- `cmd/sbx-acceptance/`: the cross-provider acceptance run, which drives the `sbx` CLI through the Acceptance cases on each provider.
 - `actions/preview/`: the GitHub Actions recipe, a composite action and the script it runs.
 - `bin/verify`: the gate.
 - `docs/decisions/`: one ADR per topic.

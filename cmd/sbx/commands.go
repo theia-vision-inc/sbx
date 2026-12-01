@@ -393,3 +393,40 @@ func rmCommand(ctx context.Context, s *session, args []string) error {
 	}
 	return s.print(sandboxJSON{ID: id})
 }
+
+// capabilitiesJSON is how capabilities prints a provider's Capabilities; max_lifetime is a Go duration, left out when there is no cap.
+type capabilitiesJSON struct {
+	Isolation      string   `json:"isolation"`
+	Hosting        string   `json:"hosting"`
+	MemorySnapshot bool     `json:"memory_snapshot"`
+	AutoResume     bool     `json:"auto_resume"`
+	MaxLifetime    string   `json:"max_lifetime,omitempty"`
+	RawTCP         bool     `json:"raw_tcp"`
+	Archs          []string `json:"archs"`
+	MemoryQuota    string   `json:"memory_quota,omitempty"`
+}
+
+func capabilitiesCommand(ctx context.Context, s *session, args []string) error {
+	s.flagSet()
+	if _, err := s.parse(args, 0, 0); err != nil {
+		return err
+	}
+	_, _, p, err := s.load(ctx)
+	if err != nil {
+		return err
+	}
+	caps := p.Capabilities()
+	out := capabilitiesJSON{
+		Isolation:      caps.Isolation,
+		Hosting:        caps.Hosting,
+		MemorySnapshot: caps.MemorySnapshot,
+		AutoResume:     caps.AutoResume,
+		RawTCP:         caps.RawTCP,
+		Archs:          caps.Archs,
+		MemoryQuota:    caps.MemoryQuota,
+	}
+	if caps.MaxLifetime > 0 {
+		out.MaxLifetime = caps.MaxLifetime.String()
+	}
+	return s.print(out)
+}
