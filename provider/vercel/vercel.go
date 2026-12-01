@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -30,17 +31,17 @@ import (
 )
 
 const (
-	providerName     = "vercel"
-	arch             = "amd64"
-	agentPort        = 19080
-	maxSession       = 24 * time.Hour
-	defaultSuspended = 13500 * time.Second
-	launchEnv        = "SBX_LAUNCH"
-	tagRepository    = "sbx-repository"
-	tagKey           = "sbx-key"
-	tagToken         = "sbx-agent-token"
-	tokenHeader      = "X-Sbx-Agent-Token"
-	startScript      = `umask 077 && mkdir -p /run/sbx && printf '%s' "$SBX_LAUNCH" > /run/sbx/launch.json && unset SBX_LAUNCH && exec "$@"`
+	providerName  = "vercel"
+	arch          = "amd64"
+	agentPort     = 19080
+	maxSession    = 24 * time.Hour
+	minSnapshot   = 24 * time.Hour
+	launchEnv     = "SBX_LAUNCH"
+	tagRepository = "sbx-repository"
+	tagKey        = "sbx-key"
+	tagToken      = "sbx-agent-token"
+	tokenHeader   = "X-Sbx-Agent-Token"
+	startScript   = `umask 077 && mkdir -p /run/sbx && printf '%s' "$SBX_LAUNCH" > /run/sbx/launch.json && unset SBX_LAUNCH && exec "$@"`
 )
 
 // Config names what a vercel provider uses; Repo is needed only to publish.
@@ -228,7 +229,7 @@ type createRequest struct {
 	Env                map[string]string `json:"env"`
 	Tags               map[string]string `json:"tags"`
 	Persistent         bool              `json:"persistent"`
-	SnapshotExpiration int64             `json:"snapshotExpiration"`
+	SnapshotExpiration int64             `json:"snapshotExpiration,omitempty"`
 	KeepLastSnapshots  keepLast          `json:"keepLastSnapshots"`
 }
 
@@ -330,23 +331,25 @@ func (p *Provider) Launch(ctx context.Context, opts provider.LaunchOptions) (*pr
 		return nil, fail("launch", "", err)
 	}
 	req := createRequest{
-		ProjectID:          p.project,
-		Name:               id,
-		Image:              p.image(opts.Image),
-		Ports:              []int{agentPort},
-		Timeout:            millis(policy.MaxLifetime, maxSession),
-		Env:                map[string]string{launchEnv: string(payload)},
-		Tags:               map[string]string{tagRepository: p.repository(), tagKey: string(opts.Image), tagToken: agentToken},
-		Persistent:         true,
-		SnapshotExpiration: millis(policy.SuspendedTTL, defaultSuspended),
-		KeepLastSnapshots:  keepLast{Count: 1},
+		ProjectID:         p.project,
+		Name:              id,
+		Image:             p.image(opts.Image),
+		Ports:             []int{agentPort},
+		Timeout:           millis(policy.MaxLifetime, maxSession),
+		Env:               map[string]string{launchEnv: string(payload)},
+		Tags:              map[string]string{tagRepository: p.repository(), tagKey: string(opts.Image), tagToken: agentToken},
+		Persistent:        true,
+		KeepLastSnapshots: keepLast{Count: 1},
+	}
+	if policy.SuspendedTTL > 0 {
+		req.SnapshotExpiration = max(policy.SuspendedTTL, minSnapshot).Milliseconds()
 	}
 	if p.cfg.VCPUs > 0 {
 		req.Resources = &resources{VCPUs: p.cfg.VCPUs}
 	}
 	created, err := p.create(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, p.abandon(ctx, id, err)
 	}
 	sandbox, err := p.boot(ctx, "launch", id, created)
 	if err != nil {
@@ -358,6 +361,7 @@ func (p *Provider) Launch(ctx context.Context, opts provider.LaunchOptions) (*pr
 func (p *Provider) create(ctx context.Context, req createRequest) (*sandboxResponse, error) {
 	waiting, cancel := context.WithTimeout(ctx, p.ready)
 	defer cancel()
+	waited := false
 	for {
 		var created sandboxResponse
 		err := p.call(ctx, http.MethodPost, "/v3/sandboxes", nil, req, &created)
@@ -366,6 +370,10 @@ func (p *Provider) create(ctx context.Context, req createRequest) (*sandboxRespo
 		}
 		if !preparing(err) {
 			return nil, fail("launch", "", err)
+		}
+		if !waited {
+			slog.WarnContext(ctx, "VCR is still preparing the image; waiting", "image", req.Image)
+			waited = true
 		}
 		if serr := sleep(waiting, p.poll); serr != nil {
 			if ctx.Err() != nil {
@@ -414,8 +422,9 @@ func (p *Provider) abandon(ctx context.Context, id string, err error) error {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	if terr := p.Terminate(cleanup, id); terr != nil {
-		return errors.Join(err, terr)
+		err = errors.Join(err, terr)
 	}
+	slog.WarnContext(ctx, "Launch abandoned a sandbox that never got ready", "sandbox_id", id, "error", err)
 	return err
 }
 

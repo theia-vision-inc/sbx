@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -61,6 +62,7 @@ type fakeVercel struct {
 	commands   []map[string]any
 	deleted    []string
 	createErrs []int
+	dropCreate bool
 	failOnCmd  string
 }
 
@@ -120,6 +122,10 @@ func (f *fakeVercel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodPost && path == "/v3/sandboxes":
 		f.creates = append(f.creates, body)
+		if ms, set := body["snapshotExpiration"].(float64); set && ms != 0 && (ms < float64((24*time.Hour).Milliseconds()) || ms > float64((10*365*24*time.Hour).Milliseconds())) {
+			f.answer(w, http.StatusBadRequest, vercelError("bad_request", "snapshotExpiration must be 0 or between 1 day and 10 years."))
+			return
+		}
 		if len(f.createErrs) > 0 {
 			status := f.createErrs[0]
 			f.createErrs = f.createErrs[1:]
@@ -140,6 +146,9 @@ func (f *fakeVercel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.newSession(s)
 		f.sandboxes[s.Name] = s
 		f.order = append(f.order, s.Name)
+		if f.dropCreate {
+			panic(http.ErrAbortHandler)
+		}
 		f.answer(w, http.StatusOK, f.view(s))
 	case r.Method == http.MethodGet && path == "/v2/sandboxes":
 		if r.URL.Query().Get("project") != project || r.URL.Query().Get("tags") != "sbx-repository:theia" {
@@ -332,6 +341,16 @@ func theiaOptions(t *testing.T) provider.LaunchOptions {
 	}
 }
 
+// logs sends the default slog logger's JSON records to a buffer until the test ends.
+func logs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
+}
+
 func providerError(t *testing.T, err error) *provider.Error {
 	t.Helper()
 	var got *provider.Error
@@ -391,8 +410,8 @@ func TestTheiaCasesThroughTheInterface(t *testing.T) {
 	if fmt.Sprint(create["ports"]) != "[19080]" || create["persistent"] != true {
 		t.Errorf("create ports/persistent = %v %v", create["ports"], create["persistent"])
 	}
-	if create["timeout"] != float64((8*time.Hour).Milliseconds()) || create["snapshotExpiration"] != float64((3*time.Hour+45*time.Minute).Milliseconds()) {
-		t.Errorf("create timeout/snapshotExpiration = %v %v, want the spec's 8h and 3h45m in ms", create["timeout"], create["snapshotExpiration"])
+	if create["timeout"] != float64((8*time.Hour).Milliseconds()) || create["snapshotExpiration"] != float64((24*time.Hour).Milliseconds()) {
+		t.Errorf("create timeout/snapshotExpiration = %v %v, want the spec's 8h and its 3h45m raised to Vercel's one-day floor, in ms", create["timeout"], create["snapshotExpiration"])
 	}
 	if fmt.Sprint(create["keepLastSnapshots"]) != "map[count:1]" || fmt.Sprint(create["resources"]) != "map[vcpus:4]" {
 		t.Errorf("create keepLastSnapshots/resources = %v %v", create["keepLastSnapshots"], create["resources"])
@@ -563,11 +582,34 @@ func TestLaunchDefaultsTheSessionAndSnapshotLifetimes(t *testing.T) {
 		t.Fatalf("Launch: %v", err)
 	}
 	create := fake.creates[0]
-	if create["timeout"] != float64((24*time.Hour).Milliseconds()) || create["snapshotExpiration"] != float64((13500*time.Second).Milliseconds()) {
-		t.Errorf("defaults = %v/%v, want 24h and 13500s in ms", create["timeout"], create["snapshotExpiration"])
+	if create["timeout"] != float64((24 * time.Hour).Milliseconds()) {
+		t.Errorf("default timeout = %v, want 24h in ms", create["timeout"])
+	}
+	if expiration, ok := create["snapshotExpiration"]; ok {
+		t.Errorf("create snapshotExpiration = %v, want it omitted for Vercel's 30-day default", expiration)
 	}
 	if _, ok := create["resources"]; ok {
 		t.Errorf("create resources = %v, want Vercel's default", create["resources"])
+	}
+}
+
+func TestLaunchRaisesASuspendedTTLUnderVercelsOneDayFloor(t *testing.T) {
+	for _, c := range []struct {
+		ttl, want time.Duration
+	}{
+		{time.Minute, 24 * time.Hour},
+		{24 * time.Hour, 24 * time.Hour},
+		{72 * time.Hour, 72 * time.Hour},
+	} {
+		p, fake, _ := harness(t)
+		opts := theiaOptions(t)
+		opts.Spec.Policy = spec.Policy{SuspendedTTL: c.ttl}
+		if _, err := p.Launch(context.Background(), opts); err != nil {
+			t.Fatalf("Launch with suspended_ttl %s: %v", c.ttl, err)
+		}
+		if got := fake.creates[0]["snapshotExpiration"]; got != float64(c.want.Milliseconds()) {
+			t.Errorf("suspended_ttl %s sent snapshotExpiration %v, want %s in ms", c.ttl, got, c.want)
+		}
 	}
 }
 
@@ -587,6 +629,7 @@ func TestLaunchErrorKeepsVercelsCodeAndMessage(t *testing.T) {
 }
 
 func TestLaunchWaitsForVCRToPrepareTheImage(t *testing.T) {
+	out := logs(t)
 	p, fake, _ := harness(t)
 	fake.createErrs = []int{http.StatusBadRequest, http.StatusBadRequest}
 	if _, err := p.Launch(context.Background(), theiaOptions(t)); err != nil {
@@ -594,6 +637,10 @@ func TestLaunchWaitsForVCRToPrepareTheImage(t *testing.T) {
 	}
 	if len(fake.creates) != 3 {
 		t.Fatalf("creates = %d, want two image_not_ready answers then a sandbox", len(fake.creates))
+	}
+	image := "vcr.vercel.com/theia-team/sandbox/theia:" + string(key) + "-amd64"
+	if n := strings.Count(out.String(), `"msg":"VCR is still preparing the image; waiting","image":"`+image+`"`); n != 1 {
+		t.Errorf("logs = %s, want one wait record naming the image", out)
 	}
 
 	p, fake, _ = harness(t)
@@ -609,6 +656,7 @@ func TestLaunchWaitsForVCRToPrepareTheImage(t *testing.T) {
 }
 
 func TestLaunchDeletesASandboxThatNeverGetsReady(t *testing.T) {
+	out := logs(t)
 	p, fake, agent := harness(t)
 	agent.never = true
 	p.ready = 50 * time.Millisecond
@@ -618,6 +666,16 @@ func TestLaunchDeletesASandboxThatNeverGetsReady(t *testing.T) {
 	}
 	if len(fake.deleted) != 1 || fake.deleted[0] != fake.order[0] {
 		t.Fatalf("deleted = %v, want the launched sandbox %s", fake.deleted, fake.order[0])
+	}
+	if !strings.Contains(out.String(), `"msg":"Launch abandoned a sandbox that never got ready","sandbox_id":"`+fake.order[0]+`","error":"vercel launch `+fake.order[0]) {
+		t.Errorf("logs = %s, want the deleted sandbox's id and the launch error", out)
+	}
+
+	p, fake, _ = harness(t)
+	fake.dropCreate = true
+	_, err = p.Launch(context.Background(), theiaOptions(t))
+	if err == nil || len(fake.deleted) != 1 || fake.deleted[0] != fake.order[0] {
+		t.Fatalf("Launch whose create answer was lost = %v, deleted %v; want an error and the created sandbox %v deleted", err, fake.deleted, fake.order)
 	}
 
 	p, fake, _ = harness(t)
