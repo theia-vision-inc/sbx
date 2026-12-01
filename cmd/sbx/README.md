@@ -45,13 +45,7 @@ base_image_version = ""
 memory_mib = 8192
 ```
 
-`build.agent` names the `sbx-agent` binary the builder puts in each architecture's image, a path on this machine, relative to the working directory unless absolute; `build` and `publish` refuse an architecture the provider runs that has no binary, naming `build.agent.<arch>`. The binaries' content is part of the image key, so a new agent makes a new image. Build them from the sbx checkout that matches the CLI ([build/README.md](../../build/README.md) explains the flags):
-
-```sh
-for arch in arm64 amd64; do
-  CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -o dist/sbx-agent-linux-$arch ./cmd/sbx-agent
-done
-```
+`build.agent` names the `sbx-agent` binary the builder puts in each architecture's image, a path on this machine, relative to the working directory unless absolute; `build` and `publish` refuse an architecture the provider runs that has no binary, naming `build.agent.<arch>`. Build the binaries from the sbx checkout that matches the CLI, as [build/README.md](../../build/README.md) shows.
 
 Each `[providers.<name>]` table is that provider's settings: for `lambda-microvm`, the fields of its `Config` in [provider/lambdamicrovm/](../../provider/lambdamicrovm/README.md). `domain` and `build.repo` are set once at the top and handed to the provider; a provider table that sets them (in any letter case), an unknown key or a table for a provider sbx doesn't know is refused, naming the field. The project spec is `./sbx.toml` or `--spec`, and its directory is the project.
 

@@ -65,11 +65,11 @@ func (b Builder) Build(ctx context.Context, file string, s *spec.Spec, archs []s
 			return "", fmt.Errorf("sbx-agent binary for %s: %w", arch, err)
 		}
 	}
-	base, err := imageKey(dir, s)
+	base, err := baseKey(dir, s)
 	if err != nil {
 		return "", err
 	}
-	key, err := sandboxKey(base, specFile, agents)
+	key, err := imageKey(base, specFile, agents)
 	if err != nil {
 		return "", err
 	}

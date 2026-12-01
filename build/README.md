@@ -10,8 +10,6 @@ for arch in arm64 amd64; do
 done
 ```
 
-`-trimpath` and `CGO_ENABLED=0` make the binary independent of the machine that built it and of the image's C library, so every machine building the same sbx commit with the same Go version gets the same bytes, and the same image key.
-
 | File | What it does |
 | :--- | :--- |
 | `build.go` | `Builder`, `Build`, `Built` (whether the repository holds a key's sandbox image for one architecture, which `sbx new` checks before publishing), the registry check through go-containerregistry before and after each build, and the `docker buildx build` or `devcontainer build` command line with its layer cache. |

@@ -172,15 +172,10 @@ type fakeCLI struct {
 
 func (f *fakeCLI) run(_ context.Context, args []string) error {
 	f.calls = append(f.calls, args)
-	for i, arg := range args {
-		if arg != "--tag" && arg != "--image-name" {
-			continue
-		}
-		if f.index {
-			pushIndex(f.t, args[i+1], strings.TrimPrefix(args[slices.Index(args, "--platform")+1], "linux/"))
-		} else {
-			push(f.t, args[i+1])
-		}
+	if f.index {
+		pushIndex(f.t, pushedTag(args), strings.TrimPrefix(args[slices.Index(args, "--platform")+1], "linux/"))
+	} else {
+		push(f.t, pushedTag(args))
 	}
 	return nil
 }
@@ -461,7 +456,16 @@ func TestBuildMissRunsBuildx(t *testing.T) {
 }
 
 func TestBuildUnchangedSpecIsAFullCacheHit(t *testing.T) {
+	var writes atomic.Int32
 	b, cli := builder(t)
+	b.Repo = serveRegistry(t, func(h http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodHead && r.Method != http.MethodGet {
+				writes.Add(1)
+			}
+			h.ServeHTTP(w, r)
+		})
+	})
 	dir := demoProject(t)
 	first, err := b.Build(context.Background(), specFile(dir), demoSpec(), []string{"amd64"})
 	if err != nil {
@@ -476,11 +480,12 @@ func TestBuildUnchangedSpecIsAFullCacheHit(t *testing.T) {
 		t.Fatalf("adding arm64: key %s (want %s), built %v (want only linux/arm64)", again, first, got)
 	}
 	cli.calls = nil
+	before := writes.Load()
 	if _, err := b.Build(context.Background(), specFile(dir), demoSpec(), []string{"amd64", "arm64"}); err != nil {
 		t.Fatal(err)
 	}
-	if len(cli.calls) != 0 {
-		t.Errorf("unchanged rebuild ran %q, want nothing", cli.calls)
+	if len(cli.calls) != 0 || writes.Load() != before {
+		t.Errorf("unchanged rebuild ran %q and wrote to the registry %d times; want nothing", cli.calls, writes.Load()-before)
 	}
 }
 
@@ -647,43 +652,13 @@ func TestBuildComposesTheArchitecturesImageFromABuildxIndex(t *testing.T) {
 	}
 }
 
-func TestBuildCacheHitSkipsTheBuildAndTheComposition(t *testing.T) {
-	var puts atomic.Int32
-	b, cli := builder(t)
-	b.Repo = serveRegistry(t, func(h http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodHead && r.Method != http.MethodGet {
-				puts.Add(1)
-			}
-			h.ServeHTTP(w, r)
-		})
-	})
-	dir := demoProject(t)
-	first, err := b.Build(context.Background(), specFile(dir), demoSpec(), []string{"arm64"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cli.calls = nil
-	before := puts.Load()
-	again, err := b.Build(context.Background(), specFile(dir), demoSpec(), []string{"arm64"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if again != first || len(cli.calls) != 0 || puts.Load() != before {
-		t.Errorf("unchanged rebuild: key %s (want %s), %d builds, %d writes to the registry; want none", again, first, len(cli.calls), puts.Load()-before)
-	}
-}
-
 func TestBuildAgentOrSpecChangeRecomposesWithoutRebuilding(t *testing.T) {
-	cases := map[string]func(t *testing.T, b build.Builder, dir string) string{
-		"agent binary": func(t *testing.T, b build.Builder, _ string) string {
-			writeFile(t, b.Agent["arm64"], "agent v2\n")
-			return "usr/local/bin/sbx-agent"
-		},
-		"spec file the build context ignores": func(t *testing.T, _ build.Builder, dir string) string {
-			writeFile(t, specFile(dir), "name = \"demo\"\nready = [\"true\"]\n")
-			return "sbx/sbx.toml"
-		},
+	cases := map[string]struct {
+		path, body string
+		file       func(b build.Builder, dir string) string
+	}{
+		"agent binary":                        {"usr/local/bin/sbx-agent", "agent v2\n", func(b build.Builder, _ string) string { return b.Agent["arm64"] }},
+		"spec file the build context ignores": {"sbx/sbx.toml", "name = \"demo\"\nready = [\"true\"]\n", func(_ build.Builder, dir string) string { return specFile(dir) }},
 	}
 	for name, change := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -694,7 +669,7 @@ func TestBuildAgentOrSpecChangeRecomposesWithoutRebuilding(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			path := change(t, b, dir)
+			writeFile(t, change.file(b, dir), change.body)
 			second, err := b.Build(context.Background(), specFile(dir), demoSpec(), []string{"arm64"})
 			if err != nil {
 				t.Fatal(err)
@@ -706,12 +681,8 @@ func TestBuildAgentOrSpecChangeRecomposesWithoutRebuilding(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want, err := os.ReadFile(map[string]string{"usr/local/bin/sbx-agent": b.Agent["arm64"], "sbx/sbx.toml": specFile(dir)}[path])
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := layerFiles(t, layers[len(layers)-1])[path].Body; got != string(want) {
-				t.Errorf("%s in the new image = %q; want %q", path, got, want)
+			if got := layerFiles(t, layers[len(layers)-1])[change.path].Body; got != change.body {
+				t.Errorf("%s in the new image = %q; want %q", change.path, got, change.body)
 			}
 		})
 	}

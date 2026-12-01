@@ -27,7 +27,7 @@ func (e *IgnoreFileError) Error() string { return fmt.Sprintf("ignore file %s: %
 
 func (e *IgnoreFileError) Unwrap() error { return e.Err }
 
-type keyInputs struct {
+type baseInputs struct {
 	Dockerfile   string        `json:"dockerfile"`
 	Devcontainer string        `json:"devcontainer"`
 	Recipe       string        `json:"recipe"`
@@ -35,7 +35,7 @@ type keyInputs struct {
 	Files        []contextFile `json:"files"`
 }
 
-type sandboxInputs struct {
+type imageInputs struct {
 	Base   string            `json:"base"`
 	Spec   string            `json:"spec"`
 	Agents map[string]string `json:"agents"`
@@ -47,9 +47,9 @@ type contextFile struct {
 	Digest string      `json:"digest"`
 }
 
-// sandboxKey is the key of the sandbox image: the user image's key, the spec file and every configured agent binary.
-func sandboxKey(base string, specFile []byte, agents map[string][]byte) (ImageKey, error) {
-	inputs := sandboxInputs{Base: base, Spec: hashOf(specFile), Agents: map[string]string{}}
+// imageKey is the key of the sandbox image: the base key, the spec file and every configured agent binary.
+func imageKey(base string, specFile []byte, agents map[string][]byte) (ImageKey, error) {
+	inputs := imageInputs{Base: base, Spec: hashOf(specFile), Agents: map[string]string{}}
 	for arch, binary := range agents {
 		inputs.Agents[arch] = hashOf(binary)
 	}
@@ -65,8 +65,8 @@ func hashOf(body []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// imageKey is the key of the user image the Dockerfile or devcontainer.json builds.
-func imageKey(dir string, s *spec.Spec) (string, error) {
+// baseKey is the key of the user image the Dockerfile or devcontainer.json builds.
+func baseKey(dir string, s *spec.Spec) (string, error) {
 	recipe := s.Image.Dockerfile
 	var ignoreFiles []string
 	if recipe != "" {
@@ -95,7 +95,7 @@ func imageKey(dir string, s *spec.Spec) (string, error) {
 	}
 	slices.Sort(pinned)
 	hash := sha256.New()
-	err = json.NewEncoder(hash).Encode(keyInputs{
+	err = json.NewEncoder(hash).Encode(baseInputs{
 		Dockerfile:   s.Image.Dockerfile,
 		Devcontainer: s.Image.Devcontainer,
 		Recipe:       recipeDigest,

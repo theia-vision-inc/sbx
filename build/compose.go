@@ -50,7 +50,7 @@ func compose(ctx context.Context, baseTag, tag, arch string, agent, specFile []b
 	if err != nil {
 		return err
 	}
-	img, err := mutate.Append(base, mutate.Addendum{Layer: layer, History: v1.History{CreatedBy: "sbx: add " + agentPath + " and " + specPath}})
+	img, err := mutate.Append(base, mutate.Addendum{Layer: layer})
 	if err != nil {
 		return err
 	}

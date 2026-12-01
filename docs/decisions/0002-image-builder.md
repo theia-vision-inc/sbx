@@ -23,7 +23,6 @@ A sandbox image has to build fast and be shared across laptops and CI. The same 
 - Machines that share a repository share images only when they configure the same set of agent binaries with the same content. A static `-trimpath` build of one sbx commit with one Go version is byte-identical everywhere, and adding a binary for another architecture changes the key on every architecture.
 - The registry keeps both tags per architecture. The `-base` tag is needed only to recompose without a rebuild, so a lifecycle rule may expire it; the sandbox image still references its layers.
 - The user's own entrypoint and command never run in a sandbox; the spec's services and hooks are what the agent starts. The composed image is a single-platform manifest, so buildx's provenance attestation stays with the user's image only.
-
 - A credentials problem on the HEAD reads as a miss, so it surfaces as the push's `CLIError` after the build rather than before it; BuildKit's layer cache keeps the retry cheap.
 - A devcontainer spec needs features or a Dockerfile in its devcontainer.json; an image-only one fails every build, since there is nothing to build.
 - The buildx builder must be able to export cache: the `docker-container` driver, or the `docker` driver with the containerd image store. The S3 cache needs a non-`docker` driver with AWS credentials in its environment.
@@ -37,7 +36,6 @@ A sandbox image has to build fast and be shared across laptops and CI. The same 
 - **An agent stage in the build itself** (a generated Dockerfile stage `COPY`ing the agent, or a second `docker buildx build` from the user's image). It needs Docker on every composition, a devcontainer build has no stage to add, and it adds a build per miss where the registry composition uploads one small layer.
 - **Keying only the built architecture's agent.** The image key would differ per architecture, so one pin could no longer name the image on every architecture.
 - **Embedding the agent binaries in the `sbx` CLI.** Every CLI build would need both cross-compiled agents first, and an agent fix would need a CLI release; a configured path also lets CI build the agent from the same checkout it builds the CLI from.
-
 - **The BuildKit Go client (`moby/buildkit/client`).** It drives BuildKit without a CLI, but needs a reachable `buildkitd`, brings a large dependency tree, and reimplements what buildx already does: builder selection, drivers, registry auth and cross-platform nodes. It also can't build a devcontainer.
 - **kaniko.** It builds without a daemon, but upstream is archived, it builds only the architecture it runs on, and it has no devcontainer support.
 - **BuildKit's layer cache alone, with no key.** Every run would still upload the context and resolve each step, and there would be no name to pin; a key turns an unchanged spec into one HEAD request.
