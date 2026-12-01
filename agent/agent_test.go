@@ -316,29 +316,31 @@ func TestTokenIsRequiredOnlyWhenConfigured(t *testing.T) {
 }
 
 //----//
-// TESTS FOR NewDialClient (an agent reached only through a dial)
+// TESTS FOR NewClientWith (an agent reached through the caller's HTTP client)
 //----//
 
-func TestDialClientReachesTheAgentOnlyThroughItsDial(t *testing.T) {
+func TestClientWithSendsEveryCallThroughTheGivenHTTPClient(t *testing.T) {
 	cfg := config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}}))
 	cfg.Launch.AgentToken = "tok-123"
 	sb := boot(t, cfg)
 	waitReady(t, sb)
 	var dials atomic.Int32
-	client := agent.NewDialClient(http.Header{agent.TokenHeader: {"tok-123"}}, func(ctx context.Context) (net.Conn, error) {
+	via := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 		dials.Add(1)
 		var d net.Dialer
-		return d.DialContext(ctx, "tcp", strings.TrimPrefix(sb.base, "http://"))
-	})
+		return d.DialContext(ctx, network, addr)
+	}}}
+	client := agent.NewClientWith(sb.base, http.Header{agent.TokenHeader: {"tok-123"}}, via)
 	if ready, err := client.Ready(context.Background()); err != nil || !ready || dials.Load() == 0 {
-		t.Errorf("Ready through the dial = %v, %v after %d dials; want ready, carrying the token", ready, err, dials.Load())
+		t.Errorf("Ready through the given client = %v, %v after %d dials; want ready, carrying the token", ready, err, dials.Load())
 	}
 
-	refused := errors.New("the route refused")
-	_, err := agent.NewDialClient(nil, func(context.Context) (net.Conn, error) { return nil, refused }).Ready(context.Background())
+	refused := errors.New("the transport refused")
+	failing := &http.Client{Transport: &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) { return nil, refused }}}
+	_, err := agent.NewClientWith(sb.base, nil, failing).Ready(context.Background())
 	var agentErr *agent.Error
 	if !errors.As(err, &agentErr) || !errors.Is(err, refused) {
-		t.Errorf("Ready through a failing dial = %v; want an *agent.Error keeping the dial's error", err)
+		t.Errorf("Ready through a failing client = %v; want an *agent.Error keeping the transport's error", err)
 	}
 }
 

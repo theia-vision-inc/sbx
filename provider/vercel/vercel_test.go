@@ -238,6 +238,7 @@ type fakeAgent struct {
 	never    bool
 	launches []provider.LaunchConfig
 	execs    []map[string]any
+	deploys  []string
 	paths    []string
 }
 
@@ -274,6 +275,11 @@ func (a *fakeAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = enc.Encode(map[string]string{"stderr": "warn\n"})
 		_ = enc.Encode(map[string]string{"stdout": "world\n"})
 		_ = enc.Encode(map[string]int{"exit": 3})
+	case r.Method == http.MethodPost && r.URL.Path == "/deploy":
+		body, _ := io.ReadAll(r.Body)
+		a.deploys = append(a.deploys, r.Header.Get("X-Sbx-Revision")+" "+string(body))
+		_ = enc.Encode(map[string]string{"progress": "Running the deploy command"})
+		_ = enc.Encode(map[string]string{"revision": r.Header.Get("X-Sbx-Revision")})
 	case r.Method == http.MethodGet && r.URL.Path == "/logs":
 		if r.URL.Query().Get("service") != "chrome" || r.URL.Query().Get("follow") != "false" {
 			w.WriteHeader(http.StatusNotFound)
@@ -453,6 +459,14 @@ func TestTheiaCasesThroughTheInterface(t *testing.T) {
 	}
 	if err := sbx.Logs(ctx, id, "nope", false, io.Discard); err == nil {
 		t.Errorf("Logs of an unknown service succeeded")
+	}
+
+	var progress bytes.Buffer
+	if err := sbx.Deploy(ctx, id, "abc123", strings.NewReader("tarball"), &progress); err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	if fmt.Sprint(agent.deploys) != "[abc123 tarball]" || progress.String() != "Running the deploy command\n" {
+		t.Errorf("Deploy sent %q and wrote progress %q", agent.deploys, progress.String())
 	}
 
 	route, err := provider.Resolver(sbx, theia(t), "sbx.example.com")(ctx, "iot-"+id+".sbx.example.com", 8883)
@@ -807,11 +821,13 @@ func TestNewReadsCredentialsFromTheEnvironment(t *testing.T) {
 	if p.token != apiToken || p.team != team || p.project != project || p.api != "https://api.vercel.com" {
 		t.Fatalf("New = token %q team %q project %q api %q", p.token, p.team, p.project, p.api)
 	}
+	if p, err := New(Config{Domain: good.Domain, VCR: good.VCR}); err != nil || fmt.Sprint(p.cfg.Agent) != "[/usr/local/bin/sbx-agent /sbx/sbx.toml]" {
+		t.Errorf("New without Agent = %v; want the image's own guest command", err)
+	}
 	for _, bad := range []Config{
 		{VCR: good.VCR, Agent: good.Agent},
 		{Domain: good.Domain, Agent: good.Agent},
 		{Domain: good.Domain, VCR: "vcr.vercel.com/Not A Repo", Agent: good.Agent},
-		{Domain: good.Domain, VCR: good.VCR},
 	} {
 		if _, err := New(bad); err == nil {
 			t.Errorf("New(%+v) succeeded", bad)

@@ -166,6 +166,51 @@ func newCommand(ctx context.Context, s *session, args []string) error {
 	return s.print(out)
 }
 
+func recreateCommand(ctx context.Context, s *session, args []string) error {
+	s.flagSet()
+	rest, err := s.parse(args, 1, 1)
+	if err != nil {
+		return err
+	}
+	sp, _, err := s.spec()
+	if err != nil {
+		return err
+	}
+	secrets, err := s.secrets(sp)
+	if err != nil {
+		return err
+	}
+	c, _, p, err := s.load(ctx)
+	if err != nil {
+		return err
+	}
+	if err := c.need("domain", c.Domain, "names the public domain sandboxes are named under"); err != nil {
+		return err
+	}
+	id, err := resolveID(ctx, p, rest[0])
+	if errors.As(err, new(*provider.NotFoundError)) {
+		id, err = rest[0], nil
+	}
+	if err != nil {
+		return err
+	}
+	old, err := p.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	s.log.Info("Recreating a sandbox on its image", "id", old.ID, "state", old.State, "image", old.Image, "arch", old.Arch)
+	sb, err := provider.Recreate(ctx, p, *old, provider.LaunchOptions{Spec: sp, Secrets: secrets})
+	if err != nil {
+		if sb != nil {
+			s.log.Error("The new sandbox runs, but the old one was not terminated", "id", sb.ID, "old_id", old.ID)
+		}
+		return err
+	}
+	out := sandboxOf(*sb)
+	out.URLs = urls(sp, c.Domain, sb.ID)
+	return s.print(out)
+}
+
 func (s *session) secrets(sp *spec.Spec) (map[string]string, error) {
 	values := map[string]string{}
 	var missing []string

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	sdk "github.com/modal-labs/modal-client/go"
+	"github.com/theia-vision-inc/sbx/agent"
 	"github.com/theia-vision-inc/sbx/build"
 	"github.com/theia-vision-inc/sbx/provider"
 	"google.golang.org/grpc/codes"
@@ -27,7 +28,6 @@ const (
 	arch        = "amd64"
 	agentPort   = 19080
 	maxLifetime = 24 * time.Hour
-	tokenHeader = "X-Sbx-Agent-Token"
 	tagApp      = "sbx-app"
 	tagImage    = "sbx-image"
 	tagExpires  = "sbx-expires"
@@ -37,15 +37,15 @@ const (
 // bootScript writes the launch config arriving on stdin to the agent's launch file, then runs the image's agent command.
 const bootScript = `mkdir -p /run/sbx && (umask 077 && cat > /run/sbx/launch.json) && exec "$@"`
 
-// Config names the Modal App and image a modal provider uses; Repo and RegistrySecret are needed only to publish.
+// Config is the CLI config's [providers.modal] table; Repo and RegistrySecret are needed only to publish, and Agent defaults to provider.AgentCommand.
 type Config struct {
-	App            string
-	Domain         string
-	Agent          []string
-	Repo           string
-	RegistrySecret string
-	Egress         []string
-	MemoryMiB      int
+	App            string   `toml:"app"`
+	Domain         string   `toml:"domain"`
+	Agent          []string `toml:"agent"`
+	Repo           string   `toml:"repo"`
+	RegistrySecret string   `toml:"registry_secret"`
+	Egress         []string `toml:"egress"`
+	MemoryMiB      int      `toml:"memory_mib"`
 }
 
 type modalAPI interface {
@@ -78,8 +78,9 @@ func New(cfg Config) (*Provider, error) {
 		return nil, refuse("config", "", "needs the Modal App name sandboxes run under")
 	case cfg.Domain == "":
 		return nil, refuse("config", "", "needs the public domain sandboxes are named under")
-	case len(cfg.Agent) == 0:
-		return nil, refuse("config", "", "needs the image's command that starts the guest agent")
+	}
+	if len(cfg.Agent) == 0 {
+		cfg.Agent = provider.AgentCommand()
 	}
 	client, err := sdk.NewClient()
 	if err != nil {
@@ -261,7 +262,7 @@ func (p *Provider) awaitReady(ctx context.Context, id, agentToken string) error 
 	if err != nil {
 		return fail("launch", id, err)
 	}
-	agent, err := p.agent("launch", id, tunnels[agentPort], agentToken)
+	guest, err := p.agent("launch", id, tunnels[agentPort], agentToken)
 	if err != nil {
 		return err
 	}
@@ -274,7 +275,7 @@ func (p *Provider) awaitReady(ctx context.Context, id, agentToken string) error 
 		if code != nil {
 			return refuse("launch", id, "sandbox exited with code %d before ready", *code)
 		}
-		ready, err := agent.Ready(waiting)
+		ready, err := guest.Ready(waiting)
 		if ready {
 			return nil
 		}
@@ -417,14 +418,14 @@ func (p *Provider) live(ctx context.Context, op, id string) (map[int]*sdk.Tunnel
 	return tunnels, tags[tagToken], nil
 }
 
-func (p *Provider) agent(op, id string, tunnel *sdk.Tunnel, agentToken string) (*agentClient, error) {
+func (p *Provider) agent(op, id string, tunnel *sdk.Tunnel, agentToken string) (*agent.Client, error) {
 	if tunnel == nil {
 		return nil, refuse(op, id, "has no tunnel to the guest agent's port %d", agentPort)
 	}
-	return &agentClient{base: tunnel.URL(), header: http.Header{tokenHeader: {agentToken}}, client: p.client}, nil
+	return agent.NewClientWith(tunnel.URL(), http.Header{agent.TokenHeader: {agentToken}}, p.client), nil
 }
 
-func (p *Provider) liveAgent(ctx context.Context, op, id string) (*agentClient, error) {
+func (p *Provider) liveAgent(ctx context.Context, op, id string) (*agent.Client, error) {
 	tunnels, agentToken, err := p.live(ctx, op, id)
 	if err != nil {
 		return nil, err
@@ -434,11 +435,11 @@ func (p *Provider) liveAgent(ctx context.Context, op, id string) (*agentClient, 
 
 // Exec runs command in the sandbox through its guest agent and returns the exit code.
 func (p *Provider) Exec(ctx context.Context, id string, command []string, env map[string]string, stdout, stderr io.Writer) (int, error) {
-	agent, err := p.liveAgent(ctx, "exec", id)
+	guest, err := p.liveAgent(ctx, "exec", id)
 	if err != nil {
 		return 0, err
 	}
-	code, err := agent.Exec(ctx, command, env, stdout, stderr)
+	code, err := guest.Exec(ctx, command, env, stdout, stderr)
 	if err != nil {
 		return 0, fail("exec", id, err)
 	}
@@ -447,12 +448,24 @@ func (p *Provider) Exec(ctx context.Context, id string, command []string, env ma
 
 // Logs writes a service's log lines through the guest agent, following them while follow is set.
 func (p *Provider) Logs(ctx context.Context, id, service string, follow bool, w io.Writer) error {
-	agent, err := p.liveAgent(ctx, "logs", id)
+	guest, err := p.liveAgent(ctx, "logs", id)
 	if err != nil {
 		return err
 	}
-	if err := agent.Logs(ctx, service, follow, w); err != nil {
+	if err := guest.Logs(ctx, service, follow, w); err != nil {
 		return fail("logs", id, err)
+	}
+	return nil
+}
+
+// Deploy sends a gzip tar of project files to the guest agent through its encrypted tunnel, writing its progress lines to progress.
+func (p *Provider) Deploy(ctx context.Context, id, revision string, tarGz io.Reader, progress io.Writer) error {
+	guest, err := p.liveAgent(ctx, "deploy", id)
+	if err != nil {
+		return err
+	}
+	if err := guest.Deploy(ctx, revision, tarGz, progress); err != nil {
+		return fail("deploy", id, err)
 	}
 	return nil
 }

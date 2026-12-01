@@ -194,10 +194,11 @@ func (f *fakeModal) exit(id string, code int) {
 
 // fakeAgent serves the guest agent API behind Modal's TLS tunnel, checking the token a launch tagged its sandbox with.
 type fakeAgent struct {
-	fake  *fakeModal
-	ready atomic.Bool
-	mu    sync.Mutex
-	execs []map[string]any
+	fake    *fakeModal
+	ready   atomic.Bool
+	mu      sync.Mutex
+	execs   []map[string]any
+	deploys []string
 }
 
 func (a *fakeAgent) tokened(token string) bool {
@@ -230,6 +231,13 @@ func (a *fakeAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = enc.Encode(map[string]string{"stderr": "warn\n"})
 		_ = enc.Encode(map[string]string{"stdout": "world\n"})
 		_ = enc.Encode(map[string]int{"exit": 3})
+	case r.Method == http.MethodPost && r.URL.Path == "/deploy":
+		body, _ := io.ReadAll(r.Body)
+		a.mu.Lock()
+		a.deploys = append(a.deploys, r.Header.Get("X-Sbx-Revision")+" "+string(body))
+		a.mu.Unlock()
+		_ = enc.Encode(map[string]string{"progress": "Running the deploy command"})
+		_ = enc.Encode(map[string]string{"revision": r.Header.Get("X-Sbx-Revision")})
 	case r.Method == http.MethodGet && r.URL.Path == "/logs":
 		if r.URL.Query().Get("service") != "chrome" || r.URL.Query().Get("follow") != "false" {
 			w.WriteHeader(http.StatusNotFound)
@@ -423,6 +431,14 @@ func TestTheiaCasesThroughTheInterface(t *testing.T) {
 	}
 	if err := sbx.Logs(ctx, id, "nope", false, io.Discard); err == nil {
 		t.Errorf("Logs of an unknown service succeeded")
+	}
+
+	var progress bytes.Buffer
+	if err := sbx.Deploy(ctx, id, "abc123", strings.NewReader("tarball"), &progress); err != nil {
+		t.Fatalf("Deploy through the agent's encrypted tunnel: %v", err)
+	}
+	if fmt.Sprint(agent.deploys) != "[abc123 tarball]" || progress.String() != "Running the deploy command\n" {
+		t.Errorf("Deploy sent %q and wrote progress %q", agent.deploys, progress.String())
 	}
 
 	route, err := sbx.Route(ctx, id, 8883)
@@ -727,11 +743,16 @@ func TestPublishRefusesBeforeAnyModalCall(t *testing.T) {
 //----//
 
 func TestNewRefusesAnIncompleteConfig(t *testing.T) {
-	good := Config{App: "sbx-theia", Domain: "sbx.example.com", Agent: []string{"sbx-agent", "/srv/sbx.toml"}}
+	good := Config{App: "sbx-theia", Domain: "sbx.example.com"}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("MODAL_TOKEN_ID", "ak-test")
+	t.Setenv("MODAL_TOKEN_SECRET", "as-test")
+	if p, err := New(good); err != nil || fmt.Sprint(p.cfg.Agent) != "[/usr/local/bin/sbx-agent /sbx/sbx.toml]" {
+		t.Errorf("New without Agent = %v; want the image's own guest command", err)
+	}
 	for name, mutate := range map[string]func(*Config){
 		"app":    func(c *Config) { c.App = "" },
 		"domain": func(c *Config) { c.Domain = "" },
-		"agent":  func(c *Config) { c.Agent = nil },
 	} {
 		cfg := good
 		mutate(&cfg)

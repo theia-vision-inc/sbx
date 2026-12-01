@@ -26,6 +26,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/crane"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
+	"github.com/theia-vision-inc/sbx/agent"
 	"github.com/theia-vision-inc/sbx/build"
 	"github.com/theia-vision-inc/sbx/provider"
 )
@@ -40,17 +41,16 @@ const (
 	tagRepository = "sbx-repository"
 	tagKey        = "sbx-key"
 	tagToken      = "sbx-agent-token"
-	tokenHeader   = "X-Sbx-Agent-Token"
 	startScript   = `umask 077 && mkdir -p /run/sbx && printf '%s' "$SBX_LAUNCH" > /run/sbx/launch.json && unset SBX_LAUNCH && exec "$@"`
 )
 
-// Config names what a vercel provider uses; Repo is needed only to publish.
+// Config is the CLI config's [providers.vercel] table; Repo is needed only to publish, and Agent defaults to provider.AgentCommand.
 type Config struct {
-	Domain string
-	Repo   string
-	VCR    string
-	Agent  []string
-	VCPUs  int
+	Domain string   `toml:"domain"`
+	Repo   string   `toml:"repo"`
+	VCR    string   `toml:"vcr"`
+	Agent  []string `toml:"agent"`
+	VCPUs  int      `toml:"vcpus"`
 }
 
 // Provider is the vercel provider.
@@ -68,11 +68,11 @@ var _ provider.Provider = (*Provider)(nil)
 
 // New returns a provider for cfg, with the token, team id and project id read from VERCEL_TOKEN, VERCEL_TEAM_ID and VERCEL_PROJECT_ID.
 func New(cfg Config) (*Provider, error) {
-	switch {
-	case cfg.Domain == "":
+	if cfg.Domain == "" {
 		return nil, refuse("config", "", "needs the public domain sandboxes are named under")
-	case len(cfg.Agent) == 0:
-		return nil, refuse("config", "", "needs the guest command that starts sbx-agent")
+	}
+	if len(cfg.Agent) == 0 {
+		cfg.Agent = provider.AgentCommand()
 	}
 	if _, err := name.NewRepository(cfg.VCR, name.StrictValidation); err != nil {
 		return nil, refuse("config", "", "VCR %q must be a Vercel Container Registry repository such as vcr.vercel.com/<team>/<project>/<repository>: %v", cfg.VCR, err)
@@ -389,10 +389,11 @@ func (p *Provider) boot(ctx context.Context, op, id string, got *sandboxResponse
 	if err := p.call(ctx, http.MethodPost, "/v2/sandboxes/sessions/"+url.PathEscape(got.Session.ID)+"/cmd", nil, start, nil); err != nil {
 		return nil, fail(op, id, err)
 	}
-	agent, err := p.agent(op, id, got)
+	base, header, err := p.route(op, id, got)
 	if err != nil {
 		return nil, err
 	}
+	guest := agent.NewClient(base, header)
 	waiting, cancel := context.WithTimeout(ctx, p.ready)
 	defer cancel()
 	var last error
@@ -404,7 +405,7 @@ func (p *Provider) boot(ctx context.Context, op, id string, got *sandboxResponse
 		if current.Sandbox.Status != "running" {
 			return nil, refuse(op, id, "sandbox %s before ready: %s", state(current.Sandbox.Status), current.Session.StopReason)
 		}
-		ready, err := agent.Ready(waiting)
+		ready, err := guest.Ready(waiting)
 		if ready {
 			sandbox := toSandbox(current.Sandbox)
 			return &sandbox, nil
@@ -464,24 +465,33 @@ func (p *Provider) sandbox(ctx context.Context, op, id string) (*sandboxResponse
 	return &got, nil
 }
 
-func (p *Provider) reach(ctx context.Context, op, id string) (*agentClient, error) {
+// reach returns a running sandbox's public route to the agent and the headers every agent call carries.
+func (p *Provider) reach(ctx context.Context, op, id string) (string, http.Header, error) {
 	got, err := p.sandbox(ctx, op, id)
+	if err != nil {
+		return "", nil, err
+	}
+	if got.Sandbox.Status != "running" {
+		return "", nil, refuse(op, id, "sandbox is %s; resume it first", state(got.Sandbox.Status))
+	}
+	return p.route(op, id, got)
+}
+
+func (p *Provider) route(op, id string, got *sandboxResponse) (string, http.Header, error) {
+	for _, r := range got.Routes {
+		if r.Port == agentPort {
+			return strings.TrimSuffix(r.URL, "/"), http.Header{agent.TokenHeader: {got.Sandbox.Tags[tagToken]}}, nil
+		}
+	}
+	return "", nil, refuse(op, id, "sandbox exposes no route to the agent's port %d", agentPort)
+}
+
+func (p *Provider) liveAgent(ctx context.Context, op, id string) (*agent.Client, error) {
+	base, header, err := p.reach(ctx, op, id)
 	if err != nil {
 		return nil, err
 	}
-	if got.Sandbox.Status != "running" {
-		return nil, refuse(op, id, "sandbox is %s; resume it first", state(got.Sandbox.Status))
-	}
-	return p.agent(op, id, got)
-}
-
-func (p *Provider) agent(op, id string, got *sandboxResponse) (*agentClient, error) {
-	for _, r := range got.Routes {
-		if r.Port == agentPort {
-			return &agentClient{base: strings.TrimSuffix(r.URL, "/"), header: http.Header{tokenHeader: {got.Sandbox.Tags[tagToken]}}}, nil
-		}
-	}
-	return nil, refuse(op, id, "sandbox exposes no route to the agent's port %d", agentPort)
+	return agent.NewClient(base, header), nil
 }
 
 // Get returns the sandbox while Vercel keeps it, a suspended one included.
@@ -568,11 +578,11 @@ func (p *Provider) Terminate(ctx context.Context, id string) error {
 
 // Exec runs command in the sandbox through its guest agent and returns the exit code.
 func (p *Provider) Exec(ctx context.Context, id string, command []string, env map[string]string, stdout, stderr io.Writer) (int, error) {
-	agent, err := p.reach(ctx, "exec", id)
+	guest, err := p.liveAgent(ctx, "exec", id)
 	if err != nil {
 		return 0, err
 	}
-	code, err := agent.Exec(ctx, command, env, stdout, stderr)
+	code, err := guest.Exec(ctx, command, env, stdout, stderr)
 	if err != nil {
 		return 0, fail("exec", id, err)
 	}
@@ -581,22 +591,34 @@ func (p *Provider) Exec(ctx context.Context, id string, command []string, env ma
 
 // Logs writes a service's log lines through the guest agent, following them while follow is set.
 func (p *Provider) Logs(ctx context.Context, id, service string, follow bool, w io.Writer) error {
-	agent, err := p.reach(ctx, "logs", id)
+	guest, err := p.liveAgent(ctx, "logs", id)
 	if err != nil {
 		return err
 	}
-	if err := agent.Logs(ctx, service, follow, w); err != nil {
+	if err := guest.Logs(ctx, service, follow, w); err != nil {
 		return fail("logs", id, err)
+	}
+	return nil
+}
+
+// Deploy sends a gzip tar of project files to the guest agent as revision, writing its progress lines to progress.
+func (p *Provider) Deploy(ctx context.Context, id, revision string, tarGz io.Reader, progress io.Writer) error {
+	guest, err := p.liveAgent(ctx, "deploy", id)
+	if err != nil {
+		return err
+	}
+	if err := guest.Deploy(ctx, revision, tarGz, progress); err != nil {
+		return fail("deploy", id, err)
 	}
 	return nil
 }
 
 // Route reaches a guest port through the sandbox's public route to the guest agent's TCP-over-WebSocket bridge.
 func (p *Provider) Route(ctx context.Context, id string, guestPort int) (provider.Route, error) {
-	agent, err := p.reach(ctx, "route", id)
+	base, header, err := p.reach(ctx, "route", id)
 	if err != nil {
 		return provider.Route{}, err
 	}
-	endpoint := "ws" + strings.TrimPrefix(agent.base, "http") + "/tcp/" + strconv.Itoa(guestPort)
-	return provider.Route{Endpoint: endpoint, Header: agent.header}, nil
+	endpoint := "ws" + strings.TrimPrefix(base, "http") + "/tcp/" + strconv.Itoa(guestPort)
+	return provider.Route{Endpoint: endpoint, Header: header}, nil
 }

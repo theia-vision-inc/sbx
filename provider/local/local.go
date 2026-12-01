@@ -27,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/theia-vision-inc/sbx/agent"
 	"github.com/theia-vision-inc/sbx/build"
 	"github.com/theia-vision-inc/sbx/provider"
 )
@@ -34,21 +35,20 @@ import (
 const (
 	providerName = "local"
 	agentPort    = 19080
-	tokenHeader  = "X-Sbx-Agent-Token"
 	stateStopped = "stopped"
 	tailBytes    = 2048
 )
 
 var sandboxID = regexp.MustCompile(`^[0-9a-f]{12}$`)
 
-// Config is where a local provider keeps its goldens and sandboxes and how large each VM is.
+// Config is the CLI config's [providers.local] table: where the provider keeps its goldens and sandboxes and how large each VM is.
 type Config struct {
-	Dir       string
-	Domain    string
-	Repo      string
-	MemoryMiB int
-	CPUs      int
-	DiskGiB   int
+	Dir       string `toml:"dir"`
+	Domain    string `toml:"domain"`
+	Repo      string `toml:"repo"`
+	MemoryMiB int    `toml:"memory_mib"`
+	CPUs      int    `toml:"cpus"`
+	DiskGiB   int    `toml:"disk_gib"`
 }
 
 // command runs one host tool, args[0] being the program, writing its output to out.
@@ -259,10 +259,10 @@ func (p *Provider) start(ctx context.Context, id string, args []string) error {
 func (p *Provider) awaitReady(ctx context.Context, id string, rec record, launch provider.LaunchConfig) error {
 	waiting, cancel := context.WithTimeout(ctx, p.ready)
 	defer cancel()
-	agent := p.agent(rec)
+	guest := p.agent(rec)
 	var last error
 	for {
-		ready, err := agent.Ready(waiting)
+		ready, err := guest.Ready(waiting)
 		if ready {
 			return nil
 		}
@@ -480,8 +480,8 @@ func (p *Provider) Terminate(ctx context.Context, id string) error {
 	return nil
 }
 
-func (p *Provider) agent(rec record) *agentClient {
-	return &agentClient{base: "http://127.0.0.1:" + strconv.Itoa(rec.Forward), header: http.Header{tokenHeader: {rec.Token}}}
+func (p *Provider) agent(rec record) *agent.Client {
+	return agent.NewClient("http://127.0.0.1:"+strconv.Itoa(rec.Forward), http.Header{agent.TokenHeader: {rec.Token}})
 }
 
 // Exec runs command in the sandbox through its guest agent and returns the exit code.
@@ -509,6 +509,18 @@ func (p *Provider) Logs(ctx context.Context, id, service string, follow bool, w 
 	return nil
 }
 
+// Deploy sends a gzip tar of project files to the guest agent as revision, writing its progress lines to progress.
+func (p *Provider) Deploy(ctx context.Context, id, revision string, tarGz io.Reader, progress io.Writer) error {
+	rec, err := p.record("deploy", id)
+	if err != nil {
+		return err
+	}
+	if err := p.agent(rec).Deploy(ctx, revision, tarGz, progress); err != nil {
+		return fail("deploy", id, err)
+	}
+	return nil
+}
+
 // Route reaches a guest port through the loopback forward to the guest agent's TCP-over-WebSocket bridge.
 func (p *Provider) Route(_ context.Context, id string, guestPort int) (provider.Route, error) {
 	rec, err := p.record("route", id)
@@ -517,6 +529,6 @@ func (p *Provider) Route(_ context.Context, id string, guestPort int) (provider.
 	}
 	return provider.Route{
 		Endpoint: fmt.Sprintf("ws://127.0.0.1:%d/tcp/%d", rec.Forward, guestPort),
-		Header:   http.Header{tokenHeader: {rec.Token}},
+		Header:   http.Header{agent.TokenHeader: {rec.Token}},
 	}, nil
 }

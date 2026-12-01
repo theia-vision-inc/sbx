@@ -1,17 +1,17 @@
 # sbx
 
-The `sbx` command: build a project's sandbox image, publish it under a pin, and launch, list, reach, exec into, deploy to and remove sandboxes on any provider. Every command prints its result as one line of JSON on stdout, which is the interface for agents and CI, and logs to stderr; `exec` passes the guest command's own output through instead. Why the CLI works this way is in [ADR 0010](../../docs/decisions/0010-cli.md).
+The `sbx` command: build a project's sandbox image, publish it under a pin, and launch, list, reach, exec into, deploy to, recreate and remove sandboxes on any provider. Every command prints its result as one line of JSON on stdout, which is the interface for agents and CI, and logs to stderr; `exec` passes the guest command's own output through instead. Why the CLI works this way is in [ADR 0010](../../docs/decisions/0010-cli.md).
 
 | File | What it does |
 | :--- | :--- |
 | `main.go` | `main`, `run` and the command table; the common flags, the config file's path, and loading the spec and the provider; usage errors exit 2, failures print `sbx: <error>` and exit 1, and `exec` exits with the guest command's code. |
 | `config.go` | The config file: strict TOML decoding that names each unknown or mistyped field with its line, each `[providers.<name>]` table decoded strictly into that provider's own `Config`, and the shared `domain` and `build.repo` filled in, refused in a provider table in any letter case. |
-| `providers.go` | The provider registry, the one place a provider is named: one line maps a name to its constructor. |
-| `commands.go` | `build`, `publish`, `new`, `ls`, `url`, `exec` and `rm`, the JSON they print, secrets from the environment, public URLs and ids by unique prefix. |
-| `deploy.go` | `deploy`: the project directory of the last commit as a gzip tar through `git archive`, carried to the guest agent by an `agent` client that dials the provider's route to port 19080 itself, with no local listener. |
+| `providers.go` | The provider registry, the one place a provider is named: one line maps each of `lambda-microvm`, `vercel`, `modal` and `local` to its constructor, through `noContext` for a `New` that takes no context. |
+| `commands.go` | `build`, `publish`, `new`, `ls`, `url`, `exec`, `recreate` and `rm`, the JSON they print, secrets from the environment, public URLs and ids by unique prefix. |
+| `deploy.go` | `deploy`: the project directory of the last commit as a gzip tar through `git archive`, handed to the provider's `Deploy`, which carries it to the guest agent with the provider's own credentials. |
 | `ingress.go` | `ingress`: serves the shared ingress for the project's ports with the configured certificate, resolving each public name through the chosen provider, then every other configured provider, until it is idle. |
-| `fake_test.go` | A provider kept in a JSON file, registered as `fake` and `fake-other`, whose capabilities come from its config table. |
-| `main_test.go` | Every command end to end through `run` against the fake provider under two sets of capabilities, an in-process registry, a fake build CLI, a file pin store and the real guest agent; setup from one config file; config path precedence; ids by prefix; missing pins, secrets, commits and architectures; a deploy over a dead route; config errors; usage; the ingress over two providers, its `tls` passthrough, and a taken passthrough port. |
+| `fake_test.go` | A provider kept in a JSON file, registered as `fake` and `fake-other`, whose capabilities, guest agent and agent token come from its config table, and whose `ls` leaves out terminated sandboxes that `Get` still reports. |
+| `main_test.go` | Every command end to end through `run` against the fake provider under two sets of capabilities, an in-process registry, a fake build CLI, a file pin store and the real guest agent, with and without an agent token; recreate of an expired sandbox and of one that will not terminate; every registered provider decoded from its own table; setup from one config file; config path precedence; ids by prefix; missing pins, secrets, commits and architectures; a deploy to an agent that is down; config errors; usage; the ingress over two providers, its `tls` passthrough, and a taken passthrough port. |
 
 ## Setup
 
@@ -44,7 +44,7 @@ base_image_version = ""
 memory_mib = 8192
 ```
 
-Each `[providers.<name>]` table is that provider's settings: for `lambda-microvm`, the fields of its `Config` in [provider/lambdamicrovm/](../../provider/lambdamicrovm/README.md). `domain` and `build.repo` are set once at the top and handed to the provider; a provider table that sets them (in any letter case), an unknown key or a table for a provider sbx doesn't know is refused, naming the field. The project spec is `./sbx.toml` or `--spec`, and its directory is the project.
+Each `[providers.<name>]` table is that provider's settings, the `toml` fields of its `Config`: [lambda-microvm](../../provider/lambdamicrovm/README.md), [vercel](../../provider/vercel/README.md) (`vcr`, `agent`, `vcpus`), [modal](../../provider/modal/README.md) (`app`, `agent`, `registry_secret`, `egress`, `memory_mib`) and [local](../../provider/local/README.md) (`dir`, `memory_mib`, `cpus`, `disk_gib`). `agent`, the in-guest command that starts the guest agent, defaults to `["/usr/local/bin/sbx-agent", "/sbx/sbx.toml"]`, the image's own entrypoint. `domain` and `build.repo` are set once at the top and handed to the provider; a provider table that sets them (in any letter case), an unknown key or a table for a provider sbx doesn't know is refused, naming the field. The project spec is `./sbx.toml` or `--spec`, and its directory is the project.
 
 ## Commands
 
@@ -59,6 +59,7 @@ Every command takes `--config`, `--spec` and `--provider` before its arguments. 
 | `sbx url <id>` | The public URLs of the spec's ports. | `{"id": "<id>", "urls": {"web": "https://web-<id>.<domain>"}}` |
 | `sbx exec <id> -- <command>...` | Runs the command in the sandbox and exits with its exit code. | the command's own stdout |
 | `sbx deploy <id>` | Sends the project directory as of the last commit (`git archive HEAD`; uncommitted changes are not sent) to the guest agent, which runs the deploy hook and waits for ready; progress goes to stderr. | `{"id": "<id>", "revision": "<commit>"}` |
+| `sbx recreate <id>` | Reads the spec's secrets as `new` does, launches a sandbox on the image key and architecture of sandbox `<id>`, returning once it is ready, then terminates `<id>`; an id that matches no live sandbox, such as one past its provider's lifetime, is taken as an exact id the provider still reports. If `<id>` cannot be terminated, it fails and logs the new sandbox's id. | as `new`, for the new sandbox |
 | `sbx rm <id>` | Terminates the sandbox; removing one that is already gone succeeds. | `{"id": "<id>"}` |
 | `sbx ingress` | Serves the shared ingress for the spec's ports: the HTTPS front on `ingress.listen` and each `tls` port's public port, routing `<port>-<id>.<domain>` to the route for that guest port from the first provider that has sandbox `<id>`: the chosen provider, then each other provider with a `[providers.<name>]` table, until no connection has been open for `ingress.idle`. | nothing |
 

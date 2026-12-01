@@ -5,12 +5,8 @@ import (
 	"compress/gzip"
 	"context"
 	"fmt"
-	"net"
 	"os/exec"
 	"strings"
-
-	"github.com/theia-vision-inc/sbx/agent"
-	"github.com/theia-vision-inc/sbx/ingress"
 )
 
 func deployCommand(ctx context.Context, s *session, args []string) error {
@@ -35,13 +31,8 @@ func deployCommand(ctx context.Context, s *session, args []string) error {
 	if err != nil {
 		return err
 	}
-	route, err := p.Route(ctx, id, agent.Port)
-	if err != nil {
-		return err
-	}
-	dial := func(ctx context.Context) (net.Conn, error) { return ingress.Dial(ctx, ingress.Route(route)) }
 	s.log.Info("Deploying the last commit", "id", id, "revision", revision, "bytes", archive.Len())
-	if err := agent.NewDialClient(nil, dial).Deploy(ctx, revision, archive, s.sys.stderr); err != nil {
+	if err := p.Deploy(ctx, id, revision, archive, s.sys.stderr); err != nil {
 		return err
 	}
 	return s.print(struct {

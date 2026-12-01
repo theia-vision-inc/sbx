@@ -54,6 +54,9 @@ type fakeAWS struct {
 	creates     []*lambdamicrovms.CreateMicrovmImageInput
 	updates     []*lambdamicrovms.UpdateMicrovmImageInput
 	puts        map[string][]byte
+	pending     int
+	pendingLeft map[string]int
+	pendingAuth bool
 }
 
 func newFake(endpoint string) *fakeAWS {
@@ -63,6 +66,7 @@ func newFake(endpoint string) *fakeAWS {
 		imageExists: true,
 		versions:    []types.MicrovmImageVersionSummary{version("1", key, types.MicrovmImageVersionStateSuccessful)},
 		puts:        map[string][]byte{},
+		pendingLeft: map[string]int{},
 	}
 }
 
@@ -104,6 +108,10 @@ func (f *fakeAWS) RunMicrovm(_ context.Context, in *lambdamicrovms.RunMicrovmInp
 		StartedAt:                aws.Time(started),
 		MaximumDurationInSeconds: in.MaximumDurationInSeconds,
 	}
+	if f.pending > 0 {
+		vm.State = types.MicrovmStatePending
+		f.pendingLeft[id] = f.pending
+	}
 	if f.onRun != nil {
 		f.onRun(len(f.runs), vm)
 	}
@@ -116,11 +124,17 @@ func (f *fakeAWS) GetMicrovm(_ context.Context, in *lambdamicrovms.GetMicrovmInp
 	f.record("GetMicrovm")
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	vm, ok := f.vms[aws.ToString(in.MicrovmIdentifier)]
+	id := aws.ToString(in.MicrovmIdentifier)
+	vm, ok := f.vms[id]
 	if !ok {
 		return nil, notFound()
 	}
 	out := *vm
+	if left, ok := f.pendingLeft[id]; ok && vm.State == types.MicrovmStatePending {
+		if f.pendingLeft[id] = left - 1; left == 1 {
+			vm.State = types.MicrovmStateRunning
+		}
+	}
 	return &out, nil
 }
 
@@ -185,6 +199,13 @@ func (f *fakeAWS) ResumeMicrovm(_ context.Context, in *lambdamicrovms.ResumeMicr
 
 func (f *fakeAWS) CreateMicrovmAuthToken(_ context.Context, in *lambdamicrovms.CreateMicrovmAuthTokenInput, _ ...func(*lambdamicrovms.Options)) (*lambdamicrovms.CreateMicrovmAuthTokenOutput, error) {
 	f.record("CreateMicrovmAuthToken")
+	f.mu.Lock()
+	vm, ok := f.vms[aws.ToString(in.MicrovmIdentifier)]
+	refused := ok && vm.State == types.MicrovmStatePending && !f.pendingAuth
+	f.mu.Unlock()
+	if refused {
+		return nil, &types.ConflictException{Message: aws.String("The MicroVM is not running.")}
+	}
 	port := in.AllowedPorts[0].(*types.PortSpecificationMemberPort).Value
 	token := fmt.Sprintf("token-%s-%d", aws.ToString(in.MicrovmIdentifier), port)
 	return &lambdamicrovms.CreateMicrovmAuthTokenOutput{AuthToken: map[string]string{"X-aws-proxy-auth": token}}, nil
@@ -273,9 +294,10 @@ func (f *fakeAWS) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(
 
 // fakeAgent serves the guest agent API behind AWS's ingress headers.
 type fakeAgent struct {
-	ready atomic.Bool
-	mu    sync.Mutex
-	execs []map[string]any
+	ready   atomic.Bool
+	mu      sync.Mutex
+	execs   []map[string]any
+	deploys []string
 }
 
 func (a *fakeAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -297,6 +319,13 @@ func (a *fakeAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = enc.Encode(map[string]string{"stderr": "warn\n"})
 		_ = enc.Encode(map[string]string{"stdout": "world\n"})
 		_ = enc.Encode(map[string]int{"exit": 3})
+	case r.Method == http.MethodPost && r.URL.Path == "/deploy":
+		body, _ := io.ReadAll(r.Body)
+		a.mu.Lock()
+		a.deploys = append(a.deploys, r.Header.Get("X-Sbx-Revision")+" "+string(body))
+		a.mu.Unlock()
+		_ = enc.Encode(map[string]string{"progress": "Running the deploy command"})
+		_ = enc.Encode(map[string]string{"revision": r.Header.Get("X-Sbx-Revision")})
 	case r.Method == http.MethodGet && r.URL.Path == "/logs":
 		if r.URL.Query().Get("service") != "chrome" || r.URL.Query().Get("follow") != "false" {
 			w.WriteHeader(http.StatusNotFound)
@@ -481,6 +510,17 @@ func TestTheiaCloudCasesThroughTheInterface(t *testing.T) {
 	}
 	if err := sbx.Logs(ctx, id, "nope", false, io.Discard); err == nil {
 		t.Errorf("Logs of an unknown service succeeded")
+	}
+
+	var progress bytes.Buffer
+	if err := sbx.Deploy(ctx, id, "abc123", strings.NewReader("tarball"), &progress); err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	if fmt.Sprint(agent.deploys) != "[abc123 tarball]" || progress.String() != "Running the deploy command\n" {
+		t.Errorf("Deploy sent %q and wrote progress %q", agent.deploys, progress.String())
+	}
+	if err := sbx.Deploy(ctx, "microvm-99999999-0000-4000-8000-000000000000", "abc123", strings.NewReader("tarball"), io.Discard); !errors.As(err, new(*provider.NotFoundError)) {
+		t.Errorf("Deploy to a missing sandbox = %v, want not found", err)
 	}
 
 	route, err := sbx.Route(ctx, id, 4443)
@@ -690,6 +730,36 @@ func TestLaunchTerminatesAMicroVMThatNeverGetsReady(t *testing.T) {
 	_, err = p.Launch(ctx, theiaOptions(t))
 	if !errors.Is(err, context.Canceled) || len(fake.terminated) != 1 {
 		t.Fatalf("cancelled Launch = %v, terminated %v; want context.Canceled and the MicroVM terminated", err, fake.terminated)
+	}
+}
+
+func TestLaunchWaitsForRunningAsWellAsTheAgentsReady(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		pendingAuth bool
+	}{
+		{name: "a restored snapshot's agent answers ready while PENDING", pendingAuth: true},
+		{name: "AWS refuses ingress tokens while PENDING"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, fake, _ := harness(t)
+			fake.pending, fake.pendingAuth = 3, tc.pendingAuth
+			got, err := p.Launch(context.Background(), theiaOptions(t))
+			if err != nil || got.State != provider.StateRunning || len(fake.terminated) != 0 {
+				t.Fatalf("Launch = %+v, %v, terminated %v; want the sandbox once RUNNING, nothing terminated", got, err, fake.terminated)
+			}
+			if gets := strings.Count(strings.Join(fake.calls, " "), "GetMicrovm"); gets < 4 {
+				t.Errorf("GetMicrovm called %d times, want the wait to outlast the 3 PENDING reads", gets)
+			}
+		})
+	}
+
+	p, fake, _ := harness(t)
+	fake.pending = 1 << 30
+	p.ready = 50 * time.Millisecond
+	_, err := p.Launch(context.Background(), theiaOptions(t))
+	if !strings.Contains(fmt.Sprint(err), "The MicroVM is not running.") || len(fake.terminated) != 1 {
+		t.Fatalf("Launch of a MicroVM stuck in PENDING = %v, terminated %v; want the token refusal named and the MicroVM terminated", err, fake.terminated)
 	}
 }
 

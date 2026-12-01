@@ -26,6 +26,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambdamicrovms/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
+	"github.com/theia-vision-inc/sbx/agent"
 	"github.com/theia-vision-inc/sbx/build"
 	"github.com/theia-vision-inc/sbx/provider"
 )
@@ -384,7 +385,7 @@ func (p *Provider) Launch(ctx context.Context, opts provider.LaunchOptions) (*pr
 func (p *Provider) awaitReady(ctx context.Context, id string, key build.ImageKey) (*provider.Sandbox, string, error) {
 	waiting, cancel := context.WithTimeout(ctx, p.ready)
 	defer cancel()
-	var agent *agentClient
+	var guest *agent.Client
 	var last error
 	for {
 		vm, err := p.vms.GetMicrovm(waiting, &lambdamicrovms.GetMicrovmInput{MicrovmIdentifier: aws.String(id)})
@@ -395,18 +396,22 @@ func (p *Provider) awaitReady(ctx context.Context, id string, key build.ImageKey
 			reason := aws.ToString(vm.StateReason)
 			return nil, reason, refuse("launch", id, "MicroVM %s before ready: %s", strings.ToLower(string(vm.State)), reason)
 		}
-		if agent == nil {
-			if agent, err = p.agent(waiting, "launch", id, aws.ToString(vm.Endpoint)); err != nil {
+		if guest == nil {
+			guest, err = p.agent(waiting, "launch", id, aws.ToString(vm.Endpoint))
+			if err != nil && vm.State != types.MicrovmStatePending {
 				return nil, "", p.abandon(ctx, id, err)
 			}
-		}
-		ready, err := agent.Ready(waiting)
-		if ready {
-			sandbox := p.sandbox(id, string(vm.State), key, vm.StartedAt, vm.MaximumDurationInSeconds)
-			return &sandbox, "", nil
-		}
-		if err != nil {
 			last = err
+		}
+		if guest != nil && vm.State == types.MicrovmStateRunning {
+			ready, err := guest.Ready(waiting)
+			if ready {
+				sandbox := p.sandbox(id, string(vm.State), key, vm.StartedAt, vm.MaximumDurationInSeconds)
+				return &sandbox, "", nil
+			}
+			if err != nil {
+				last = err
+			}
 		}
 		if err := sleep(waiting, p.poll); err != nil {
 			e := &provider.Error{Provider: name, Op: "launch", ID: id, Message: fmt.Sprintf("not ready within %s (last agent error: %v)", p.ready, last), Err: err}
@@ -561,25 +566,29 @@ func (p *Provider) ingress(ctx context.Context, op, id, endpoint string) (*url.U
 	return u, header, nil
 }
 
-func (p *Provider) agent(ctx context.Context, op, id, endpoint string) (*agentClient, error) {
+func (p *Provider) agent(ctx context.Context, op, id, endpoint string) (*agent.Client, error) {
 	u, header, err := p.ingress(ctx, op, id, endpoint)
 	if err != nil {
 		return nil, err
 	}
-	return &agentClient{base: u.String(), header: header}, nil
+	return agent.NewClient(u.String(), header), nil
+}
+
+func (p *Provider) liveAgent(ctx context.Context, op, id string) (*agent.Client, error) {
+	vm, err := p.live(ctx, op, id)
+	if err != nil {
+		return nil, err
+	}
+	return p.agent(ctx, op, id, aws.ToString(vm.Endpoint))
 }
 
 // Exec runs command in the sandbox through its guest agent and returns the exit code.
 func (p *Provider) Exec(ctx context.Context, id string, command []string, env map[string]string, stdout, stderr io.Writer) (int, error) {
-	vm, err := p.live(ctx, "exec", id)
+	guest, err := p.liveAgent(ctx, "exec", id)
 	if err != nil {
 		return 0, err
 	}
-	agent, err := p.agent(ctx, "exec", id, aws.ToString(vm.Endpoint))
-	if err != nil {
-		return 0, err
-	}
-	code, err := agent.Exec(ctx, command, env, stdout, stderr)
+	code, err := guest.Exec(ctx, command, env, stdout, stderr)
 	if err != nil {
 		return 0, fail("exec", id, err)
 	}
@@ -588,16 +597,24 @@ func (p *Provider) Exec(ctx context.Context, id string, command []string, env ma
 
 // Logs writes a service's log lines through the guest agent, following them while follow is set.
 func (p *Provider) Logs(ctx context.Context, id, service string, follow bool, w io.Writer) error {
-	vm, err := p.live(ctx, "logs", id)
+	guest, err := p.liveAgent(ctx, "logs", id)
 	if err != nil {
 		return err
 	}
-	agent, err := p.agent(ctx, "logs", id, aws.ToString(vm.Endpoint))
-	if err != nil {
-		return err
-	}
-	if err := agent.Logs(ctx, service, follow, w); err != nil {
+	if err := guest.Logs(ctx, service, follow, w); err != nil {
 		return fail("logs", id, err)
+	}
+	return nil
+}
+
+// Deploy sends a gzip tar of project files to the guest agent as revision, writing its progress lines to progress.
+func (p *Provider) Deploy(ctx context.Context, id, revision string, tarGz io.Reader, progress io.Writer) error {
+	guest, err := p.liveAgent(ctx, "deploy", id)
+	if err != nil {
+		return err
+	}
+	if err := guest.Deploy(ctx, revision, tarGz, progress); err != nil {
+		return fail("deploy", id, err)
 	}
 	return nil
 }
