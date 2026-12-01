@@ -17,7 +17,7 @@ The `vercel` provider: each sandbox is a named, persistent Vercel Sandbox, a Fir
 | A plan that fits the stack | launch | Hobby caps a session at 45 minutes, 4 vCPUs and 10 concurrent sandboxes; Pro at 24 hours, 8 vCPUs and 10,000. |
 | A DNS zone | the ingress | `Domain`; `*.<domain>` points at the shared ingress. |
 
-`New` reads `VERCEL_TOKEN`, `VERCEL_TEAM_ID` and `VERCEL_PROJECT_ID` from the environment. `Repo` is the builder's image repository, needed only to publish, and `VCPUs` sets the sandbox's vCPUs (2 GB of memory each), Vercel's default of 2 when zero. `Agent` is the guest command that starts `sbx-agent` with the image's `sbx.toml`, `provider.AgentCommand` (`["/usr/local/bin/sbx-agent", "/sbx/sbx.toml"]`, the image's own `ENTRYPOINT`) when unset, because Vercel runs no image `ENTRYPOINT` or `CMD`.
+`New` reads `VERCEL_TOKEN`, `VERCEL_TEAM_ID` and `VERCEL_PROJECT_ID` from the environment. `Repo` is the builder's image repository, needed only to publish, and `VCPUs` sets the sandbox's vCPUs (2 GB of memory each), Vercel's default of 2 when zero. `Agent` is the guest command that starts `sbx-agent` with the image's `sbx.toml`, `provider.AgentCommand`, the image's own `ENTRYPOINT`, when unset, because Vercel runs no image `ENTRYPOINT` or `CMD`.
 
 ## What the guest needs
 

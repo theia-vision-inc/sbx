@@ -55,7 +55,6 @@ type fakeAWS struct {
 	updates     []*lambdamicrovms.UpdateMicrovmImageInput
 	puts        map[string][]byte
 	pending     int
-	pendingLeft map[string]int
 	pendingAuth bool
 }
 
@@ -66,7 +65,6 @@ func newFake(endpoint string) *fakeAWS {
 		imageExists: true,
 		versions:    []types.MicrovmImageVersionSummary{version("1", key, types.MicrovmImageVersionStateSuccessful)},
 		puts:        map[string][]byte{},
-		pendingLeft: map[string]int{},
 	}
 }
 
@@ -110,7 +108,6 @@ func (f *fakeAWS) RunMicrovm(_ context.Context, in *lambdamicrovms.RunMicrovmInp
 	}
 	if f.pending > 0 {
 		vm.State = types.MicrovmStatePending
-		f.pendingLeft[id] = f.pending
 	}
 	if f.onRun != nil {
 		f.onRun(len(f.runs), vm)
@@ -124,14 +121,13 @@ func (f *fakeAWS) GetMicrovm(_ context.Context, in *lambdamicrovms.GetMicrovmInp
 	f.record("GetMicrovm")
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	id := aws.ToString(in.MicrovmIdentifier)
-	vm, ok := f.vms[id]
+	vm, ok := f.vms[aws.ToString(in.MicrovmIdentifier)]
 	if !ok {
 		return nil, notFound()
 	}
 	out := *vm
-	if left, ok := f.pendingLeft[id]; ok && vm.State == types.MicrovmStatePending {
-		if f.pendingLeft[id] = left - 1; left == 1 {
+	if vm.State == types.MicrovmStatePending && f.pending > 0 {
+		if f.pending--; f.pending == 0 {
 			vm.State = types.MicrovmStateRunning
 		}
 	}
