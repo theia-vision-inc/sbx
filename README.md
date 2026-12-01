@@ -29,6 +29,10 @@ guest = 8080
 
 A build is content-addressed: the spec's image inputs and build context hash to an image key, and each architecture's image is pushed to an OCI registry under that key. An unchanged key is a cache hit with nothing rebuilt, and a changed one reuses BuildKit's layer cache from the registry or S3. The details are in [build/README.md](build/README.md) and [ADR 0002](docs/decisions/0002-image-builder.md).
 
+## Pins
+
+CI publishes a build by moving a pin, a name such as `theia/main` that points at an image key, and `sbx new` reads the pin to launch the latest published image. Pins live in a directory, in AWS SSM Parameter Store, or as tags in an OCI repository, picked by one location string; the location syntax and name rule are in [pin/README.md](pin/README.md), and why in [ADR 0003](docs/decisions/0003-pin-store.md).
+
 ## Design defaults
 
 These are defaults, not requirements; each provider declares where it differs.

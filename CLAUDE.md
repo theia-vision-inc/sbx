@@ -10,6 +10,7 @@ sbx turns a project spec (`sbx.toml`) into a sandbox image and runs it on any su
 ## Layout
 - `spec/`: the project spec and its loader.
 - `build/`: the content-addressed image builder.
+- `pin/`: the pin store, named image keys that CI moves and `sbx new` reads.
 - `bin/verify`: the gate.
 - `docs/decisions/`: one ADR per topic.
 
