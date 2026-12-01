@@ -33,7 +33,6 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/theia-vision-inc/sbx/agent"
-	"github.com/theia-vision-inc/sbx/ingress"
 	"github.com/theia-vision-inc/sbx/spec"
 )
 
@@ -208,8 +207,8 @@ func gitCommit(t *testing.T, dir, message string) {
 	}
 }
 
-// startAgent serves the real guest agent for the project's spec over guestDir and returns its address.
-func startAgent(t *testing.T, specFile, guestDir string) string {
+// startAgent serves the real guest agent for the project's spec over guestDir, requiring token when it is set, and returns its address.
+func startAgent(t *testing.T, specFile, guestDir, token string) string {
 	t.Helper()
 	s, err := spec.Load(specFile)
 	if err != nil {
@@ -224,7 +223,7 @@ func startAgent(t *testing.T, specFile, guestDir string) string {
 	go func() {
 		done <- agent.Serve(ctx, l, agent.Config{
 			Spec:   s,
-			Launch: agent.Launch{Secrets: map[string]string{"API_KEY": "k"}},
+			Launch: agent.Launch{AgentToken: token, Secrets: map[string]string{"API_KEY": "k"}},
 			Dir:    guestDir,
 			Log:    slog.New(slog.DiscardHandler),
 		})
@@ -255,24 +254,18 @@ func TestEveryCommandWorksWithAnyProvider(t *testing.T) {
 		table    string
 		archs    []string
 		lifetime string
-		bridge   bool
+		token    string
 	}{
-		{name: "arm64 with a lifetime cap, no raw TCP, agent over a WebSocket bridge", table: "archs = [\"arm64\"]\nmax_lifetime = \"8h\"\n", archs: []string{"arm64"}, lifetime: "8h0m0s", bridge: true},
-		{name: "two architectures, raw TCP, no lifetime cap, agent by direct dial", table: "archs = [\"amd64\", \"arm64\"]\nraw_tcp = true\n", archs: []string{"amd64", "arm64"}},
+		{name: "arm64 with a lifetime cap, no raw TCP, a token-protected agent", table: "archs = [\"arm64\"]\nmax_lifetime = \"8h\"\n", archs: []string{"arm64"}, lifetime: "8h0m0s", token: "tok-123"},
+		{name: "two architectures, raw TCP, no lifetime cap, an agent with no token", table: "archs = [\"amd64\", \"arm64\"]\nraw_tcp = true\n", archs: []string{"amd64", "arm64"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			guest := t.TempDir()
 			guestSpec := filepath.Join(t.TempDir(), "sbx.toml")
 			writeFile(t, guestSpec, sbxToml)
-			agentAddr := startAgent(t, guestSpec, guest)
-			route := "tcp://" + agentAddr
-			if tc.bridge {
-				bridge := httptest.NewServer(ingress.Bridge(agentAddr, ""))
-				t.Cleanup(bridge.Close)
-				route = "ws://" + strings.TrimPrefix(bridge.URL, "http://") + "/"
-			}
-			w := newWorld(t, tc.table+fmt.Sprintf("route = %q\n", route))
+			agentAddr := startAgent(t, guestSpec, guest, tc.token)
+			w := newWorld(t, tc.table+fmt.Sprintf("agent = %q\nagent_token = %q\n", "http://"+agentAddr, tc.token))
 			gitCommit(t, w.project, "first")
 
 			built := decode[struct {
@@ -350,16 +343,64 @@ func TestEveryCommandWorksWithAnyProvider(t *testing.T) {
 				t.Errorf("guest deployed.txt = %q, %v; want the last commit's release.txt", body, err)
 			}
 
-			if got := decode[sandboxOut](t, w.ok("rm", prefix)); got.ID != created.ID {
+			recreated := decode[sandboxOut](t, w.ok("recreate", prefix))
+			wantURLs = map[string]string{
+				"web":  "https://web-" + recreated.ID + ".sbx.test",
+				"mqtt": "tls://mqtt-" + recreated.ID + ".sbx.test:8883",
+			}
+			if recreated.ID == "" || recreated.ID == created.ID || recreated.Image != built.Image || recreated.Arch != tc.archs[0] || recreated.State != "running" || fmt.Sprint(recreated.URLs) != fmt.Sprint(wantURLs) {
+				t.Fatalf("recreate = %+v; want a new running sandbox on %s for %s with its URLs", recreated, built.Image, tc.archs[0])
+			}
+			if listed := decode[[]sandboxOut](t, w.ok("ls")); len(listed) != 1 || listed[0].ID != recreated.ID {
+				t.Fatalf("ls after recreate = %+v; want only %s", listed, recreated.ID)
+			}
+
+			prefix = recreated.ID[:4]
+			if got := decode[sandboxOut](t, w.ok("rm", prefix)); got.ID != recreated.ID {
 				t.Errorf("rm = %+v", got)
 			}
-			if got := decode[sandboxOut](t, w.ok("rm", created.ID)); got.ID != created.ID {
+			if got := decode[sandboxOut](t, w.ok("rm", recreated.ID)); got.ID != recreated.ID {
 				t.Errorf("a second rm = %+v; want it idempotent", got)
 			}
 			if listed := decode[[]sandboxOut](t, w.ok("ls")); len(listed) != 0 {
 				t.Errorf("ls after rm = %+v", listed)
 			}
 		})
+	}
+}
+
+//----//
+// TESTS FOR recreateCommand (a sandbox past its lifetime, on its own image)
+//----//
+
+func TestRecreateRelaunchesAnExpiredSandboxOnItsImage(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\n")
+	writeFile(t, w.state, `{"published":["abc-arm64"],"sandboxes":[{"ID":"old111","State":"terminated","Image":"abc","Arch":"arm64"}]}`)
+	got := decode[sandboxOut](t, w.ok("recreate", "old111"))
+	if got.ID == "" || got.ID == "old111" || got.Image != "abc" || got.Arch != "arm64" {
+		t.Fatalf("recreate of an expired sandbox = %+v; want a new sandbox on image abc for arm64", got)
+	}
+	if stderr := w.fails("recreate", "zzz"); !strings.Contains(stderr, "no sandbox zzz") {
+		t.Errorf("recreate of an unknown id = %q; want not found", stderr)
+	}
+	w.env = map[string]string{}
+	if stderr := w.fails("recreate", got.ID); !strings.Contains(stderr, "API_KEY") {
+		t.Errorf("recreate without the spec's secrets = %q; want the missing name", stderr)
+	}
+}
+
+func TestRecreateNamesTheNewSandboxWhenTheOldOneOutlivesIt(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\nterminate_error = \"the host refused\"\n")
+	writeFile(t, w.state, `{"published":["abc-arm64"],"sandboxes":[{"ID":"old111","State":"running","Image":"abc","Arch":"arm64"}]}`)
+	stderr := w.fails("recreate", "old")
+	listed := decode[[]sandboxOut](t, w.ok("ls"))
+	if len(listed) != 2 || !strings.Contains(stderr, "the host refused") {
+		t.Fatalf("recreate whose terminate fails = %q with %+v listed; want the refusal and both sandboxes", stderr, listed)
+	}
+	for _, sb := range listed {
+		if sb.ID != "old111" && !strings.Contains(stderr, sb.ID) {
+			t.Errorf("recreate stderr %q does not name the new sandbox %s", stderr, sb.ID)
+		}
 	}
 }
 
@@ -548,6 +589,54 @@ func TestConfigErrorsNameTheField(t *testing.T) {
 	}
 }
 
+//----//
+// TESTS FOR providers (every provider in the registry, decoded from its own table)
+//----//
+
+func TestEveryProviderDecodesItsOwnTable(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, name := range []string{"VERCEL_TOKEN", "VERCEL_TEAM_ID", "VERCEL_PROJECT_ID", "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET"} {
+		t.Setenv(name, "test-"+name)
+	}
+	w := newWorld(t, "archs = [\"arm64\"]\n")
+	tables := fmt.Sprintf(`
+[providers.vercel]
+vcr = "vcr.vercel.com/acme/sandbox/demo"
+vcpus = 4
+
+[providers.modal]
+app = "sbx-demo"
+registry_secret = "sbx-registry"
+egress = ["api.github.com"]
+memory_mib = 8192
+
+[providers.local]
+dir = %q
+memory_mib = 2048
+cpus = 2
+disk_gib = 8
+`, t.TempDir())
+	writeFile(t, w.config, mustRead(t, w.config)+tables)
+	c, err := loadConfig(w.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"vercel": "*vercel.Provider", "modal": "*modal.Provider", "local": "*local.Provider"} {
+		p, err := providers[name](context.Background(), c, name)
+		if err != nil || fmt.Sprintf("%T", p) != want {
+			t.Errorf("provider %s = %T, %v; want a %s from its table", name, p, err, want)
+		}
+	}
+	if listed := decode[[]sandboxOut](t, w.ok("ls", "--provider", "local")); len(listed) != 0 {
+		t.Errorf("ls --provider local on an empty runtime directory = %+v", listed)
+	}
+
+	writeFile(t, w.config, mustRead(t, w.config)+"vrc = \"typo\"\n")
+	if stderr := w.fails("ls", "--provider", "local"); !strings.Contains(stderr, "providers.local.vrc") {
+		t.Errorf("an unknown field in a provider's table = %q; want it named", stderr)
+	}
+}
+
 func TestUsage(t *testing.T) {
 	w := newWorld(t, "archs = [\"arm64\"]\n")
 	for _, args := range [][]string{nil, {"frobnicate"}, {"exec", "--config", w.config, "abc"}, {"url"}} {
@@ -559,20 +648,20 @@ func TestUsage(t *testing.T) {
 }
 
 func TestDeployNeedsACommit(t *testing.T) {
-	w := newWorld(t, "archs = [\"arm64\"]\nroute = \"tcp://127.0.0.1:1\"\n")
+	w := newWorld(t, "archs = [\"arm64\"]\nagent = \"http://127.0.0.1:1\"\n")
 	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
 	if stderr := w.fails("deploy", "abc"); !strings.Contains(stderr, "git") {
 		t.Errorf("deploy outside a repository = %q; want git's refusal", stderr)
 	}
 }
 
-func TestDeployNamesTheRoutesFailure(t *testing.T) {
-	w := newWorld(t, "archs = [\"arm64\"]\nroute = \"tcp://127.0.0.1:1\"\n")
+func TestDeployNamesTheProvidersFailure(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\nagent = \"http://127.0.0.1:1\"\n")
 	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
 	gitCommit(t, w.project, "first")
 	stderr := w.fails("deploy", "abc")
 	if _, failure, _ := strings.Cut(stderr, "sbx: "); !strings.Contains(failure, "127.0.0.1:1") || !strings.Contains(failure, "connection refused") {
-		t.Errorf("deploy over a dead route = %q; want its failure to name the route's refusal", stderr)
+		t.Errorf("deploy to an agent that is down = %q; want its failure to name the refusal", stderr)
 	}
 }
 

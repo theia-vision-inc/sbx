@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"net/http"
 	"os"
 	"os/exec"
 	"slices"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/theia-vision-inc/sbx/agent"
 	"github.com/theia-vision-inc/sbx/build"
 	"github.com/theia-vision-inc/sbx/provider"
 )
@@ -26,18 +28,21 @@ func init() {
 	providers["fake-other"] = entry(newFake)
 }
 
-// fakeConfig is the [providers.fake] table: capabilities, where its state lives and the route every guest port gets.
+// fakeConfig is the [providers.fake] table: capabilities, where its state lives, the route every guest port gets and the guest agent every sandbox shares.
 type fakeConfig struct {
-	State       string   `toml:"state"`
-	Archs       []string `toml:"archs"`
-	MaxLifetime string   `toml:"max_lifetime"`
-	RawTCP      bool     `toml:"raw_tcp"`
-	Route       string   `toml:"route"`
-	Domain      string   `toml:"domain"`
-	Repo        string   `toml:"repo"`
+	State          string   `toml:"state"`
+	Archs          []string `toml:"archs"`
+	MaxLifetime    string   `toml:"max_lifetime"`
+	RawTCP         bool     `toml:"raw_tcp"`
+	Route          string   `toml:"route"`
+	Agent          string   `toml:"agent"`
+	AgentToken     string   `toml:"agent_token"`
+	TerminateError string   `toml:"terminate_error"`
+	Domain         string   `toml:"domain"`
+	Repo           string   `toml:"repo"`
 }
 
-// fake keeps its sandboxes in a JSON file, so state survives from one run of the CLI to the next, and runs exec on the host.
+// fake keeps its sandboxes in a JSON file, so state survives from one run of the CLI to the next, runs exec on the host and deploys to a real agent.
 type fake struct {
 	cfg  fakeConfig
 	caps provider.Capabilities
@@ -150,8 +155,9 @@ func (f *fake) Get(_ context.Context, id string) (*provider.Sandbox, error) {
 	return &s.Sandboxes[i], nil
 }
 
+// List leaves out terminated sandboxes, which Get still reports, as a provider does for an expired one.
 func (f *fake) List(context.Context) ([]provider.Sandbox, error) {
-	return append([]provider.Sandbox{}, f.load().Sandboxes...), nil
+	return slices.DeleteFunc(f.load().Sandboxes, func(b provider.Sandbox) bool { return b.State == provider.StateTerminated }), nil
 }
 
 func (f *fake) Suspend(_ context.Context, id string) error {
@@ -173,6 +179,9 @@ func (f *fake) Resume(_ context.Context, id string) error {
 }
 
 func (f *fake) Terminate(_ context.Context, id string) error {
+	if f.cfg.TerminateError != "" {
+		return &provider.Error{Provider: "fake", Op: "terminate", ID: id, Message: f.cfg.TerminateError}
+	}
 	s, i, err := f.find(id)
 	if err != nil {
 		return nil
@@ -203,6 +212,13 @@ func (f *fake) Exec(ctx context.Context, id string, command []string, env map[st
 func (f *fake) Logs(_ context.Context, id, _ string, _ bool, _ io.Writer) error {
 	_, _, err := f.find(id)
 	return err
+}
+
+func (f *fake) Deploy(ctx context.Context, id, revision string, tarGz io.Reader, progress io.Writer) error {
+	if _, _, err := f.find(id); err != nil {
+		return err
+	}
+	return agent.NewClient(f.cfg.Agent, http.Header{agent.TokenHeader: {f.cfg.AgentToken}}).Deploy(ctx, revision, tarGz, progress)
 }
 
 func (f *fake) Route(_ context.Context, id string, _ int) (provider.Route, error) {

@@ -19,14 +19,14 @@ Vercel ships SDKs for JavaScript (`@vercel/sandbox`) and Python, and no Go SDK. 
 - **The agent token is a sandbox tag.** The public route has no authentication of its own, so each sandbox gets a random agent token, written into the launch config and kept as the `sbx-agent-token` tag, which Exec, Logs and Route read back. Anyone who can read the tag through Vercel's API can already run commands in the sandbox as root through the same API, so the tag exposes nothing new. Tags also scope the provider: `sbx-repository` holds the VCR repository's name, and List filters on it, and `sbx-key` holds the image key, because Vercel reports the image only by digest.
 - **Suspend is a session stop; resume is a cold boot.** Suspend stops the session, which Vercel snapshots; Resume gets the sandbox with `resume=true`, which starts a new session from the snapshot, then starts the agent and waits for ready as launch does. Both leave a sandbox already in the target state as it is. A suspended sandbox whose snapshot has expired fails to resume with Vercel's code.
 - **The spec's `idle` is not applied.** Vercel has no idle detection, so a session runs until its timeout or a suspend.
-- **Exec, logs and routes go through the agent's public route.** The route for port 19080 is Vercel's `url` for it; a route for a guest port is `wss://<that host>/tcp/<port>` with `X-Sbx-Agent-Token`, which the agent bridges to the port. A suspended sandbox refuses all three until it is resumed.
+- **Exec, logs, deploy and routes go through the agent's public route.** The route for port 19080 is Vercel's `url` for it, which the `agent` package's client calls with `X-Sbx-Agent-Token`; a route for a guest port is `wss://<that host>/tcp/<port>` with `X-Sbx-Agent-Token`, which the agent bridges to the port. A suspended sandbox refuses all four until it is resumed.
 
 ## Consequences
 
 - Every start pays a cold boot of the whole stack; the 20-second start target applies only to memory-snapshot providers.
 - `tls` ports and HTTPS services reach the guest only through the shared ingress's bridges over the agent's route, so Vercel's per-port URLs are not used for services.
 - A sandbox costs one exposed port, leaving 14 of Vercel's 15 unused.
-- The image needs `/bin/sh`, `sbx-agent` and the agent command in `Config.Agent`; Vercel never runs its entrypoint.
+- The image needs `/bin/sh`, `sbx-agent` and the agent command in `Config.Agent`, `provider.AgentCommand` when unset; Vercel never runs its entrypoint.
 - Anyone with a token for the team can list, exec into and delete every sandbox in the project; there is no per-user ownership.
 - An `idle` policy is silently a no-op on this provider; the capabilities have no field that says so.
 - A suspended sandbox keeps its snapshot for at least a day, whatever shorter `suspended_ttl` the spec sets.

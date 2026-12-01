@@ -34,7 +34,7 @@ const (
 	HostingHosted  = "hosted"
 )
 
-// Provider runs sandboxes on one host.
+// Provider runs sandboxes on one host; Exec, Logs and Deploy reach the sandbox's guest agent.
 type Provider interface {
 	Capabilities() Capabilities
 	Publish(ctx context.Context, key build.ImageKey, arch string) error
@@ -46,8 +46,12 @@ type Provider interface {
 	Terminate(ctx context.Context, id string) error
 	Exec(ctx context.Context, id string, command []string, env map[string]string, stdout, stderr io.Writer) (int, error)
 	Logs(ctx context.Context, id, service string, follow bool, w io.Writer) error
+	Deploy(ctx context.Context, id, revision string, tarGz io.Reader, progress io.Writer) error
 	Route(ctx context.Context, id string, guestPort int) (Route, error)
 }
+
+// AgentCommand is the in-guest command that starts the guest agent, every image's ENTRYPOINT.
+func AgentCommand() []string { return []string{"/usr/local/bin/sbx-agent", "/sbx/sbx.toml"} }
 
 // Capabilities is what a provider can do, the only thing the CLI branches on.
 type Capabilities struct {

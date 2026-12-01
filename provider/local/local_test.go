@@ -55,6 +55,7 @@ type fakeVM struct {
 	wedged   atomic.Bool
 	ready    atomic.Int32
 	execs    []map[string]any
+	deploys  []string
 	closers  []io.Closer
 }
 
@@ -155,6 +156,13 @@ func (vm *fakeVM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = enc.Encode(map[string]string{"stderr": "warn\n"})
 		_ = enc.Encode(map[string]string{"stdout": "world\n"})
 		_ = enc.Encode(map[string]int{"exit": 3})
+	case r.Method == http.MethodPost && r.URL.Path == "/deploy":
+		body, _ := io.ReadAll(r.Body)
+		vm.mu.Lock()
+		vm.deploys = append(vm.deploys, r.Header.Get("X-Sbx-Revision")+" "+string(body))
+		vm.mu.Unlock()
+		_ = enc.Encode(map[string]string{"progress": "Running the deploy command"})
+		_ = enc.Encode(map[string]string{"revision": r.Header.Get("X-Sbx-Revision")})
 	case r.Method == http.MethodGet && r.URL.Path == "/logs" && r.URL.Query().Get("service") == "chrome":
 		_ = enc.Encode(map[string]string{"service": "chrome", "stream": "stdout", "line": "started"})
 		_ = enc.Encode(map[string]string{"service": "chrome", "stream": "stderr", "line": "devtools on 9222"})
@@ -902,10 +910,10 @@ func TestTerminateCleansUpAStoppedVM(t *testing.T) {
 }
 
 //----//
-// TESTS FOR Exec, Logs and Route (the guest agent through the loopback forward)
+// TESTS FOR Exec, Logs, Deploy and Route (the guest agent through the loopback forward)
 //----//
 
-func TestExecLogsAndRouteThroughTheAgent(t *testing.T) {
+func TestExecLogsDeployAndRouteThroughTheAgent(t *testing.T) {
 	p, fake := harness(t, mac)
 	s := launch(t, p)
 	ctx := context.Background()
@@ -929,6 +937,14 @@ func TestExecLogsAndRouteThroughTheAgent(t *testing.T) {
 		t.Errorf("unknown service error = %+v", got)
 	}
 
+	var progress bytes.Buffer
+	if err := p.Deploy(ctx, s.ID, "abc123", strings.NewReader("tarball"), &progress); err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	if fmt.Sprint(vm.deploys) != "[abc123 tarball]" || progress.String() != "Running the deploy command\n" {
+		t.Errorf("Deploy sent %q and wrote progress %q", vm.deploys, progress.String())
+	}
+
 	route, err := p.Route(ctx, s.ID, 8883)
 	if err != nil {
 		t.Fatalf("Route: %v", err)
@@ -944,6 +960,9 @@ func TestExecLogsAndRouteThroughTheAgent(t *testing.T) {
 	}
 	if _, err := p.Exec(ctx, "ffffffffffff", []string{"true"}, nil, io.Discard, io.Discard); !errors.As(err, &missing) {
 		t.Errorf("Exec of an unknown id = %v", err)
+	}
+	if err := p.Deploy(ctx, "ffffffffffff", "abc123", strings.NewReader("tarball"), io.Discard); !errors.As(err, &missing) {
+		t.Errorf("Deploy to an unknown id = %v", err)
 	}
 }
 
