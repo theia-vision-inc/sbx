@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // dockerError is a docker CLI command that failed to start or exited non-zero, with its last stderr line.
@@ -26,6 +27,36 @@ func (e *dockerError) Error() string {
 }
 
 func (e *dockerError) Unwrap() error { return e.err }
+
+// startDocker starts dockerd under the agent's supervision when no Docker daemon answers, then waits until one does.
+func (a *Agent) startDocker(ctx context.Context) {
+	err := docker(ctx, []string{"version"}, nil, io.Discard, io.Discard)
+	if err == nil || ctx.Err() != nil {
+		return
+	}
+	if _, lookErr := exec.LookPath("dockerd"); lookErr != nil {
+		a.cfg.Log.Error("No Docker daemon answers and the guest has no dockerd, so container services cannot start", "error", err)
+		return
+	}
+	a.cfg.Log.Info("No Docker daemon answers; starting dockerd", "error", err)
+	daemon := &process{
+		name: "dockerd",
+		argv: []string{"dockerd"},
+		dir:  a.cfg.Dir,
+		env:  os.Environ,
+		logs: &logBuffer{followers: map[chan logLine]struct{}{}},
+		log:  a.cfg.Log,
+	}
+	a.run(func() { daemon.supervise(ctx) })
+	for docker(ctx, []string{"version"}, nil, io.Discard, io.Discard) != nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(readyInterval):
+		}
+	}
+	a.cfg.Log.Info("Docker daemon answers")
+}
 
 func docker(ctx context.Context, args, env []string, stdout, stderr io.Writer) error {
 	cmd := exec.CommandContext(ctx, "docker", args...)

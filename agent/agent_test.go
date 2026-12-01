@@ -47,11 +47,20 @@ const fakeDockerScript = `#!/bin/sh
 dir=$(dirname "$0")
 printf 'docker %s\n' "$*" >> "$dir/calls"
 case "$1" in
+version)
+	[ -z "$FAKE_DOCKER_DAEMON" ] || [ -f "$FAKE_DOCKER_DAEMON" ] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; } ;;
+stop)
+	[ -f "$dir/started" ] || { echo "Error response from daemon: No such container" >&2; exit 1; } ;;
 run)
 	env > "$dir/env"
 	[ -z "$FAKE_DOCKER_FAIL_RUN" ] || { echo "run failed" >&2; exit 125; }
 	[ -z "$FAKE_DOCKER_RUN_AFTER" ] || [ -f "$FAKE_DOCKER_RUN_AFTER" ] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
-	while [ -n "$FAKE_DOCKER_RUN_GATE" ] && [ ! -f "$FAKE_DOCKER_RUN_GATE" ]; do sleep 0.05; done ;;
+	while [ -n "$FAKE_DOCKER_RUN_GATE" ] && [ ! -f "$FAKE_DOCKER_RUN_GATE" ]; do sleep 0.05; done
+	if [ -n "$FAKE_DOCKER_RUN_BARRIER" ] && [ -n "$API_KEY" ]; then
+		prev=; for arg; do [ "$prev" != --name ] || touch "$FAKE_DOCKER_RUN_BARRIER/$arg"; prev=$arg; done
+		while [ "$(ls "$FAKE_DOCKER_RUN_BARRIER" | wc -l)" -lt 2 ]; do sleep 0.05; done
+	fi
+	printf '%s\n' "${API_KEY:-none}" >> "$dir/started" ;;
 logs)
 	[ -z "$FAKE_DOCKER_FAIL_LOGS" ] || { echo "Error: No such container: sbx-db" >&2; exit 1; }
 	echo "db up"
@@ -226,20 +235,19 @@ func TestContainerServiceRunsThroughTheDockerCLI(t *testing.T) {
 	cfg.Launch.Secrets = map[string]string{"API_KEY": secret}
 	cfg.Launch.Env = map[string]string{"STAGE": "dev"}
 	sb := boot(t, cfg)
-	eventually(t, "docker rm then run", func() bool { return len(sb.docker.read(t, "calls")) >= 2 })
+	eventually(t, "docker stop, rm then run", func() bool { return len(sb.docker.read(t, "started")) == 1 })
 
 	calls := sb.docker.read(t, "calls")
-	if len(calls) != 2 {
-		t.Fatalf("docker calls = %v; want rm then run", calls)
+	want := []string{
+		"docker version",
+		"docker stop --time 5 sbx-db",
+		"docker rm --force sbx-db",
+		"docker run --detach --name sbx-db --restart unless-stopped --network host" +
+			" --env SBX_ID --env SBX_DOMAIN --env POSTGRES_DB --env STAGE --env API_KEY" +
+			" --volume /var/lib/sbx/db:/var/lib/postgresql/data docker.io/library/postgres@sha256:" + strings.Repeat("a", 64),
 	}
-	if calls[0] != "docker rm --force sbx-db" {
-		t.Errorf("first docker call = %q", calls[0])
-	}
-	want := "docker run --detach --name sbx-db --restart unless-stopped --network host" +
-		" --env SBX_ID --env SBX_DOMAIN --env POSTGRES_DB --env STAGE --env API_KEY" +
-		" --volume /var/lib/sbx/db:/var/lib/postgresql/data docker.io/library/postgres@sha256:" + strings.Repeat("a", 64)
-	if calls[1] != want {
-		t.Errorf("docker run = %q\nwant        %q", calls[1], want)
+	if !slices.Equal(calls, want) {
+		t.Fatalf("docker calls = %q\nwant           %q", calls, want)
 	}
 	env := sb.docker.read(t, "env")
 	for _, kv := range []string{"API_KEY=" + secret, "POSTGRES_DB=app", "STAGE=dev", "SBX_ID=abc", "SBX_DOMAIN=sbx.example.com"} {
@@ -252,7 +260,7 @@ func TestContainerServiceRunsThroughTheDockerCLI(t *testing.T) {
 	if got != "db up\ndb warning\n" && got != "db warning\ndb up\n" {
 		t.Errorf("container logs = %q", got)
 	}
-	if last := sb.docker.read(t, "calls")[2]; last != "docker logs --tail 1000 sbx-db" {
+	if last := sb.docker.read(t, "calls")[4]; last != "docker logs --tail 1000 sbx-db" {
 		t.Errorf("docker logs call = %q", last)
 	}
 }
@@ -285,6 +293,58 @@ func TestAgentServesWhileAContainerIsStarting(t *testing.T) {
 	defer cancel()
 	if _, err := sb.client.Ready(ctx); err != nil {
 		t.Fatalf("Ready while docker run hangs = %v; want an answer", err)
+	}
+}
+
+func TestAgentStartsAndSupervisesDockerdWhenNoDaemonAnswers(t *testing.T) {
+	bin := t.TempDir()
+	daemon := filepath.Join(bin, "daemon-up")
+	runs := filepath.Join(bin, "dockerd.runs")
+	dockerd := "#!/bin/sh\necho run >> " + runs + "\n[ \"$(wc -l < " + runs + ")\" -ge 2 ] || exit 1\ntouch " + daemon + "\nexec sleep 60\n"
+	if err := os.WriteFile(filepath.Join(bin, "dockerd"), []byte(dockerd), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_DOCKER_DAEMON", daemon)
+	t.Setenv("FAKE_DOCKER_RUN_AFTER", daemon)
+	sb := boot(t, config(t, processSpec(map[string]spec.Service{"db": {Image: "img@sha256:" + strings.Repeat("c", 64)}})))
+	eventually(t, "the container started", func() bool { return len(sb.docker.read(t, "started")) == 1 })
+
+	if got := strings.Count(readFile(t, runs), "run\n"); got != 2 {
+		t.Errorf("dockerd ran %d times; want it restarted once after its first exit", got)
+	}
+	log := sb.log.String()
+	if !strings.Contains(log, "starting dockerd") || !strings.Contains(log, "service=dockerd") {
+		t.Errorf("agent log = %q; want dockerd's start and exit logged", log)
+	}
+	if strings.Contains(log, "Container failed to start") {
+		t.Errorf("agent log = %q; want no docker run before the daemon answers", log)
+	}
+}
+
+func TestAgentSaysWhyContainersCannotStartWithoutDockerd(t *testing.T) {
+	tools := t.TempDir()
+	for _, tool := range []string{"dirname", "env", "true"} {
+		path, err := exec.LookPath(tool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(path, filepath.Join(tools, tool)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", tools)
+	t.Setenv("FAKE_DOCKER_DAEMON", filepath.Join(tools, "never"))
+	sb := boot(t, config(t, processSpec(map[string]spec.Service{"db": {Image: "img@sha256:" + strings.Repeat("d", 64)}})))
+	eventually(t, "the reason logged", func() bool { return strings.Contains(sb.log.String(), "the guest has no dockerd") })
+}
+
+func TestServeStartsNoDockerdForAProcessOnlySpec(t *testing.T) {
+	t.Setenv("FAKE_DOCKER_DAEMON", filepath.Join(t.TempDir(), "never"))
+	sb := boot(t, config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})))
+	waitReady(t, sb)
+	if calls := sb.docker.read(t, "calls"); calls != nil {
+		t.Errorf("docker calls = %v; want none for a spec without containers", calls)
 	}
 }
 

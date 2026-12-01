@@ -22,11 +22,14 @@ import (
 	"github.com/theia-vision-inc/sbx/spec"
 )
 
+// stopSignals stop the agent, and as PID 1 the binary forwards each of them to it.
+var stopSignals = []os.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP}
+
 func main() {
 	if os.Getpid() == 1 {
 		os.Exit(initProcess())
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), stopSignals...)
 	err := run(ctx, os.Args[1:], os.Stderr)
 	stop()
 	if err != nil {

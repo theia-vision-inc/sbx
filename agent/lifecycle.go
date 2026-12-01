@@ -3,10 +3,9 @@ package agent
 import (
 	"errors"
 	"io/fs"
-	"maps"
 	"os"
 	"path/filepath"
-	"slices"
+	"sync"
 	"time"
 )
 
@@ -35,12 +34,14 @@ func (a *Agent) Deliver(launch Launch) error {
 		case <-a.ctx.Done():
 			return
 		}
-		for _, name := range slices.Sorted(maps.Keys(a.processes)) {
-			restartNow(a.ctx, a.processes[name].restart)
+		var restarts sync.WaitGroup
+		for _, p := range a.processes {
+			restarts.Go(func() { restartNow(a.ctx, p.restart) })
 		}
-		for _, name := range slices.Sorted(maps.Keys(a.containers)) {
-			restartNow(a.ctx, a.containers[name].restart)
+		for _, c := range a.containers {
+			restarts.Go(func() { restartNow(a.ctx, c.restart) })
 		}
+		restarts.Wait()
 		a.checkReady(gen)
 	})
 	return nil
@@ -77,7 +78,7 @@ func (a *Agent) seed() bool {
 
 func (a *Agent) runSeed(marker string) bool {
 	started := time.Now()
-	cmd := command(a.ctx, a.cfg.Dir, a.cfg.Spec.Seed, a.commandEnv(nil))
+	cmd := command(a.ctx, a.cfg.Dir, a.cfg.Spec.Seed, append(os.Environ(), environ(Launch{}, nil, nil)...))
 	output := &tailWriter{}
 	cmd.Stdout, cmd.Stderr = output, output
 	if err := cmd.Start(); err != nil {

@@ -20,7 +20,7 @@ func initProcess() int {
 // supervise starts argv, forwards termination signals to it, reaps every child that ends and exits as argv does.
 func supervise(argv []string) int {
 	signals := make(chan os.Signal, 64)
-	signal.Notify(signals, syscall.SIGCHLD, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	signal.Notify(signals, append([]os.Signal{syscall.SIGCHLD}, stopSignals...)...)
 	child, err := os.StartProcess(argv[0], argv, &os.ProcAttr{Files: []*os.File{os.Stdin, os.Stdout, os.Stderr}})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sbx-agent:", err)
