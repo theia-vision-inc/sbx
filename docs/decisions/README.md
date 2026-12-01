@@ -10,3 +10,4 @@ Architecture decision records, one per topic, in [MADR](https://adr.github.io/ma
 | [0004](0004-providers.md) | One provider interface with declared capabilities; lambda-microvm runs AWS Lambda MicroVMs through the SDK. |
 | [0005](0005-ingress.md) | One ingress process fronts HTTPS with a wildcard and passes extra TLS ports through by SNI. |
 | [0006](0006-guest-agent.md) | A guest agent supervises the services and serves ready, exec, logs and deploy on port 19080. |
+| [0007](0007-vercel-provider.md) | vercel runs named, persistent Vercel Sandboxes over the REST API, cold-booted from a VCR image. |

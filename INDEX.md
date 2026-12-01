@@ -12,6 +12,7 @@
 | Shared ingress: HTTPS front, SNI passthrough, TCP-over-WebSocket bridges, wildcard certificates | [ingress/](ingress/README.md) |
 | Guest agent: services, ready check, exec, logs, deploy, its client | [agent/](agent/README.md) |
 | The `sbx-agent` binary that runs in the guest | [cmd/](cmd/sbx-agent/README.md) |
+| vercel provider: Vercel Sandbox, what to set up on Vercel | [provider/vercel/](provider/vercel/README.md) |
 | Decisions | [docs/decisions/](docs/decisions/README.md) |
 | The local and CI gate | [bin/verify](bin/verify) |
 | CI, PR template, dependency updates | [.github/](.github/) |
