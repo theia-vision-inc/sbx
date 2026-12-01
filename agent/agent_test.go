@@ -225,7 +225,7 @@ func TestContainerServiceRunsThroughTheDockerCLI(t *testing.T) {
 	cfg.Launch.Secrets = map[string]string{"API_KEY": secret}
 	cfg.Launch.Env = map[string]string{"STAGE": "dev"}
 	sb := boot(t, cfg)
-	waitReady(t, sb)
+	eventually(t, "docker rm then run", func() bool { return len(sb.docker.read(t, "calls")) >= 2 })
 
 	calls := sb.docker.read(t, "calls")
 	if len(calls) != 2 {

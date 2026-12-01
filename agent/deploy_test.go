@@ -141,11 +141,15 @@ func TestDeployReportsAFailingDeployCommand(t *testing.T) {
 func TestDeployNeverLetsAReadyCheckFromBeforeItMarkTheNewCodeReady(t *testing.T) {
 	gate := t.TempDir()
 	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
-	s.Ready = []string{"sh", "-c", `while [ ! -f "$GATE/ready" ]; do sleep 0.05; done; touch "$GATE/passed"`}
+	s.Ready = []string{"sh", "-c", `touch "$GATE/started"; while [ ! -f "$GATE/ready" ]; do sleep 0.05; done; touch "$GATE/passed"`}
 	s.Deploy = []string{"sh", "-c", `while [ ! -f "$GATE/deploy" ]; do sleep 0.05; done`}
 	cfg := config(t, s)
 	cfg.Launch.Env = map[string]string{"GATE": gate}
 	sb := boot(t, cfg)
+	eventually(t, "the boot ready check to start", func() bool {
+		_, err := os.Stat(filepath.Join(gate, "started"))
+		return err == nil
+	})
 
 	progress := &syncBuffer{}
 	deployed := make(chan error, 1)
