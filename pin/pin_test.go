@@ -2,6 +2,7 @@ package pin
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -28,35 +29,59 @@ const (
 	keyB build.ImageKey = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
 )
 
-// fakeSSM keeps parameters in memory and fails every call with err when it is set.
+// fakeSSM answers SSM's JSON protocol from params, and fails every call with code when it is set.
 type fakeSSM struct {
 	params map[string]string
-	puts   []*ssm.PutParameterInput
-	err    error
+	puts   []ssm.PutParameterInput
+	code   string
 }
 
-func (f *fakeSSM) PutParameter(_ context.Context, in *ssm.PutParameterInput, _ ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
-	if f.err != nil {
-		return nil, f.err
+func (f *fakeSSM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	var in ssm.PutParameterInput
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
 	}
-	f.puts = append(f.puts, in)
-	f.params[*in.Name] = *in.Value
-	return &ssm.PutParameterOutput{}, nil
+	value, ok := f.params[aws.ToString(in.Name)]
+	switch {
+	case f.code != "":
+		ssmFail(w, f.code)
+	case r.Header.Get("X-Amz-Target") == "AmazonSSM.PutParameter":
+		f.puts = append(f.puts, in)
+		f.params[aws.ToString(in.Name)] = aws.ToString(in.Value)
+		_, _ = w.Write([]byte(`{"Version":1}`))
+	case !ok:
+		ssmFail(w, "ParameterNotFound")
+	default:
+		_ = json.NewEncoder(w).Encode(map[string]any{"Parameter": map[string]string{"Name": aws.ToString(in.Name), "Value": value, "Type": "String"}})
+	}
 }
 
-func (f *fakeSSM) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	if f.err != nil {
-		return nil, f.err
-	}
-	value, ok := f.params[*in.Name]
-	if !ok {
-		return nil, &types.ParameterNotFound{Message: aws.String("not found")}
-	}
-	return &ssm.GetParameterOutput{Parameter: &types.Parameter{Name: in.Name, Value: aws.String(value)}}, nil
+func ssmFail(w http.ResponseWriter, code string) {
+	w.WriteHeader(http.StatusBadRequest)
+	_, _ = w.Write([]byte(`{"__type":"` + code + `","message":"refused"}`))
 }
 
-func ssmStore(fake *fakeSSM) *Store {
-	return &Store{location: "ssm:/sbx/pins", backend: &ssmBackend{client: fake, prefix: "/sbx/pins"}}
+// offlineAWS gives the SDK's default chain fixed credentials and region and no shared config files.
+func offlineAWS(t *testing.T) {
+	t.Helper()
+	none := filepath.Join(t.TempDir(), "none")
+	for key, value := range map[string]string{
+		"AWS_CONFIG_FILE": none, "AWS_SHARED_CREDENTIALS_FILE": none, "AWS_PROFILE": "", "AWS_DEFAULT_PROFILE": "",
+		"AWS_REGION": "us-east-1", "AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test", "AWS_SESSION_TOKEN": "", "AWS_ENDPOINT_URL": "",
+	} {
+		t.Setenv(key, value)
+	}
+}
+
+// ssmStore opens ssm:/sbx/pins with the real SDK client pointed at fake.
+func ssmStore(t *testing.T, fake *fakeSSM) *Store {
+	t.Helper()
+	offlineAWS(t)
+	server := httptest.NewServer(fake)
+	t.Cleanup(server.Close)
+	t.Setenv("AWS_ENDPOINT_URL_SSM", server.URL)
+	return open(t, "ssm:/sbx/pins")
 }
 
 func open(t *testing.T, location string) *Store {
@@ -75,7 +100,7 @@ func newRepo(t *testing.T) string {
 	return strings.TrimPrefix(server.URL, "http://") + "/sbx/demo"
 }
 
-// stores opens one empty store per backend, SSM over a fake client.
+// stores opens one empty store per backend, SSM over an in-process endpoint.
 func stores(t *testing.T) map[string]*Store {
 	t.Helper()
 	dir := t.TempDir()
@@ -83,7 +108,7 @@ func stores(t *testing.T) map[string]*Store {
 		"file":     open(t, "file://"+dir),
 		"bare dir": open(t, filepath.Join(dir, "bare")),
 		"oci":      open(t, "oci://"+newRepo(t)),
-		"ssm":      ssmStore(&fakeSSM{params: map[string]string{}}),
+		"ssm":      ssmStore(t, &fakeSSM{params: map[string]string{}}),
 	}
 }
 
@@ -188,8 +213,34 @@ func TestResolveRefusesATagWithNoKey(t *testing.T) {
 }
 
 func TestResolveRefusesAMalformedParameter(t *testing.T) {
-	_, err := ssmStore(&fakeSSM{params: map[string]string{"/sbx/pins/theia/main": "latest"}}).Resolve(context.Background(), "theia/main")
+	_, err := ssmStore(t, &fakeSSM{params: map[string]string{"/sbx/pins/theia/main": "latest"}}).Resolve(context.Background(), "theia/main")
 	wantError(t, err)
+}
+
+//----//
+// TESTS FOR Store.Pin (the OCI artifact)
+//----//
+
+func TestOCIPinIsAnArtifactWithTheEmptyLayer(t *testing.T) {
+	repo := newRepo(t)
+	if err := open(t, "oci://"+repo).Pin(context.Background(), "theia/main", keyA); err != nil {
+		t.Fatal(err)
+	}
+	tag, err := name.NewTag(repo + ":pin-theia_main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := remote.Image(tag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := img.Manifest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.Layers) != 1 || manifest.Layers[0].MediaType != "application/vnd.oci.empty.v1+json" || manifest.Layers[0].Digest.String() != "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a" {
+		t.Errorf("layers = %+v, want the one empty descriptor", manifest.Layers)
+	}
 }
 
 //----//
@@ -197,12 +248,12 @@ func TestResolveRefusesAMalformedParameter(t *testing.T) {
 //----//
 
 func TestSSMFailureKeepsTheCauseAndAWSCode(t *testing.T) {
-	denied := &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "not authorized"}
-	store := ssmStore(&fakeSSM{params: map[string]string{}, err: denied})
+	store := ssmStore(t, &fakeSSM{params: map[string]string{}, code: "AccessDeniedException"})
 	_, resolveErr := store.Resolve(context.Background(), "theia/main")
 	for _, err := range []error{store.Pin(context.Background(), "theia/main", keyA), resolveErr} {
-		if got := wantError(t, err); got.Code != "AccessDeniedException" || !errors.Is(err, denied) {
-			t.Errorf("error = %#v, want code AccessDeniedException wrapping %v", err, denied)
+		var operation *smithy.OperationError
+		if got := wantError(t, err); got.Code != "AccessDeniedException" || !errors.As(err, &operation) {
+			t.Errorf("error = %#v, want code AccessDeniedException wrapping the SDK's operation error", err)
 		}
 	}
 }
@@ -225,7 +276,7 @@ func TestRegistryRefusalKeepsItsCode(t *testing.T) {
 
 func TestSSMWritesAnOverwritingStringParameter(t *testing.T) {
 	fake := &fakeSSM{params: map[string]string{}}
-	if err := ssmStore(fake).Pin(context.Background(), "theia/main", keyA); err != nil {
+	if err := ssmStore(t, fake).Pin(context.Background(), "theia/main", keyA); err != nil {
 		t.Fatal(err)
 	}
 	put := fake.puts[0]
@@ -239,14 +290,11 @@ func TestSSMWritesAnOverwritingStringParameter(t *testing.T) {
 //----//
 
 func TestOpenAcceptsEachScheme(t *testing.T) {
-	for _, location := range []string{"file:///var/lib/sbx/pins", "pins", "oci://localhost:5000/sbx"} {
+	offlineAWS(t)
+	for _, location := range []string{"file:///var/lib/sbx/pins", "pins", "oci://localhost:5000/sbx", "ssm:/sbx/pins"} {
 		t.Run(location, func(t *testing.T) {
 			open(t, location)
 		})
-	}
-	backend, ok := open(t, "ssm:/sbx/pins").backend.(*ssmBackend)
-	if !ok || backend.prefix != "/sbx/pins" {
-		t.Errorf("backend = %#v, want an SSM client under /sbx/pins", backend)
 	}
 }
 

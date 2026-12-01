@@ -13,13 +13,8 @@ import (
 
 var prefixRule = regexp.MustCompile(`^(/[A-Za-z0-9_.-]+)+$`)
 
-type ssmAPI interface {
-	PutParameter(ctx context.Context, in *ssm.PutParameterInput, opts ...func(*ssm.Options)) (*ssm.PutParameterOutput, error)
-	GetParameter(ctx context.Context, in *ssm.GetParameterInput, opts ...func(*ssm.Options)) (*ssm.GetParameterOutput, error)
-}
-
 type ssmBackend struct {
-	client ssmAPI
+	client *ssm.Client
 	prefix string
 }
 

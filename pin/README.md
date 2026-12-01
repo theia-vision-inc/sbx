@@ -7,8 +7,8 @@ The pin store. A pin is a name, such as `theia/main`, that points at a `build.Im
 | `pin.go` | `Store`, `Open`, `Pin` and `Resolve`, the name and key rules, `ErrNotFound` for a name the store holds no pin for, and `Error` for every other failure, with the vendor's code and cause. |
 | `file.go` | The directory backend: one file per pin, written to a temporary file and renamed into place. |
 | `ssm.go` | The AWS SSM Parameter Store backend over the SDK's `PutParameter` and `GetParameter`, with credentials and region from the SDK's default chain. |
-| `oci.go` | The OCI backend: a `pin-<name>` tag in the repository, pointing at an empty artifact whose manifest annotation holds the key. |
-| `pin_test.go` | Round trip, overwrite and missing pin on every backend, invalid names and locations, malformed stored values and vendor codes, against a temporary directory, an in-process registry and a fake SSM client. |
+| `oci.go` | The OCI backend: a `pin-<name>` tag in the repository, pointing at an artifact whose one layer is the OCI empty descriptor and whose manifest annotation holds the key. |
+| `pin_test.go` | Round trip, overwrite and missing pin on every backend, invalid names and locations, malformed stored values and vendor codes, against a temporary directory, an in-process registry and an in-process SSM endpoint that the real SDK client calls, with the AWS default chain cut off from the machine's config. |
 
 ## Locations
 
