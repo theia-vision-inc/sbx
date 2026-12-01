@@ -52,6 +52,7 @@ type fakeVM struct {
 	qmp      []string
 	clock    []int64
 	clockErr bool
+	wedged   atomic.Bool
 	ready    atomic.Int32
 	execs    []map[string]any
 	closers  []io.Closer
@@ -77,6 +78,9 @@ func (vm *fakeVM) kill() {
 
 func (vm *fakeVM) serveQMP(conn net.Conn) {
 	defer conn.Close()
+	if vm.wedged.Load() {
+		return
+	}
 	enc := json.NewEncoder(conn)
 	_ = enc.Encode(map[string]any{"QMP": map[string]any{"version": map[string]any{}, "capabilities": []string{}}})
 	dec := json.NewDecoder(conn)
@@ -184,6 +188,7 @@ type fakeHost struct {
 	commands [][]string
 	vms      []*fakeVM
 	notReady int32
+	wedged   bool
 	fail     map[string]error
 	tarNames []string
 }
@@ -233,6 +238,7 @@ func (f *fakeHost) qemu(args []string) error {
 	dir := filepath.Dir(strings.TrimPrefix(args[slices.Index(args, "-serial")+1], "file:"))
 	vm := &fakeVM{status: "running"}
 	vm.ready.Store(f.notReady)
+	vm.wedged.Store(f.wedged)
 	raw, err := os.ReadFile(filepath.Join(dir, "launch", "launch.json"))
 	if err != nil {
 		return err
@@ -241,6 +247,10 @@ func (f *fakeHost) qemu(args []string) error {
 		return err
 	}
 	vm.token, _ = vm.launch["agent_token"].(string)
+	console := "BIOS start\n" + strings.Repeat(".", tailBytes) + "\nagent_token=" + vm.token + " WORKOS_API_KEY=sk_test_x\nWaiting for root device /dev/vda...\n"
+	if err := os.WriteFile(filepath.Join(dir, "serial.log"), []byte(console), 0o600); err != nil {
+		return err
+	}
 	var rec record
 	raw, err = os.ReadFile(filepath.Join(dir, "sandbox.json"))
 	if err != nil {
@@ -347,6 +357,17 @@ func providerError(t *testing.T, err error) *provider.Error {
 		t.Fatalf("error = %v (%T), want a *provider.Error", err, err)
 	}
 	return got
+}
+
+// consoleTail checks a failed launch's message carries the serial console's tail with the token and secrets redacted.
+func consoleTail(t *testing.T, message, token string) {
+	t.Helper()
+	if !strings.Contains(message, "Waiting for root device /dev/vda") || !strings.Contains(message, "agent_token=[redacted] WORKOS_API_KEY=[redacted]") {
+		t.Errorf("message = %q, want the serial console's tail, redacted", message)
+	}
+	if strings.Contains(message, "BIOS start") || strings.Contains(message, token) || strings.Contains(message, "sk_test_x") {
+		t.Errorf("message = %q, want only the tail and no secrets", message)
+	}
 }
 
 func launch(t *testing.T, p *Provider) *provider.Sandbox {
@@ -683,14 +704,26 @@ func TestLaunchCleansUpWhenTheGuestNeverGetsReady(t *testing.T) {
 	p.ready = 50 * time.Millisecond
 	golden(t, p, "arm64")
 	_, err := p.Launch(context.Background(), theiaOptions(t, "arm64"))
-	if got := providerError(t, err); !strings.Contains(got.Message, "not ready") {
+	got := providerError(t, err)
+	if !strings.Contains(got.Message, "not ready") {
 		t.Errorf("message = %q", got.Message)
 	}
+	consoleTail(t, got.Message, fake.vms[0].token)
 	if got := fake.vms[0].commands(); !slices.Contains(got, "quit") {
 		t.Errorf("QMP saw %v, want quit", got)
 	}
 	if entries, _ := filepath.Glob(filepath.Join(p.cfg.Dir, "[0-9a-f]*")); len(entries) != 0 {
 		t.Errorf("failed launch left %v behind", entries)
+	}
+}
+
+func TestLaunchKeepsWaitingThroughAMonitorError(t *testing.T) {
+	p, fake := harness(t, mac)
+	fake.notReady = 3
+	fake.wedged = true
+	golden(t, p, "arm64")
+	if _, err := p.Launch(context.Background(), theiaOptions(t, "arm64")); err != nil {
+		t.Fatalf("Launch: %v", err)
 	}
 }
 
@@ -712,9 +745,11 @@ func TestLaunchFailsFastWhenQEMUExits(t *testing.T) {
 	}()
 	start := time.Now()
 	_, err := p.Launch(context.Background(), theiaOptions(t, "arm64"))
-	if got := providerError(t, err); !strings.Contains(got.Message, "QEMU exited") {
+	got := providerError(t, err)
+	if !strings.Contains(got.Message, "QEMU exited") {
 		t.Errorf("message = %q", got.Message)
 	}
+	consoleTail(t, got.Message, fake.vms[0].token)
 	if time.Since(start) > time.Second {
 		t.Errorf("Launch took %s to notice QEMU exited", time.Since(start))
 	}
@@ -752,6 +787,25 @@ func TestGetAndListReadTheRuntimeDirectory(t *testing.T) {
 	}
 	if _, err := p.Get(ctx, "../images"); !errors.As(err, &missing) {
 		t.Errorf("Get of a path = %v, want NotFoundError", err)
+	}
+}
+
+func TestListSkipsASandboxWhoseMonitorDoesNotAnswer(t *testing.T) {
+	p, fake := harness(t, mac)
+	a, b := launch(t, p), launch(t, p)
+	fake.vms[0].wedged.Store(true)
+	got, err := p.List(context.Background())
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	want := []provider.Sandbox{{ID: b.ID, State: provider.StateRunning, Image: key, Arch: "arm64"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("List with %s wedged = %+v, want %+v", a.ID, got, want)
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := p.List(cancelled); !errors.Is(err, context.Canceled) {
+		t.Errorf("List with a cancelled context = %v, want context.Canceled", err)
 	}
 }
 

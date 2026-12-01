@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -20,6 +22,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -235,7 +238,7 @@ func (p *Provider) boot(ctx context.Context, id, golden string, rec record, laun
 	if err := p.start(ctx, id, p.host.command(p.cfg, dir, golden, forward)); err != nil {
 		return err
 	}
-	return p.awaitReady(ctx, id, rec)
+	return p.awaitReady(ctx, id, rec, launch)
 }
 
 func (p *Provider) start(ctx context.Context, id string, args []string) error {
@@ -253,7 +256,7 @@ func (p *Provider) start(ctx context.Context, id string, args []string) error {
 	return nil
 }
 
-func (p *Provider) awaitReady(ctx context.Context, id string, rec record) error {
+func (p *Provider) awaitReady(ctx context.Context, id string, rec record, launch provider.LaunchConfig) error {
 	waiting, cancel := context.WithTimeout(ctx, p.ready)
 	defer cancel()
 	agent := p.agent(rec)
@@ -267,16 +270,29 @@ func (p *Provider) awaitReady(ctx context.Context, id string, rec record) error 
 			last = err
 		}
 		state, err := p.state(waiting, "launch", id)
-		if err != nil && waiting.Err() == nil {
-			return err
+		if err != nil {
+			last = err
 		}
 		if state == stateStopped {
-			return refuse("launch", id, "QEMU exited before the guest agent was ready")
+			return refuse("launch", id, "QEMU exited before the guest agent was ready; serial console: %s", p.console(id, rec, launch))
 		}
 		if err := sleep(waiting, p.poll); err != nil {
-			return &provider.Error{Provider: providerName, Op: "launch", ID: id, Message: fmt.Sprintf("not ready within %s (last agent error: %v)", p.ready, last), Err: err}
+			message := fmt.Sprintf("not ready within %s (last error: %v); serial console: %s", p.ready, last, p.console(id, rec, launch))
+			return &provider.Error{Provider: providerName, Op: "launch", ID: id, Message: message, Err: err}
 		}
 	}
+}
+
+// console is the tail of the sandbox's serial log with the agent token and the launch secrets redacted.
+func (p *Provider) console(id string, rec record, launch provider.LaunchConfig) string {
+	serial, _ := os.ReadFile(filepath.Join(p.dir(id), "serial.log"))
+	text := string(serial)
+	for _, secret := range append([]string{rec.Token}, slices.Collect(maps.Values(launch.Secrets))...) {
+		if secret != "" {
+			text = strings.ReplaceAll(text, secret, "[redacted]")
+		}
+	}
+	return strings.TrimSpace(string(tail([]byte(text))))
 }
 
 func sleep(ctx context.Context, d time.Duration) error {
@@ -372,7 +388,7 @@ func (p *Provider) Get(ctx context.Context, id string) (*provider.Sandbox, error
 	return &provider.Sandbox{ID: id, State: state, Image: rec.Image, Arch: rec.Arch}, nil
 }
 
-// List returns every sandbox recorded in the runtime directory, by id.
+// List returns every sandbox recorded in the runtime directory, by id, logging and skipping one whose state can't be read.
 func (p *Provider) List(ctx context.Context) ([]provider.Sandbox, error) {
 	entries, err := os.ReadDir(p.cfg.Dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -391,8 +407,12 @@ func (p *Provider) List(ctx context.Context) ([]provider.Sandbox, error) {
 		if errors.As(err, &gone) {
 			continue
 		}
-		if err != nil {
+		if err != nil && ctx.Err() != nil {
 			return nil, err
+		}
+		if err != nil {
+			slog.WarnContext(ctx, "List skipped a sandbox whose state could not be read", "sandbox_id", entry.Name(), "error", err)
+			continue
 		}
 		sandboxes = append(sandboxes, *s)
 	}
