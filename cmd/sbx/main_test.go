@@ -1,0 +1,624 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"log"
+	"log/slog"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
+	"github.com/google/go-containerregistry/pkg/v1/random"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/theia-vision-inc/sbx/agent"
+	"github.com/theia-vision-inc/sbx/ingress"
+	"github.com/theia-vision-inc/sbx/spec"
+)
+
+const sbxToml = `name = "demo"
+ready = ["true"]
+secrets = ["API_KEY"]
+deploy = ["sh", "-c", "cp release.txt deployed.txt"]
+
+[image]
+dockerfile = "Dockerfile"
+
+[services.web]
+command = ["sleep", "60"]
+
+[ports.web]
+protocol = "https"
+guest = 8080
+
+[ports.mqtt]
+protocol = "tls"
+guest = 8883
+public = 8883
+`
+
+type result struct {
+	stdout, stderr string
+	code           int
+}
+
+// world is one machine's setup: a project, a config file, an in-process registry, a pin directory and an environment.
+type world struct {
+	t       *testing.T
+	project string
+	specArg string
+	config  string
+	state   string
+	env     map[string]string
+	builds  [][]string
+}
+
+func newWorld(t *testing.T, providerTable string) *world {
+	t.Helper()
+	root := t.TempDir()
+	project := filepath.Join(root, "project")
+	writeFile(t, filepath.Join(project, "sbx.toml"), sbxToml)
+	writeFile(t, filepath.Join(project, "Dockerfile"), "FROM scratch\n")
+	writeFile(t, filepath.Join(project, "release.txt"), "v1\n")
+	writeFile(t, filepath.Join(project, ".dockerignore"), ".git\n")
+	reg := httptest.NewServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	t.Cleanup(reg.Close)
+	repo := strings.TrimPrefix(reg.URL, "http://") + "/sbx/demo"
+	config := filepath.Join(root, "config.toml")
+	state := filepath.Join(root, "fake.json")
+	writeFile(t, config, fmt.Sprintf(`provider = "fake"
+domain = "sbx.test"
+pins = %q
+
+[build]
+repo = %q
+
+[providers.fake]
+state = %q
+%s
+`, filepath.Join(root, "pins"), repo, state, providerTable))
+	return &world{
+		t:       t,
+		project: project,
+		specArg: filepath.Join(project, "sbx.toml"),
+		config:  config,
+		state:   state,
+		env:     map[string]string{"API_KEY": "secret-value"},
+	}
+}
+
+func writeFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// buildCLI stands in for docker buildx: it records the command line and pushes an image to the tag it names.
+func (w *world) buildCLI(_ context.Context, args []string) error {
+	w.builds = append(w.builds, args)
+	for i, arg := range args {
+		if arg == "--tag" {
+			ref, err := name.ParseReference(args[i+1])
+			if err != nil {
+				return err
+			}
+			img, err := random.Image(64, 1)
+			if err != nil {
+				return err
+			}
+			return remote.Write(ref, img)
+		}
+	}
+	return nil
+}
+
+func (w *world) lookupEnv(key string) (string, bool) {
+	v, ok := w.env[key]
+	return v, ok
+}
+
+// raw runs the CLI exactly as given; sbx adds --config and --spec after the command.
+func (w *world) raw(args ...string) result {
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), args, system{stdout: &stdout, stderr: &stderr, lookupEnv: w.lookupEnv, build: w.buildCLI})
+	return result{stdout: stdout.String(), stderr: stderr.String(), code: code}
+}
+
+func (w *world) sbx(command string, args ...string) result {
+	return w.raw(append([]string{command, "--config", w.config, "--spec", w.specArg}, args...)...)
+}
+
+func (w *world) ok(command string, args ...string) result {
+	w.t.Helper()
+	r := w.sbx(command, args...)
+	if r.code != 0 {
+		w.t.Fatalf("sbx %s %v: exit %d\nstderr: %s", command, args, r.code, r.stderr)
+	}
+	return r
+}
+
+func (w *world) fails(command string, args ...string) string {
+	w.t.Helper()
+	r := w.sbx(command, args...)
+	if r.code == 0 {
+		w.t.Fatalf("sbx %s %v succeeded; want a failure\nstdout: %s", command, args, r.stdout)
+	}
+	if r.stdout != "" {
+		w.t.Errorf("sbx %s %v failed but wrote stdout %q", command, args, r.stdout)
+	}
+	return r.stderr
+}
+
+func decode[T any](t *testing.T, r result) T {
+	t.Helper()
+	var v T
+	if strings.Count(r.stdout, "\n") != 1 {
+		t.Fatalf("stdout is not one line of JSON: %q", r.stdout)
+	}
+	if err := json.Unmarshal([]byte(r.stdout), &v); err != nil {
+		t.Fatalf("stdout %q: %v", r.stdout, err)
+	}
+	return v
+}
+
+func gitCommit(t *testing.T, dir, message string) {
+	t.Helper()
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"add", "-A"},
+		{"-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", message},
+	} {
+		if args[0] == "init" {
+			if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+				continue
+			}
+		}
+		out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+}
+
+// startAgent serves the real guest agent for the project's spec over guestDir and returns its address.
+func startAgent(t *testing.T, specFile, guestDir string) string {
+	t.Helper()
+	s, err := spec.Load(specFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- agent.Serve(ctx, l, agent.Config{
+			Spec:   s,
+			Launch: agent.Launch{Secrets: map[string]string{"API_KEY": "k"}},
+			Dir:    guestDir,
+			Log:    slog.New(slog.DiscardHandler),
+		})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	return l.Addr().String()
+}
+
+type sandboxOut struct {
+	ID      string            `json:"id"`
+	State   string            `json:"state"`
+	Image   string            `json:"image"`
+	Arch    string            `json:"arch"`
+	Expires string            `json:"expires"`
+	URLs    map[string]string `json:"urls"`
+}
+
+//----//
+// TESTS FOR run (every command against providers with different capabilities)
+//----//
+
+func TestEveryCommandWorksWithAnyProvider(t *testing.T) {
+	cases := []struct {
+		name     string
+		table    string
+		archs    []string
+		lifetime string
+		bridge   bool
+	}{
+		{name: "arm64 with a lifetime cap, no raw TCP, agent over a WebSocket bridge", table: "archs = [\"arm64\"]\nmax_lifetime = \"8h\"\n", archs: []string{"arm64"}, lifetime: "8h0m0s", bridge: true},
+		{name: "two architectures, raw TCP, no lifetime cap, agent by direct dial", table: "archs = [\"amd64\", \"arm64\"]\nraw_tcp = true\n", archs: []string{"amd64", "arm64"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			guest := t.TempDir()
+			guestSpec := filepath.Join(t.TempDir(), "sbx.toml")
+			writeFile(t, guestSpec, sbxToml)
+			agentAddr := startAgent(t, guestSpec, guest)
+			route := "tcp://" + agentAddr
+			if tc.bridge {
+				bridge := httptest.NewServer(ingress.Bridge(agentAddr, ""))
+				t.Cleanup(bridge.Close)
+				route = "ws://" + strings.TrimPrefix(bridge.URL, "http://") + "/"
+			}
+			w := newWorld(t, tc.table+fmt.Sprintf("route = %q\n", route))
+			gitCommit(t, w.project, "first")
+
+			built := decode[struct {
+				Image string   `json:"image"`
+				Archs []string `json:"archs"`
+			}](t, w.ok("build"))
+			if len(built.Image) != 64 || !slices.Equal(built.Archs, tc.archs) {
+				t.Fatalf("build = %+v; want a key and archs %v", built, tc.archs)
+			}
+			if len(w.builds) != len(tc.archs) {
+				t.Fatalf("build ran %d builds; want one per provider arch", len(w.builds))
+			}
+
+			published := decode[struct {
+				Image string   `json:"image"`
+				Archs []string `json:"archs"`
+				Pin   string   `json:"pin"`
+			}](t, w.ok("publish"))
+			if published.Image != built.Image || published.Pin != "demo" || len(w.builds) != len(tc.archs) {
+				t.Fatalf("publish = %+v after %d builds; want the same key, pin demo and a cache hit", published, len(w.builds))
+			}
+
+			r := w.ok("new")
+			created := decode[sandboxOut](t, r)
+			if created.ID == "" {
+				t.Fatalf("new printed no id: %s", r.stdout)
+			}
+			wantURLs := map[string]string{
+				"web":  "https://web-" + created.ID + ".sbx.test",
+				"mqtt": "tls://mqtt-" + created.ID + ".sbx.test:8883",
+			}
+			if fmt.Sprint(created.URLs) != fmt.Sprint(wantURLs) {
+				t.Errorf("new urls = %v; want %v", created.URLs, wantURLs)
+			}
+			if reported := strings.Contains(r.stderr, "max_lifetime="+tc.lifetime); tc.lifetime != "" && !reported {
+				t.Errorf("new stderr %q does not report the %s lifetime cap", r.stderr, tc.lifetime)
+			}
+			if tc.lifetime == "" && strings.Contains(r.stderr, "max_lifetime") {
+				t.Errorf("new reported a lifetime cap the provider lacks: %q", r.stderr)
+			}
+			if tc.lifetime != "" && created.Expires == "" {
+				t.Errorf("new printed no expiry for a capped provider")
+			}
+
+			listed := decode[[]sandboxOut](t, w.ok("ls"))
+			if len(listed) != 1 || listed[0].ID != created.ID || listed[0].Image != built.Image || listed[0].Arch != tc.archs[0] || listed[0].State != "running" {
+				t.Fatalf("ls = %+v; want the one sandbox on %s", listed, tc.archs[0])
+			}
+
+			prefix := created.ID[:4]
+			if got := decode[sandboxOut](t, w.ok("url", prefix)); fmt.Sprint(got.URLs) != fmt.Sprint(wantURLs) || got.ID != created.ID {
+				t.Errorf("url %s = %+v", prefix, got)
+			}
+
+			r = w.sbx("exec", prefix, "--", "sh", "-c", "echo out; echo err >&2; exit 3")
+			if r.code != 3 || r.stdout != "out\n" || !strings.Contains(r.stderr, "err\n") {
+				t.Errorf("exec = %+v; want exit 3 with the command's own output", r)
+			}
+
+			writeFile(t, filepath.Join(w.project, "release.txt"), "v2\n")
+			gitCommit(t, w.project, "second")
+			writeFile(t, filepath.Join(w.project, "release.txt"), "uncommitted\n")
+			deployed := decode[struct {
+				ID       string `json:"id"`
+				Revision string `json:"revision"`
+			}](t, w.ok("deploy", prefix))
+			head, err := exec.Command("git", "-C", w.project, "rev-parse", "HEAD").Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if deployed.ID != created.ID || deployed.Revision != strings.TrimSpace(string(head)) {
+				t.Errorf("deploy = %+v; want id %s and revision %s", deployed, created.ID, head)
+			}
+			if body, err := os.ReadFile(filepath.Join(guest, "deployed.txt")); err != nil || string(body) != "v2\n" {
+				t.Errorf("guest deployed.txt = %q, %v; want the last commit's release.txt", body, err)
+			}
+
+			if got := decode[sandboxOut](t, w.ok("rm", prefix)); got.ID != created.ID {
+				t.Errorf("rm = %+v", got)
+			}
+			if got := decode[sandboxOut](t, w.ok("rm", created.ID)); got.ID != created.ID {
+				t.Errorf("a second rm = %+v; want it idempotent", got)
+			}
+			if listed := decode[[]sandboxOut](t, w.ok("ls")); len(listed) != 0 {
+				t.Errorf("ls after rm = %+v", listed)
+			}
+		})
+	}
+}
+
+//----//
+// TESTS FOR run (setup is one login and one config file)
+//----//
+
+func TestSetupIsOneConfigFile(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\nroute = \"tcp://127.0.0.1:1\"\n")
+	home := t.TempDir()
+	writeFile(t, filepath.Join(home, "sbx", "config.toml"), mustRead(t, w.config))
+	w.env = map[string]string{"XDG_CONFIG_HOME": home, "API_KEY": "secret-value"}
+	t.Chdir(w.project)
+
+	run := func(args ...string) result {
+		t.Helper()
+		r := w.raw(args...)
+		if r.code != 0 {
+			t.Fatalf("sbx %v: exit %d\n%s", args, r.code, r.stderr)
+		}
+		return r
+	}
+	run("build")
+	run("publish")
+	created := decode[sandboxOut](t, run("new"))
+	if r := run("exec", created.ID, "--", "echo", "hi"); r.stdout != "hi\n" {
+		t.Errorf("exec = %q", r.stdout)
+	}
+	if got := decode[sandboxOut](t, run("url", created.ID)); got.URLs["web"] != "https://web-"+created.ID+".sbx.test" {
+		t.Errorf("url = %+v", got)
+	}
+	run("rm", created.ID)
+
+	var state struct{ Launched []map[string]string }
+	if err := json.Unmarshal([]byte(mustRead(t, w.state)), &state); err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Launched) != 1 || state.Launched[0]["API_KEY"] != "secret-value" {
+		t.Errorf("launched with secrets %v; want API_KEY from the environment", state.Launched)
+	}
+}
+
+func TestConfigPathPrecedence(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\n")
+	home := t.TempDir()
+	writeFile(t, filepath.Join(home, ".config", "sbx", "config.toml"), mustRead(t, w.config))
+	for _, env := range []map[string]string{
+		{"HOME": home},
+		{"HOME": "/nonexistent", "XDG_CONFIG_HOME": filepath.Join(home, ".config")},
+		{"HOME": "/nonexistent", "SBX_CONFIG": w.config},
+	} {
+		w.env = env
+		if r := w.raw("ls"); r.code != 0 || r.stdout != "[]\n" {
+			t.Errorf("ls with %v = %+v", env, r)
+		}
+	}
+	w.env = map[string]string{"HOME": "/nonexistent", "SBX_CONFIG": "/nonexistent/config.toml"}
+	if r := w.raw("ls", "--config", w.config); r.code != 0 {
+		t.Errorf("--config did not win over SBX_CONFIG: %+v", r)
+	}
+	if r := w.raw("ls"); r.code == 0 || !strings.Contains(r.stderr, "/nonexistent/config.toml") {
+		t.Errorf("a missing config file = %+v; want an error naming it", r)
+	}
+}
+
+func mustRead(t *testing.T, path string) string {
+	t.Helper()
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+//----//
+// TESTS FOR resolveID (ids by unique prefix)
+//----//
+
+func TestIDsByUniquePrefix(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\n")
+	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"},{"ID":"abc111","State":"running"},{"ID":"abc222","State":"running"},{"ID":"def333","State":"running"}]}`)
+
+	if got := decode[sandboxOut](t, w.ok("url", "def")); got.ID != "def333" {
+		t.Errorf("url def = %+v; want def333", got)
+	}
+	if got := decode[sandboxOut](t, w.ok("url", "abc")); got.ID != "abc" {
+		t.Errorf("url abc = %+v; want the exact id to win", got)
+	}
+	if got := decode[sandboxOut](t, w.ok("url", "abc1")); got.ID != "abc111" {
+		t.Errorf("url abc1 = %+v; want abc111", got)
+	}
+	if stderr := w.fails("exec", "ab", "--", "true"); !strings.Contains(stderr, "abc111") || !strings.Contains(stderr, "abc222") || !strings.Contains(stderr, "ambiguous") {
+		t.Errorf("an ambiguous prefix = %q; want the matches listed", stderr)
+	}
+	if stderr := w.fails("deploy", "zzz"); !strings.Contains(stderr, "no sandbox zzz") {
+		t.Errorf("an unknown prefix = %q; want not found", stderr)
+	}
+	if got := decode[sandboxOut](t, w.ok("rm", "zzz")); got.ID != "zzz" {
+		t.Errorf("rm of an unknown id = %+v; want it idempotent", got)
+	}
+}
+
+//----//
+// TESTS FOR run (refusals)
+//----//
+
+func TestNewRefusesAMissingPin(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\n")
+	stderr := w.fails("new", "--pin", "demo/pr-7")
+	if !strings.Contains(stderr, "demo/pr-7") || !strings.Contains(stderr, filepath.Join(filepath.Dir(w.config), "pins")) {
+		t.Errorf("a missing pin = %q; want the pin and its location named", stderr)
+	}
+}
+
+func TestNewRefusesMissingSecrets(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\n")
+	w.ok("publish")
+	w.env = map[string]string{}
+	if stderr := w.fails("new"); !strings.Contains(stderr, "API_KEY") {
+		t.Errorf("missing secrets = %q; want API_KEY named", stderr)
+	}
+}
+
+func TestConfigErrorsNameTheField(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\ncolour = \"red\"\n")
+	if stderr := w.fails("ls"); !strings.Contains(stderr, "providers.fake.colour") {
+		t.Errorf("an unknown provider field = %q", stderr)
+	}
+	w = newWorld(t, "archs = [\"arm64\"]\ndomain = \"x\"\n")
+	if stderr := w.fails("ls"); !strings.Contains(stderr, "providers.fake.domain") {
+		t.Errorf("a shared field in a provider table = %q", stderr)
+	}
+	w = newWorld(t, "archs = [\"arm64\"]\n[providers.nope]\n")
+	if stderr := w.fails("ls"); !strings.Contains(stderr, "providers.nope") || !strings.Contains(stderr, "lambda-microvm") {
+		t.Errorf("an unknown provider table = %q", stderr)
+	}
+	w = newWorld(t, "archs = [\"arm64\"]\n")
+	writeFile(t, w.config, "colour = 1\n"+mustRead(t, w.config))
+	if stderr := w.fails("ls"); !strings.Contains(stderr, "colour") || !strings.Contains(stderr, "line 1") {
+		t.Errorf("an unknown field = %q", stderr)
+	}
+	w = newWorld(t, "archs = [\"arm64\"]\n")
+	writeFile(t, w.config, strings.Replace(mustRead(t, w.config), `domain = "sbx.test"`, "domain = 5", 1))
+	if stderr := w.fails("ls"); !strings.Contains(stderr, "domain") || !strings.Contains(stderr, "line 2") {
+		t.Errorf("a wrong type = %q", stderr)
+	}
+	w = newWorld(t, "archs = [\"arm64\"]\n")
+	if stderr := w.fails("ls", "--provider", "nope"); !strings.Contains(stderr, "nope") || !strings.Contains(stderr, "lambda-microvm") {
+		t.Errorf("--provider nope = %q", stderr)
+	}
+	writeFile(t, w.config, strings.Replace(mustRead(t, w.config), `provider = "fake"`, "", 1))
+	if stderr := w.fails("ls"); !strings.Contains(stderr, "--provider") {
+		t.Errorf("no provider = %q", stderr)
+	}
+	if r := w.sbx("ls", "--provider", "fake"); r.code != 0 {
+		t.Errorf("--provider without a default = %+v", r)
+	}
+}
+
+func TestUsage(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\n")
+	for _, args := range [][]string{nil, {"frobnicate"}, {"exec", "--config", w.config, "abc"}, {"url"}} {
+		r := w.raw(args...)
+		if r.code != 2 || r.stdout != "" || r.stderr == "" {
+			t.Errorf("sbx %v = %+v; want usage on stderr and exit 2", args, r)
+		}
+	}
+}
+
+func TestDeployNeedsACommit(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\nroute = \"tcp://127.0.0.1:1\"\n")
+	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
+	if stderr := w.fails("deploy", "abc"); !strings.Contains(stderr, "git") {
+		t.Errorf("deploy outside a repository = %q; want git's refusal", stderr)
+	}
+}
+
+//----//
+// TESTS FOR ingress
+//----//
+
+func TestIngressRoutesPublicNamesAndStopsWhenIdle(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "hello from the guest") }))
+	t.Cleanup(upstream.Close)
+	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\nroute = %q\n", "tcp://"+strings.TrimPrefix(upstream.URL, "http://")))
+	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
+	certFile := selfSigned(t)
+	front := freeAddress(t)
+	writeFile(t, w.specArg, strings.Replace(sbxToml, "[ports.mqtt]\nprotocol = \"tls\"\nguest = 8883\npublic = 8883\n", "", 1))
+	writeFile(t, w.config, mustRead(t, w.config)+fmt.Sprintf("\n[ingress]\nlisten = %q\nidle = \"1s\"\ncert = %q\nkey = %q\n", front, certFile, certFile))
+
+	done := make(chan result, 1)
+	go func() { done <- w.sbx("ingress") }()
+
+	client := &http.Client{Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, front)
+		},
+	}}
+	var body []byte
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, err := client.Get("https://web-abc.sbx.test/")
+		if err == nil {
+			body, _ = io.ReadAll(resp.Body)
+			resp.Body.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the ingress never answered: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if string(body) != "hello from the guest" {
+		t.Errorf("web-abc answered %q", body)
+	}
+	client.CloseIdleConnections()
+	select {
+	case r := <-done:
+		if r.code != 0 || r.stdout != "" {
+			t.Errorf("ingress = %+v; want a clean idle stop and nothing on stdout", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the ingress did not stop when idle")
+	}
+}
+
+func freeAddress(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	return l.Addr().String()
+}
+
+func selfSigned(t *testing.T) string {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "*.sbx.test"},
+		DNSNames:     []string{"*.sbx.test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "wildcard.pem")
+	pemBody := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	pemBody = append(pemBody, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})...)
+	writeFile(t, path, string(pemBody))
+	return path
+}

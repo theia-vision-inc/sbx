@@ -43,18 +43,18 @@ const (
 
 var imageName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
-// Config names the AWS resources a lambda-microvm provider uses; the publish fields are needed only to publish.
+// Config is the CLI config's [providers.lambda-microvm] table: the AWS resources used, the publish ones only to publish.
 type Config struct {
-	Region           string
-	Image            string
-	Domain           string
-	Egress           []string
-	Repo             string
-	Bucket           string
-	BuildRole        string
-	BaseImage        string
-	BaseImageVersion string
-	MemoryMiB        int32
+	Region           string   `toml:"region"`
+	Image            string   `toml:"image"`
+	Domain           string   `toml:"domain"`
+	Egress           []string `toml:"egress"`
+	Repo             string   `toml:"repo"`
+	Bucket           string   `toml:"bucket"`
+	BuildRole        string   `toml:"build_role"`
+	BaseImage        string   `toml:"base_image"`
+	BaseImageVersion string   `toml:"base_image_version"`
+	MemoryMiB        int32    `toml:"memory_mib"`
 }
 
 type microvmAPI interface {

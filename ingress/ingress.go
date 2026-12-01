@@ -150,7 +150,7 @@ func (s *server) open(ctx context.Context, host string, port int) net.Conn {
 		slog.InfoContext(ctx, "Ingress refused a connection", "host", host, "port", port, "reason", "no route")
 		return nil
 	}
-	upstream, err := dial(ctx, route)
+	upstream, err := Dial(ctx, route)
 	if err != nil {
 		slog.InfoContext(ctx, "Ingress route failed", "host", host, "port", port, "error", err)
 		return nil
@@ -158,7 +158,8 @@ func (s *server) open(ctx context.Context, host string, port int) net.Conn {
 	return upstream
 }
 
-func dial(ctx context.Context, route Route) (net.Conn, error) {
+// Dial opens a byte stream to route: a WebSocket bridge carried as binary messages, or a direct TCP dial.
+func Dial(ctx context.Context, route Route) (net.Conn, error) {
 	endpoint, err := url.Parse(route.Endpoint)
 	if err != nil {
 		return nil, err

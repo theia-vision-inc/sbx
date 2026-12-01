@@ -11,5 +11,6 @@ Architecture decision records, one per topic, in [MADR](https://adr.github.io/ma
 | [0005](0005-ingress.md) | One ingress process fronts HTTPS with a wildcard and passes extra TLS ports through by SNI. |
 | [0006](0006-guest-agent.md) | A guest agent supervises the services and serves ready, exec, logs and deploy on port 19080. |
 | [0007](0007-vercel-provider.md) | vercel runs named, persistent Vercel Sandboxes over the REST API, cold-booted from a VCR image. |
-| [0009](0009-local-provider.md) | The local provider runs QEMU with HVF or KVM over a packaged golden. |
 | [0008](0008-modal-provider.md) | modal runs Modal Sandboxes on the VM runtime through Modal's Go SDK, cold-booted, with raw TCP tunnels. |
+| [0009](0009-local-provider.md) | The local provider runs QEMU with HVF or KVM over a packaged golden. |
+| [0010](0010-cli.md) | One `sbx` binary prints JSON, reads one config file and names providers in one registry. |
