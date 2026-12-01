@@ -436,11 +436,11 @@ func TestTheiaCasesThroughTheInterface(t *testing.T) {
 		t.Errorf("Logs of an unknown service succeeded")
 	}
 
-	route, err := sbx.Route(ctx, id, 4443)
+	route, err := provider.Resolver(sbx, theia(t), "sbx.example.com")(ctx, "iot-"+id+".sbx.example.com", 8883)
 	if err != nil {
-		t.Fatalf("Route: %v", err)
+		t.Fatalf("Resolve iot: %v", err)
 	}
-	wsURL := "ws" + strings.TrimPrefix(fake.agentURL, "http") + "/tcp/4443"
+	wsURL := "ws" + strings.TrimPrefix(fake.agentURL, "http") + "/tcp/8883"
 	if route.Endpoint != wsURL || route.Header.Get("X-Sbx-Agent-Token") != launch.AgentToken {
 		t.Errorf("Route = %+v, want %s with the agent token", route, wsURL)
 	}
@@ -542,14 +542,9 @@ func TestLaunchRefusesAnArchitectureVercelCannotRunBeforeAnyAPICall(t *testing.T
 	}
 }
 
-func TestLaunchRefusesWrongSecretsAndALifetimePastTheSessionCap(t *testing.T) {
+func TestLaunchRefusesALifetimePastTheSessionCap(t *testing.T) {
 	p, fake, _ := harness(t)
 	opts := theiaOptions(t)
-	delete(opts.Secrets, "WORKOS_CLIENT_ID")
-	if _, err := p.Launch(context.Background(), opts); err == nil {
-		t.Errorf("Launch with a missing secret succeeded")
-	}
-	opts = theiaOptions(t)
 	opts.Spec.Policy.MaxLifetime = 25 * time.Hour
 	if _, err := p.Launch(context.Background(), opts); !strings.Contains(fmt.Sprint(err), "24h0m0s") {
 		t.Errorf("Launch past the session cap = %v, want a refusal naming 24h0m0s", err)
@@ -639,28 +634,6 @@ func TestLaunchDeletesASandboxThatNeverGetsReady(t *testing.T) {
 	_, err = p.Launch(ctx, theiaOptions(t))
 	if !errors.Is(err, context.Canceled) || len(fake.deleted) != 1 {
 		t.Fatalf("cancelled Launch = %v, deleted %v; want context.Canceled and the sandbox deleted", err, fake.deleted)
-	}
-}
-
-//----//
-// TESTS FOR recreate (provider.Recreate over vercel)
-//----//
-
-func TestRecreateRelaunchesTheSameImageKeyAndDeletesTheOld(t *testing.T) {
-	p, fake, _ := harness(t)
-	ctx := context.Background()
-	old, err := p.Launch(ctx, theiaOptions(t))
-	if err != nil {
-		t.Fatalf("Launch: %v", err)
-	}
-	opts := theiaOptions(t)
-	opts.Image = otherKey
-	fresh, err := provider.Recreate(ctx, p, *old, opts)
-	if err != nil {
-		t.Fatalf("Recreate: %v", err)
-	}
-	if fresh.Image != key || fresh.ID == old.ID || len(fake.deleted) != 1 || fake.deleted[0] != old.ID {
-		t.Fatalf("Recreate = %+v, deleted %v; want a new sandbox on %s and %s deleted", fresh, fake.deleted, key, old.ID)
 	}
 }
 

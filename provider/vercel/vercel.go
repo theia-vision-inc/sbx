@@ -381,6 +381,10 @@ func (p *Provider) boot(ctx context.Context, op, id string, got *sandboxResponse
 	if err := p.call(ctx, http.MethodPost, "/v2/sandboxes/sessions/"+url.PathEscape(got.Session.ID)+"/cmd", nil, start, nil); err != nil {
 		return nil, fail(op, id, err)
 	}
+	agent, err := p.agent(op, id, got)
+	if err != nil {
+		return nil, err
+	}
 	waiting, cancel := context.WithTimeout(ctx, p.ready)
 	defer cancel()
 	var last error
@@ -392,13 +396,9 @@ func (p *Provider) boot(ctx context.Context, op, id string, got *sandboxResponse
 		if current.Sandbox.Status != "running" {
 			return nil, refuse(op, id, "sandbox %s before ready: %s", state(current.Sandbox.Status), current.Session.StopReason)
 		}
-		agent, err := p.agent(op, id, current)
-		if err != nil {
-			return nil, err
-		}
 		ready, err := agent.Ready(waiting)
 		if ready {
-			sandbox := p.toSandbox(current.Sandbox)
+			sandbox := toSandbox(current.Sandbox)
 			return &sandbox, nil
 		}
 		if err != nil {
@@ -428,11 +428,11 @@ func state(status string) string {
 	case "stopped":
 		return provider.StateSuspended
 	default:
-		return strings.ToLower(status)
+		return status
 	}
 }
 
-func (p *Provider) toSandbox(s sandboxJSON) provider.Sandbox {
+func toSandbox(s sandboxJSON) provider.Sandbox {
 	sandbox := provider.Sandbox{ID: s.Name, State: state(s.Status), Image: build.ImageKey(s.Tags[tagKey]), Arch: arch}
 	if s.ExpiresAt > 0 {
 		sandbox.Expires = time.UnixMilli(s.ExpiresAt).UTC()
@@ -455,12 +455,15 @@ func (p *Provider) sandbox(ctx context.Context, op, id string) (*sandboxResponse
 	return &got, nil
 }
 
-func (p *Provider) running(ctx context.Context, op, id string) (*sandboxResponse, error) {
+func (p *Provider) reach(ctx context.Context, op, id string) (*agentClient, error) {
 	got, err := p.sandbox(ctx, op, id)
-	if err == nil && got.Sandbox.Status != "running" {
+	if err != nil {
+		return nil, err
+	}
+	if got.Sandbox.Status != "running" {
 		return nil, refuse(op, id, "sandbox is %s; resume it first", state(got.Sandbox.Status))
 	}
-	return got, err
+	return p.agent(op, id, got)
 }
 
 func (p *Provider) agent(op, id string, got *sandboxResponse) (*agentClient, error) {
@@ -478,7 +481,7 @@ func (p *Provider) Get(ctx context.Context, id string) (*provider.Sandbox, error
 	if err != nil {
 		return nil, err
 	}
-	sandbox := p.toSandbox(got.Sandbox)
+	sandbox := toSandbox(got.Sandbox)
 	return &sandbox, nil
 }
 
@@ -497,9 +500,7 @@ func (p *Provider) List(ctx context.Context) ([]provider.Sandbox, error) {
 			return nil, fail("list", "", err)
 		}
 		for _, s := range page.Sandboxes {
-			if s.Tags[tagRepository] == p.repository() {
-				sandboxes = append(sandboxes, p.toSandbox(s))
-			}
+			sandboxes = append(sandboxes, toSandbox(s))
 		}
 		if page.Pagination.Next == nil {
 			return sandboxes, nil
@@ -558,11 +559,7 @@ func (p *Provider) Terminate(ctx context.Context, id string) error {
 
 // Exec runs command in the sandbox through its guest agent and returns the exit code.
 func (p *Provider) Exec(ctx context.Context, id string, command []string, env map[string]string, stdout, stderr io.Writer) (int, error) {
-	got, err := p.running(ctx, "exec", id)
-	if err != nil {
-		return 0, err
-	}
-	agent, err := p.agent("exec", id, got)
+	agent, err := p.reach(ctx, "exec", id)
 	if err != nil {
 		return 0, err
 	}
@@ -575,11 +572,7 @@ func (p *Provider) Exec(ctx context.Context, id string, command []string, env ma
 
 // Logs writes a service's log lines through the guest agent, following them while follow is set.
 func (p *Provider) Logs(ctx context.Context, id, service string, follow bool, w io.Writer) error {
-	got, err := p.running(ctx, "logs", id)
-	if err != nil {
-		return err
-	}
-	agent, err := p.agent("logs", id, got)
+	agent, err := p.reach(ctx, "logs", id)
 	if err != nil {
 		return err
 	}
@@ -591,21 +584,10 @@ func (p *Provider) Logs(ctx context.Context, id, service string, follow bool, w 
 
 // Route reaches a guest port through the sandbox's public route to the guest agent's TCP-over-WebSocket bridge.
 func (p *Provider) Route(ctx context.Context, id string, guestPort int) (provider.Route, error) {
-	got, err := p.running(ctx, "route", id)
+	agent, err := p.reach(ctx, "route", id)
 	if err != nil {
 		return provider.Route{}, err
 	}
-	agent, err := p.agent("route", id, got)
-	if err != nil {
-		return provider.Route{}, err
-	}
-	u, err := url.Parse(agent.base)
-	if err != nil {
-		return provider.Route{}, fail("route", id, err)
-	}
-	scheme := "wss"
-	if u.Scheme == "http" {
-		scheme = "ws"
-	}
-	return provider.Route{Endpoint: fmt.Sprintf("%s://%s/tcp/%d", scheme, u.Host, guestPort), Header: agent.header}, nil
+	endpoint := "ws" + strings.TrimPrefix(agent.base, "http") + "/tcp/" + strconv.Itoa(guestPort)
+	return provider.Route{Endpoint: endpoint, Header: agent.header}, nil
 }
