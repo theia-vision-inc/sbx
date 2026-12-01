@@ -4,10 +4,10 @@ The `modal` provider: each sandbox is a Modal Sandbox on Modal's VM runtime, whi
 
 | File | What it does |
 | :--- | :--- |
-| `modal.go` | `Config`, `New` and `Provider`: publishing an image key as a named Modal image, launch with the launch config on stdin, its readiness wait and cleanup, get, list and idempotent terminate of this App's sandboxes only, suspend and resume refused, exec and logs through the guest agent, and raw TCP routes; every Modal failure becomes a `provider.Error` with Modal's code and message. |
+| `modal.go` | `Config`, `New` and `Provider`: the provider interface over Modal, with the launch config on stdin, exec and logs through the guest agent, and raw TCP routes; every Modal failure becomes a `provider.Error` with Modal's code and message. |
 | `sdk.go` | The SDK adapter behind the provider's narrow `modalAPI` interface, under one Modal App it creates on first use, and `vmRuntime`, the gRPC interceptor that asks Modal for the VM runtime on each sandbox create. |
 | `agent.go` | The guest agent's HTTP API as the provider calls it through the encrypted tunnel with the agent token: `/healthz`, `/exec` and `/logs`, reading their NDJSON streams. |
-| `modal_test.go` | The Acceptance cases through the `provider.Provider` interface against a fake Modal and an `httptest` TLS agent: capabilities, launch to terminate, the device port through `provider.Resolver`, policy defaults and the 24-hour cap, recreate near the cap, suspend and resume refused, Modal's code and message kept, cleanup of a launch that never gets ready, publish's cache hit, build and refusals, the config `New` refuses, and the VM runtime interceptor. |
+| `modal_test.go` | The Acceptance cases through the `provider.Provider` interface against a fake Modal and an `httptest` TLS agent, the device port through `provider.Resolver`, each refusal, Modal's code and message kept, cleanup of a launch that never gets ready, and the VM runtime interceptor. |
 
 ## What you set up on Modal
 
@@ -23,4 +23,4 @@ The `modal` provider: each sandbox is a Modal Sandbox on Modal's VM runtime, whi
 
 ## What the guest receives
 
-Modal runs `/bin/sh -c` with a short script that writes the launch config, sent as one JSON line on the sandbox's stdin, to `/run/sbx/launch.json` with mode 0600, then runs `Agent`. The launch config carries Modal's sandbox id and a fresh agent token, because Modal's tunnels are public; the provider keeps the token, the App, the image key and the expiry as sandbox tags so that a later call can find them.
+Modal runs `/bin/sh -c` with a short script that writes the launch config, sent as one JSON line on the sandbox's stdin, to `/run/sbx/launch.json` with mode 0600, then runs `Agent`. The launch config carries Modal's sandbox id and a fresh agent token, because Modal's tunnels are public.

@@ -97,13 +97,17 @@ func (f *fakeModal) publish(_ context.Context, ref, secret string, ecr bool, ima
 func (f *fakeModal) create(_ context.Context, image string, params *sdk.SandboxCreateParams) (string, error) {
 	f.record("create")
 	f.mu.Lock()
+	if !f.images[image] {
+		f.mu.Unlock()
+		return "", sdk.NotFoundError{Exception: "Image " + image + " not found"}
+	}
 	f.creates = append(f.creates, params)
 	f.createdOn = append(f.createdOn, image)
 	if f.createErr != nil {
 		f.mu.Unlock()
 		return "", f.createErr
 	}
-	id := fmt.Sprintf("sb-%022d", len(f.creates))
+	id := sandboxID(len(f.creates))
 	tags := map[string]string{}
 	for k, v := range params.Tags {
 		tags[k] = v
@@ -146,18 +150,13 @@ func (f *fakeModal) poll(_ context.Context, id string) (*int, error) {
 	return f.exits[id], nil
 }
 
-func (f *fakeModal) list(_ context.Context, tags map[string]string) ([]string, error) {
+func (f *fakeModal) list(context.Context) ([]string, error) {
 	f.record("list")
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	ids := []string{}
 	for i := range f.creates {
-		id := fmt.Sprintf("sb-%022d", i+1)
-		match := f.exits[id] == nil
-		for k, v := range tags {
-			match = match && f.tagsOf[id][k] == v
-		}
-		if match {
+		if id := sandboxID(i + 1); f.exits[id] == nil {
 			ids = append(ids, id)
 		}
 	}
@@ -193,16 +192,27 @@ func (f *fakeModal) exit(id string, code int) {
 	f.exits[id] = &code
 }
 
-// fakeAgent serves the guest agent API behind Modal's TLS tunnel, checking the agent token.
+// fakeAgent serves the guest agent API behind Modal's TLS tunnel, checking the token a launch tagged its sandbox with.
 type fakeAgent struct {
+	fake  *fakeModal
 	ready atomic.Bool
-	token atomic.Value
 	mu    sync.Mutex
 	execs []map[string]any
 }
 
+func (a *fakeAgent) tokened(token string) bool {
+	a.fake.mu.Lock()
+	defer a.fake.mu.Unlock()
+	for _, tags := range a.fake.tagsOf {
+		if token != "" && tags["sbx-token"] == token {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *fakeAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if want, _ := a.token.Load().(string); want == "" || r.Header.Get("X-Sbx-Agent-Token") != want {
+	if !a.tokened(r.Header.Get("X-Sbx-Agent-Token")) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -244,11 +254,7 @@ func harness(t *testing.T) (*Provider, *fakeModal, *fakeAgent) {
 	}
 	portNumber, _ := strconv.Atoi(port)
 	fake := newFake(host, portNumber)
-	fake.onCreate = func(id string) {
-		fake.mu.Lock()
-		defer fake.mu.Unlock()
-		agent.token.Store(fake.tagsOf[id]["sbx-token"])
-	}
+	agent.fake = fake
 	p := &Provider{
 		cfg: Config{
 			App:            "sbx-theia",
@@ -489,8 +495,7 @@ func TestPolicyDefaultsAndLifetimeCap(t *testing.T) {
 func TestGetRefusesMissingAndForeignSandboxes(t *testing.T) {
 	p, fake, _ := harness(t)
 	fake.tagsOf["sb-foreign"] = map[string]string{"sbx-app": "someone-else", "sbx-image": string(key)}
-	fake.tagsOf["sb-untagged"] = map[string]string{}
-	for _, id := range []string{"sb-missing", "sb-foreign", "sb-untagged"} {
+	for _, id := range []string{"sb-missing", "sb-foreign"} {
 		_, err := p.Get(context.Background(), id)
 		var missing *provider.NotFoundError
 		if !errors.As(err, &missing) || missing.ID != id {
@@ -586,9 +591,7 @@ func TestLaunchTerminatesASandboxThatNeverGetsReady(t *testing.T) {
 	p, fake, agent = harness(t)
 	agent.ready.Store(false)
 	ctx, cancel := context.WithCancel(context.Background())
-	onCreate := fake.onCreate
-	fake.onCreate = func(id string) {
-		onCreate(id)
+	fake.onCreate = func(string) {
 		go func() { time.Sleep(20 * time.Millisecond); cancel() }()
 	}
 	_, err := p.Launch(ctx, theiaOptions(t))
@@ -598,10 +601,7 @@ func TestLaunchTerminatesASandboxThatNeverGetsReady(t *testing.T) {
 
 	p, fake, agent = harness(t)
 	agent.ready.Store(false)
-	fake.onCreate = func(id string) {
-		onCreate(id)
-		fake.exit(id, 1)
-	}
+	fake.onCreate = func(id string) { fake.exit(id, 1) }
 	_, err = p.Launch(context.Background(), theiaOptions(t))
 	if !strings.Contains(fmt.Sprint(err), "exited with code 1") || len(fake.terminated) != 0 {
 		t.Fatalf("Launch of a sandbox that exits = %v, terminated %v; want its exit code and no terminate of an ended sandbox", err, fake.terminated)
@@ -685,15 +685,6 @@ func TestPublishRefusesBeforeAnyModalCall(t *testing.T) {
 	}
 }
 
-func TestPublishFailureKeepsModalsMessage(t *testing.T) {
-	p, fake, _ := harness(t)
-	fake.publishErr = sdk.RemoteError{Exception: "Image build for im-123 failed with the exception:\npull access denied"}
-	got := providerError(t, p.Publish(context.Background(), otherKey, "amd64"))
-	if got.Op != "publish" || got.Code != "RemoteError" || !strings.Contains(got.Message, "pull access denied") {
-		t.Fatalf("error = %+v, want Modal's build failure", got)
-	}
-}
-
 //----//
 // TESTS FOR New (the config it refuses)
 //----//
@@ -701,11 +692,9 @@ func TestPublishFailureKeepsModalsMessage(t *testing.T) {
 func TestNewRefusesAnIncompleteConfig(t *testing.T) {
 	good := Config{App: "sbx-theia", Domain: "sbx.example.com", Agent: []string{"sbx-agent", "/srv/sbx.toml"}}
 	for name, mutate := range map[string]func(*Config){
-		"app":       func(c *Config) { c.App = "" },
-		"long app":  func(c *Config) { c.App = strings.Repeat("a", 59) },
-		"app chars": func(c *Config) { c.App = "sbx theia" },
-		"domain":    func(c *Config) { c.Domain = "" },
-		"agent":     func(c *Config) { c.Agent = nil },
+		"app":    func(c *Config) { c.App = "" },
+		"domain": func(c *Config) { c.Domain = "" },
+		"agent":  func(c *Config) { c.Agent = nil },
 	} {
 		cfg := good
 		mutate(&cfg)

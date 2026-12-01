@@ -10,9 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -40,8 +38,6 @@ const (
 // bootScript writes the launch config arriving on stdin to the agent's launch file, then runs the image's agent command.
 const bootScript = `mkdir -p /run/sbx && (umask 077 && cat > /run/sbx/launch.json) && exec "$@"`
 
-var appName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,58}$`)
-
 // Config names the Modal App and image a modal provider uses; Repo and RegistrySecret are needed only to publish.
 type Config struct {
 	App            string
@@ -60,7 +56,7 @@ type modalAPI interface {
 	stdin(ctx context.Context, id string, data []byte) error
 	tags(ctx context.Context, id string) (map[string]string, error)
 	poll(ctx context.Context, id string) (*int, error)
-	list(ctx context.Context, tags map[string]string) ([]string, error)
+	list(ctx context.Context) ([]string, error)
 	tunnels(ctx context.Context, id string, timeout time.Duration) (map[int]*sdk.Tunnel, error)
 	terminate(ctx context.Context, id string) error
 }
@@ -79,8 +75,8 @@ var _ provider.Provider = (*Provider)(nil)
 // New returns a provider for cfg, authenticated by Modal's token from MODAL_TOKEN_ID and MODAL_TOKEN_SECRET or ~/.modal.toml.
 func New(cfg Config) (*Provider, error) {
 	switch {
-	case !appName.MatchString(cfg.App):
-		return nil, refuse("config", "", "app %q must be a Modal name of 1 to 58 letters, digits, -, _ or .", cfg.App)
+	case cfg.App == "":
+		return nil, refuse("config", "", "needs the Modal App name sandboxes run under")
 	case cfg.Domain == "":
 		return nil, refuse("config", "", "needs the public domain sandboxes are named under")
 	case len(cfg.Agent) == 0:
@@ -212,22 +208,13 @@ func (p *Provider) Launch(ctx context.Context, opts provider.LaunchOptions) (*pr
 	if err != nil {
 		return nil, refuse("launch", "", "%v", err)
 	}
-	image := p.image(opts.Image)
-	found, err := p.api.published(ctx, image)
-	if err != nil {
-		return nil, fail("launch", "", err)
-	}
-	if !found {
-		return nil, refuse("launch", "", "image %s is not published as Modal image %s; publish it first", opts.Image, image)
-	}
 	expires := time.Now().Add(lifetime).UTC().Truncate(time.Second)
 	guestPorts := []int{}
 	for _, port := range opts.Spec.Ports {
-		if !slices.Contains(guestPorts, port.Guest) {
-			guestPorts = append(guestPorts, port.Guest)
-		}
+		guestPorts = append(guestPorts, port.Guest)
 	}
 	slices.Sort(guestPorts)
+	guestPorts = slices.Compact(guestPorts)
 	params := &sdk.SandboxCreateParams{
 		Command:          append([]string{"/bin/sh", "-c", bootScript, "sbx-boot"}, p.cfg.Agent...),
 		Timeout:          lifetime,
@@ -245,7 +232,11 @@ func (p *Provider) Launch(ctx context.Context, opts provider.LaunchOptions) (*pr
 	if len(p.cfg.Egress) > 0 {
 		params.OutboundDomainAllowlist = &sdk.Allowlist{Entries: p.cfg.Egress}
 	}
+	image := p.image(opts.Image)
 	id, err := p.api.create(ctx, image, params)
+	if missing(err) {
+		return nil, refuse("launch", "", "image %s is not published as Modal image %s; publish it first", opts.Image, image)
+	}
 	if err != nil {
 		return nil, fail("launch", "", err)
 	}
@@ -270,7 +261,7 @@ func (p *Provider) awaitReady(ctx context.Context, id, agentToken string) error 
 	if err != nil {
 		return fail("launch", id, err)
 	}
-	agent, err := p.agent("launch", id, tunnels, agentToken)
+	agent, err := p.agent("launch", id, tunnels[agentPort], agentToken)
 	if err != nil {
 		return err
 	}
@@ -323,13 +314,13 @@ func (p *Provider) owned(ctx context.Context, op, id string) (map[string]string,
 	if err != nil {
 		return nil, fail(op, id, err)
 	}
-	if tags[tagApp] != p.cfg.App || tags[tagImage] == "" {
+	if tags[tagApp] != p.cfg.App {
 		return nil, &provider.NotFoundError{ID: id}
 	}
 	return tags, nil
 }
 
-func (p *Provider) sandbox(id, state string, tags map[string]string) provider.Sandbox {
+func sandbox(id, state string, tags map[string]string) provider.Sandbox {
 	expires, _ := time.Parse(time.RFC3339, tags[tagExpires])
 	return provider.Sandbox{ID: id, State: state, Image: build.ImageKey(tags[tagImage]), Arch: arch, Expires: expires}
 }
@@ -348,13 +339,13 @@ func (p *Provider) Get(ctx context.Context, id string) (*provider.Sandbox, error
 	if code != nil {
 		state = provider.StateTerminated
 	}
-	sandbox := p.sandbox(id, state, tags)
-	return &sandbox, nil
+	found := sandbox(id, state, tags)
+	return &found, nil
 }
 
 // List returns the App's running sbx sandboxes.
 func (p *Provider) List(ctx context.Context) ([]provider.Sandbox, error) {
-	ids, err := p.api.list(ctx, map[string]string{tagApp: p.cfg.App})
+	ids, err := p.api.list(ctx)
 	if err != nil {
 		return nil, fail("list", "", err)
 	}
@@ -368,7 +359,7 @@ func (p *Provider) List(ctx context.Context) ([]provider.Sandbox, error) {
 		if err != nil {
 			return nil, err
 		}
-		sandboxes = append(sandboxes, p.sandbox(id, provider.StateRunning, tags))
+		sandboxes = append(sandboxes, sandbox(id, provider.StateRunning, tags))
 	}
 	return sandboxes, nil
 }
@@ -406,6 +397,7 @@ func (p *Provider) Terminate(ctx context.Context, id string) error {
 	return nil
 }
 
+// live returns the tunnels and agent token of a running sandbox of this App's.
 func (p *Provider) live(ctx context.Context, op, id string) (map[int]*sdk.Tunnel, string, error) {
 	tags, err := p.owned(ctx, op, id)
 	if err != nil {
@@ -425,21 +417,24 @@ func (p *Provider) live(ctx context.Context, op, id string) (map[int]*sdk.Tunnel
 	return tunnels, tags[tagToken], nil
 }
 
-func (p *Provider) agent(op, id string, tunnels map[int]*sdk.Tunnel, agentToken string) (*agentClient, error) {
-	tunnel, ok := tunnels[agentPort]
-	if !ok {
-		return nil, refuse(op, id, "has no tunnel to the guest agent's port %d among %v", agentPort, slices.Sorted(maps.Keys(tunnels)))
+func (p *Provider) agent(op, id string, tunnel *sdk.Tunnel, agentToken string) (*agentClient, error) {
+	if tunnel == nil {
+		return nil, refuse(op, id, "has no tunnel to the guest agent's port %d", agentPort)
 	}
 	return &agentClient{base: tunnel.URL(), header: http.Header{tokenHeader: {agentToken}}, client: p.client}, nil
 }
 
+func (p *Provider) liveAgent(ctx context.Context, op, id string) (*agentClient, error) {
+	tunnels, agentToken, err := p.live(ctx, op, id)
+	if err != nil {
+		return nil, err
+	}
+	return p.agent(op, id, tunnels[agentPort], agentToken)
+}
+
 // Exec runs command in the sandbox through its guest agent and returns the exit code.
 func (p *Provider) Exec(ctx context.Context, id string, command []string, env map[string]string, stdout, stderr io.Writer) (int, error) {
-	tunnels, agentToken, err := p.live(ctx, "exec", id)
-	if err != nil {
-		return 0, err
-	}
-	agent, err := p.agent("exec", id, tunnels, agentToken)
+	agent, err := p.liveAgent(ctx, "exec", id)
 	if err != nil {
 		return 0, err
 	}
@@ -452,11 +447,7 @@ func (p *Provider) Exec(ctx context.Context, id string, command []string, env ma
 
 // Logs writes a service's log lines through the guest agent, following them while follow is set.
 func (p *Provider) Logs(ctx context.Context, id, service string, follow bool, w io.Writer) error {
-	tunnels, agentToken, err := p.live(ctx, "logs", id)
-	if err != nil {
-		return err
-	}
-	agent, err := p.agent("logs", id, tunnels, agentToken)
+	agent, err := p.liveAgent(ctx, "logs", id)
 	if err != nil {
 		return err
 	}

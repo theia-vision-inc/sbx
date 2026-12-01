@@ -111,12 +111,12 @@ func (m *modalSDK) poll(ctx context.Context, id string) (*int, error) {
 	return sandbox.Poll(ctx, nil)
 }
 
-func (m *modalSDK) list(ctx context.Context, tags map[string]string) ([]string, error) {
+func (m *modalSDK) list(ctx context.Context) ([]string, error) {
 	app, err := m.application(ctx)
 	if err != nil {
 		return nil, err
 	}
-	sandboxes, err := m.client.Sandboxes.List(ctx, &sdk.SandboxListParams{AppID: app.AppID, Tags: tags})
+	sandboxes, err := m.client.Sandboxes.List(ctx, &sdk.SandboxListParams{AppID: app.AppID})
 	if err != nil {
 		return nil, err
 	}
