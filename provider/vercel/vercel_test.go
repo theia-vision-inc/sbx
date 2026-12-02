@@ -73,6 +73,7 @@ type fakeVercel struct {
 	dropCreate     bool
 	failOnCmd      string
 	stallPrepared  bool
+	rejectSnapshot bool
 	snapshots      []fakeSnapshot
 	snapshotsTaken []map[string]any
 }
@@ -178,6 +179,10 @@ func (f *fakeVercel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s := f.bySession(strings.TrimSuffix(strings.TrimPrefix(path, "/v3/sandboxes/sessions/"), "/snapshot"))
 		if s == nil || s.Status != "running" {
 			f.answer(w, http.StatusGone, vercelError("sandbox_stopped", "The session is not running."))
+			return
+		}
+		if f.rejectSnapshot {
+			f.answer(w, http.StatusBadRequest, vercelError("snapshot_failed", "The snapshot could not be taken."))
 			return
 		}
 		f.snapshotsTaken = append(f.snapshotsTaken, body)
@@ -981,6 +986,45 @@ func TestPublishFailsWhenPrepareTimesOut(t *testing.T) {
 	}
 	if fmt.Sprint(fake.deleted) != "["+prepared+"]" || len(fake.snapshotsTaken) != 0 {
 		t.Errorf("deleted %v and took %d snapshots, want the prepare sandbox deleted and no snapshot", fake.deleted, len(fake.snapshotsTaken))
+	}
+}
+
+func TestEachPrepareGetsItsOwnToken(t *testing.T) {
+	p, fake, _ := harness(t)
+	registries(t, p)
+	fake.snapshots = nil
+	if err := p.Publish(context.Background(), key, "amd64"); err != nil {
+		t.Fatalf("first Publish: %v", err)
+	}
+	fake.snapshots = nil
+	if err := p.Publish(context.Background(), key, "amd64"); err != nil {
+		t.Fatalf("second Publish: %v", err)
+	}
+	if len(fake.creates) != 2 {
+		t.Fatalf("creates = %d, want two prepares", len(fake.creates))
+	}
+	var tokens []string
+	for _, create := range fake.creates {
+		env, _ := create["env"].(map[string]any)
+		token, _ := env["SBX_AGENT_TOKEN"].(string)
+		tokens = append(tokens, token)
+	}
+	if tokens[0] == "" || tokens[0] == tokens[1] {
+		t.Errorf("prepare tokens = %q, want two different fresh tokens", tokens)
+	}
+}
+
+func TestPublishDeletesThePrepareWhenVercelRejectsTheSnapshot(t *testing.T) {
+	p, fake, _ := harness(t)
+	registries(t, p)
+	fake.snapshots = nil
+	fake.rejectSnapshot = true
+	err := p.Publish(context.Background(), key, "amd64")
+	if got := providerError(t, err); got.Op != "publish" || got.Code != "snapshot_failed" {
+		t.Fatalf("Publish = %v, want Vercel's snapshot_failed", err)
+	}
+	if fmt.Sprint(fake.deleted) != "["+prepared+"]" || len(fake.snapshots) != 0 {
+		t.Errorf("deleted %v and kept snapshots %v, want the prepare sandbox deleted and no snapshot", fake.deleted, fake.snapshots)
 	}
 }
 

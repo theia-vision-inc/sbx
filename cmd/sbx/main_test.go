@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -1021,6 +1022,86 @@ func TestForwardSurvivesARefusedConnection(t *testing.T) {
 	startEcho(t, guest)
 	if !echoes(t, listen) {
 		t.Error("the forward did not carry a connection after an earlier one was refused")
+	}
+}
+
+func TestForwardSurvivesAFailedRouteLookup(t *testing.T) {
+	guest := freeAddress(t)
+	startEcho(t, guest)
+	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\n[providers.fake.routes]\n9222 = %q\n", "tcp://"+guest))
+	running := `{"sandboxes":[{"ID":"abc","State":"running"}]}`
+	writeFile(t, w.state, running)
+	listen := startForward(t, w, "abc", "9222")
+	writeFile(t, w.state, `{"sandboxes":[]}`)
+	if echoes(t, listen) {
+		t.Fatal("a connection whose route lookup failed echoed")
+	}
+	writeFile(t, w.state, running)
+	if !echoes(t, listen) {
+		t.Error("the forward did not carry a connection after a failed route lookup")
+	}
+}
+
+func TestForwardClosesBothPeersWhenCancelled(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	guestClosed := make(chan struct{})
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = io.Copy(io.Discard, c)
+		close(guestClosed)
+	}()
+	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\n[providers.fake.routes]\n9222 = %q\n", "tcp://"+l.Addr().String()))
+	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
+	ctx, cancel := context.WithCancel(context.Background())
+	stdout := &lockedBuffer{}
+	done := make(chan int, 1)
+	go func() {
+		done <- run(ctx, []string{"forward", "--config", w.config, "--spec", w.specArg, "abc", "9222"}, system{stdout: stdout, stderr: io.Discard, lookupEnv: w.lookupEnv, build: w.buildCLI})
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.HasSuffix(stdout.String(), "\n") {
+		if time.Now().After(deadline) {
+			t.Fatal("sbx forward never printed its listen address")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	listen := decode[struct {
+		Listen string `json:"listen"`
+	}](t, result{stdout: stdout.String()}).Listen
+	client, err := net.Dial("tcp", listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if _, err := client.Write([]byte("open")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Errorf("sbx forward exited %d after its context ended; want 0", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("sbx forward did not stop when its context ended")
+	}
+	client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := client.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("client read after cancel = %v; want the connection closed", err)
+	}
+	select {
+	case <-guestClosed:
+	case <-time.After(5 * time.Second):
+		t.Error("the guest side of the tunnel stayed open after cancel")
 	}
 }
 
