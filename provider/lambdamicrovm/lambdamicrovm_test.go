@@ -927,6 +927,19 @@ func TestPublishCreatesTheImageFromTheBuiltOCIImage(t *testing.T) {
 	}
 }
 
+func TestImageReadyHookUsesTheMaximumTimeout(t *testing.T) {
+	p, fake, _ := harness(t)
+	fake.imageExists = false
+	fake.versions = nil
+	fake.buildStates = []types.MicrovmImageVersionState{types.MicrovmImageVersionStateSuccessful}
+	if err := p.Publish(context.Background(), key, "arm64"); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if got := aws.ToInt32(fake.creates[0].Hooks.MicrovmImageHooks.ReadyTimeoutInSeconds); got != 3600 {
+		t.Errorf("ReadyTimeoutInSeconds = %d, want 3600", got)
+	}
+}
+
 func TestPublishUpdatesAnExistingImageAndReportsAFailedBuild(t *testing.T) {
 	p, fake, _ := harness(t)
 	fake.versions = []types.MicrovmImageVersionSummary{version("1", otherKey, types.MicrovmImageVersionStateSuccessful)}

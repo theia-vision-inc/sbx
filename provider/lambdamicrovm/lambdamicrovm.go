@@ -259,7 +259,7 @@ func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch st
 	hooks := &types.Hooks{
 		Port:              aws.Int32(agentPort),
 		MicrovmHooks:      &types.MicrovmHooks{Run: types.HookStateEnabled, RunTimeoutInSeconds: aws.Int32(60)},
-		MicrovmImageHooks: &types.MicrovmImageHooks{Ready: types.HookStateEnabled, ReadyTimeoutInSeconds: aws.Int32(1800), Validate: types.HookStateDisabled},
+		MicrovmImageHooks: &types.MicrovmImageHooks{Ready: types.HookStateEnabled, ReadyTimeoutInSeconds: aws.Int32(3600), Validate: types.HookStateDisabled},
 	}
 	capabilities := []types.Capability{types.CapabilityAll}
 	image, err := p.imageARN(ctx, "publish")
