@@ -158,7 +158,6 @@ func (c *config) need(field, value, message string) error {
 
 var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-// launchEnv is the provider's env table: the variables every sandbox launched on it gets, none of them a secret of the spec.
 func (c *config) launchEnv(name string, secrets []string) (map[string]string, error) {
 	raw, ok := c.Providers[name]["env"]
 	if !ok {
