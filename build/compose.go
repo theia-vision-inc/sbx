@@ -110,11 +110,7 @@ func guestLayer(agent, specFile []byte) ([]byte, error) {
 		mode int64
 		body []byte
 	}{{AgentPath, 0o755, agent}, {SpecPath, 0o644, specFile}} {
-		header := &tar.Header{Typeflag: tar.TypeReg, Name: file.path[1:], Mode: file.mode, Size: int64(len(file.body)), ModTime: time.Unix(0, 0)}
-		if err := tw.WriteHeader(header); err != nil {
-			return nil, err
-		}
-		if _, err := tw.Write(file.body); err != nil {
+		if err := writeEntry(tw, file.path[1:], file.mode, int64(len(file.body)), bytes.NewReader(file.body)); err != nil {
 			return nil, err
 		}
 	}
@@ -142,10 +138,7 @@ func imagesLayer(scratch string, pull []string, options []remote.Option) (string
 		}
 		info, err := f.Stat()
 		if err == nil {
-			err = tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: fmt.Sprintf("%s/%d.tar", ImagesPath[1:], i), Mode: 0o644, Size: info.Size(), ModTime: time.Unix(0, 0)})
-		}
-		if err == nil {
-			_, err = io.Copy(tw, f)
+			err = writeEntry(tw, fmt.Sprintf("%s/%d.tar", ImagesPath[1:], i), 0o644, info.Size(), f)
 		}
 		f.Close()
 		if err != nil {
@@ -196,20 +189,13 @@ func writeArchive(path, ref string, options []remote.Option) error {
 	}
 	defer out.Close()
 	tw := tar.NewWriter(out)
-	file := func(name string, size int64, body io.Reader) error {
-		if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: name, Mode: 0o644, Size: size, ModTime: time.Unix(0, 0)}); err != nil {
-			return err
-		}
-		_, err := io.Copy(tw, body)
-		return err
-	}
 	blob := func(digest v1.Hash, body []byte) error {
-		return file("blobs/"+digest.Algorithm+"/"+digest.Hex, int64(len(body)), bytes.NewReader(body))
+		return writeEntry(tw, blobPath(digest), 0o644, int64(len(body)), bytes.NewReader(body))
 	}
-	if err := file("oci-layout", int64(len(ociLayout)), strings.NewReader(ociLayout)); err != nil {
+	if err := writeEntry(tw, "oci-layout", 0o644, int64(len(ociLayout)), strings.NewReader(ociLayout)); err != nil {
 		return err
 	}
-	if err := file("index.json", int64(len(index)), bytes.NewReader(index)); err != nil {
+	if err := writeEntry(tw, "index.json", 0o644, int64(len(index)), bytes.NewReader(index)); err != nil {
 		return err
 	}
 	if root.MediaType.IsIndex() {
@@ -232,7 +218,7 @@ func writeArchive(path, ref string, options []remote.Option) error {
 		return err
 	}
 	for _, layer := range layers {
-		if err := writeLayer(layer, file); err != nil {
+		if err := writeLayer(tw, layer); err != nil {
 			return &RegistryError{Ref: ref, Err: err}
 		}
 	}
@@ -242,7 +228,7 @@ func writeArchive(path, ref string, options []remote.Option) error {
 	return out.Close()
 }
 
-func writeLayer(layer v1.Layer, file func(string, int64, io.Reader) error) error {
+func writeLayer(tw *tar.Writer, layer v1.Layer) error {
 	digest, err := layer.Digest()
 	if err != nil {
 		return err
@@ -256,7 +242,20 @@ func writeLayer(layer v1.Layer, file func(string, int64, io.Reader) error) error
 		return err
 	}
 	defer body.Close()
-	return file("blobs/"+digest.Algorithm+"/"+digest.Hex, size, body)
+	return writeEntry(tw, blobPath(digest), 0o644, size, body)
+}
+
+func blobPath(digest v1.Hash) string {
+	return "blobs/" + digest.Algorithm + "/" + digest.Hex
+}
+
+// writeEntry writes a regular file owned by root with a fixed time, so the tar is reproducible.
+func writeEntry(tw *tar.Writer, name string, mode, size int64, body io.Reader) error {
+	if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: name, Mode: mode, Size: size, ModTime: time.Unix(0, 0)}); err != nil {
+		return err
+	}
+	_, err := io.Copy(tw, body)
+	return err
 }
 
 const ociLayout = `{"imageLayoutVersion":"1.0.0"}`

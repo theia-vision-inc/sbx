@@ -339,20 +339,11 @@ func (p *Provider) prepare(ctx context.Context, op string, key build.ImageKey) (
 	started := time.Now()
 	slog.InfoContext(ctx, "Preparing the image's seeded snapshot", "sandbox_id", name, "image", p.image(key))
 	prepareToken := token()
-	req := createRequest{
-		ProjectID:          p.project,
-		Name:               name,
-		Image:              p.image(key),
-		Ports:              []int{agentPort},
-		Env:                map[string]string{tokenEnv: prepareToken},
-		Timeout:            min(p.prepareTimeout+p.ready, maxSession).Milliseconds(),
-		Persistent:         true,
-		SnapshotExpiration: keptPrepared.Milliseconds(),
-		KeepLastSnapshots:  keepLast{Count: 1},
-	}
-	if p.cfg.VCPUs > 0 {
-		req.Resources = &resources{VCPUs: p.cfg.VCPUs}
-	}
+	req := p.newRequest(name)
+	req.Image = p.image(key)
+	req.Env = map[string]string{tokenEnv: prepareToken}
+	req.Timeout = min(p.prepareTimeout+p.ready, maxSession).Milliseconds()
+	req.SnapshotExpiration = keptPrepared.Milliseconds()
 	created, err := p.create(ctx, op, req)
 	if err != nil {
 		return "", p.abandon(ctx, name, err)
@@ -425,22 +416,13 @@ func (p *Provider) Launch(ctx context.Context, opts provider.LaunchOptions) (*pr
 	if err != nil {
 		return nil, err
 	}
-	req := createRequest{
-		ProjectID:         p.project,
-		Name:              id,
-		Source:            &source{Type: "snapshot", SnapshotID: snapshot},
-		Ports:             []int{agentPort},
-		Timeout:           millis(policy.MaxLifetime, maxSession),
-		Env:               map[string]string{launchEnv: string(payload)},
-		Tags:              map[string]string{tagRepository: p.repository(), tagKey: string(opts.Image), tagToken: agentToken},
-		Persistent:        true,
-		KeepLastSnapshots: keepLast{Count: 1},
-	}
+	req := p.newRequest(id)
+	req.Source = &source{Type: "snapshot", SnapshotID: snapshot}
+	req.Timeout = millis(policy.MaxLifetime, maxSession)
+	req.Env = map[string]string{launchEnv: string(payload)}
+	req.Tags = map[string]string{tagRepository: p.repository(), tagKey: string(opts.Image), tagToken: agentToken}
 	if policy.SuspendedTTL > 0 {
 		req.SnapshotExpiration = max(policy.SuspendedTTL, minSnapshot).Milliseconds()
-	}
-	if p.cfg.VCPUs > 0 {
-		req.Resources = &resources{VCPUs: p.cfg.VCPUs}
 	}
 	created, err := p.create(ctx, "launch", req)
 	if err != nil {
@@ -451,6 +433,14 @@ func (p *Provider) Launch(ctx context.Context, opts provider.LaunchOptions) (*pr
 		return nil, p.abandon(ctx, id, err)
 	}
 	return sandbox, nil
+}
+
+func (p *Provider) newRequest(name string) createRequest {
+	req := createRequest{ProjectID: p.project, Name: name, Ports: []int{agentPort}, Persistent: true, KeepLastSnapshots: keepLast{Count: 1}}
+	if p.cfg.VCPUs > 0 {
+		req.Resources = &resources{VCPUs: p.cfg.VCPUs}
+	}
+	return req
 }
 
 func (p *Provider) create(ctx context.Context, op string, req createRequest) (*sandboxResponse, error) {
