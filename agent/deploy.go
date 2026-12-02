@@ -109,7 +109,7 @@ func (a *Agent) unpack(body io.Reader) error {
 		return fmt.Errorf("the project files are not a gzip tar: %v", err)
 	}
 	archive := tar.NewReader(gz)
-	delivered := map[string]bool{}
+	present, delivered := map[string]bool{}, map[string]bool{}
 	for {
 		h, err := archive.Next()
 		if errors.Is(err, io.EOF) {
@@ -131,9 +131,12 @@ func (a *Agent) unpack(body io.Reader) error {
 		if h.Typeflag != tar.TypeDir {
 			delivered[name] = true
 		}
+		for p := name; p != "."; p = filepath.Dir(p) {
+			present[p] = true
+		}
 	}
 	for _, name := range previous {
-		if !delivered[name] {
+		if !present[name] {
 			if err := removeDelivered(root, name); err != nil {
 				return err
 			}

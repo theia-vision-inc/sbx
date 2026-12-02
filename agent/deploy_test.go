@@ -276,6 +276,20 @@ func TestDeployKeepsThePreviousRecordWhenTheUnpackFails(t *testing.T) {
 	}
 }
 
+func TestDeployKeepsADirectoryThatReplacedADeliveredSymlink(t *testing.T) {
+	sb := boot(t, config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})))
+	waitReady(t, sb)
+	if err := deployFiles(t, sb, "rev-1", file("real/a.txt", "a"), &tar.Header{Name: "lib", Typeflag: tar.TypeSymlink, Linkname: "real"}); err != nil {
+		t.Fatalf("first Deploy = %v", err)
+	}
+	if err := deployFiles(t, sb, "rev-2", file("real/a.txt", "a"), &tar.Header{Name: "lib/", Typeflag: tar.TypeDir, Mode: 0o755}, file("lib/x.txt", "x")); err != nil {
+		t.Fatalf("second Deploy = %v", err)
+	}
+	if !exists(t, filepath.Join(sb.dir, "lib/x.txt")) {
+		t.Errorf("lib/x.txt is unreachable; the deploy removed lib, which its own archive holds as a directory")
+	}
+}
+
 func TestDeployReportsAFailingDeployCommand(t *testing.T) {
 	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
 	s.Deploy = []string{"sh", "-c", "echo nope; exit 4"}
