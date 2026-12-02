@@ -146,16 +146,27 @@ func (c *Client) Logs(ctx context.Context, service string, follow bool, w io.Wri
 
 // Ready reports whether the sandbox's ready check has passed since boot or the last deploy.
 func (c *Client) Ready(ctx context.Context) (bool, error) {
-	resp, err := c.call(ctx, "ready", http.MethodGet, "/healthz", nil, nil)
+	h, err := c.health(ctx, "ready")
+	return h.Ready, err
+}
+
+func (c *Client) health(ctx context.Context, op string) (health, error) {
+	resp, err := c.call(ctx, op, http.MethodGet, "/healthz", nil, nil)
 	if err != nil {
-		return false, err
+		return health{}, err
 	}
 	defer resp.Body.Close()
 	var h health
 	if err := json.NewDecoder(resp.Body).Decode(&h); err != nil {
-		return false, &Error{Op: "ready", Err: err}
+		return health{}, &Error{Op: op, Err: err}
 	}
-	return h.Ready, nil
+	return h, nil
+}
+
+// Prepared reports whether the agent has seeded and passed its ready check since boot, with or without a launch config.
+func (c *Client) Prepared(ctx context.Context) (bool, error) {
+	h, err := c.health(ctx, "prepared")
+	return h.Prepared, err
 }
 
 // Deploy sends a gzip tar of project files as revision, writing the agent's progress lines to progress.

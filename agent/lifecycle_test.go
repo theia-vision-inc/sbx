@@ -139,6 +139,25 @@ func TestPreparedGuestIsReadyWithinTwentySecondsOfItsLaunchConfig(t *testing.T) 
 	}
 }
 
+func TestHealthzReportsPrepared(t *testing.T) {
+	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
+	s.Seed = []string{"true"}
+	sb, a := bootHandle(t, prepareConfig(t, s))
+	eventually(t, "prepared", a.Prepared)
+	resp, err := http.Get(sb.base + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if got := strings.TrimSpace(string(body)); got != `{"ready":false,"prepared":true}` {
+		t.Errorf("/healthz = %s; want not ready and prepared", got)
+	}
+	if prepared, err := sb.client.Prepared(context.Background()); err != nil || !prepared {
+		t.Errorf("Client.Prepared = %v, %v; want true", prepared, err)
+	}
+}
+
 func TestDeliverRefusesSecretsThatDifferFromTheSpecAndASecondConfig(t *testing.T) {
 	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
 	s.Secrets = []string{"API_KEY"}
@@ -383,17 +402,25 @@ func TestFailedLoadFailsBoot(t *testing.T) {
 	}
 }
 
-func TestServeRefusesASeedWithoutAStateDirectory(t *testing.T) {
-	s := processSpec(map[string]spec.Service{"web": {Command: []string{"true"}}})
-	s.Seed = []string{"true"}
-	cfg := config(t, s)
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	if err := agent.Serve(context.Background(), l, cfg); err == nil || !strings.Contains(err.Error(), "state") {
-		t.Fatalf("Serve = %v; want an error naming the state directory", err)
+func TestServeRefusesASeedOrDockerWithoutAStateDirectory(t *testing.T) {
+	seeding := processSpec(map[string]spec.Service{"web": {Command: []string{"true"}}})
+	seeding.Seed = []string{"true"}
+	container := processSpec(map[string]spec.Service{"db": {Image: "img@sha256:" + strings.Repeat("f", 64)}})
+	pulling := processSpec(map[string]spec.Service{"web": {Command: []string{"true"}}})
+	pulling.Image.Pull = []string{"docker.io/library/postgres@sha256:" + strings.Repeat("a", 64)}
+	for name, s := range map[string]*spec.Spec{"seed": seeding, "container": container, "pull": pulling} {
+		t.Run(name, func(t *testing.T) {
+			cfg := config(t, s)
+			cfg.State = ""
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			if err := agent.Serve(context.Background(), l, cfg); err == nil || !strings.Contains(err.Error(), "state") {
+				t.Fatalf("Serve = %v; want an error naming the state directory", err)
+			}
+		})
 	}
 }
 

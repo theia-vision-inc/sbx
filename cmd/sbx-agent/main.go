@@ -1,5 +1,6 @@
-// Command sbx-agent is the guest agent: it loads the spec, reads the launch config or waits for a provider hook to
-// deliver one, starts the services and serves the agent API until it is signalled to stop. As PID 1 it also reaps.
+// Command sbx-agent is the guest agent: it loads the spec, reads the launch config, waits for a provider hook to
+// deliver one or starts prepared without one, starts the services and serves the agent API until it is signalled to
+// stop. As PID 1 it also reaps.
 package main
 
 import (
@@ -52,6 +53,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	state := flags.String("state", "/var/lib/sbx", "the directory where the agent records that the seed ran")
 	images := flags.String("images", build.ImagesPath, "the directory of image archives loaded into Docker before the seed")
 	hooksName := flags.String("hooks", "", "the provider whose guest hooks to serve (lambda-microvm); without --launch the agent then starts prepared")
+	prepared := flags.Bool("prepared", false, "start prepared with no launch config, reading no launch file, so a provider can snapshot the seeded guest")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -73,7 +75,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 		return err
 	}
 	var launch *agent.Launch
-	if mount == nil || launchGiven {
+	if !*prepared && (mount == nil || launchGiven) {
 		if launch, err = readLaunch(*launchFile); err != nil {
 			return err
 		}

@@ -3,13 +3,19 @@ package agent
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/theia-vision-inc/sbx/spec"
 )
 
 // dockerError is a docker CLI command that failed to start or exited non-zero, with its last stderr line.
@@ -29,7 +35,13 @@ func (e *dockerError) Error() string {
 
 func (e *dockerError) Unwrap() error { return e.err }
 
-// startDocker starts dockerd under the agent's supervision when no Docker daemon answers, then waits until one does.
+// usesDocker reports whether the spec runs a container service or loads pulled images, either of which needs a Docker daemon.
+func usesDocker(s *spec.Spec) bool {
+	return len(s.Image.Pull) > 0 || slices.ContainsFunc(slices.Collect(maps.Values(s.Services)), func(service spec.Service) bool { return service.Image != "" })
+}
+
+// startDocker starts dockerd under the agent's supervision when no Docker daemon answers, then waits until one does; a
+// pid file left in the state directory by a boot that never stopped dockerd is removed first.
 func (a *Agent) startDocker(ctx context.Context) {
 	err := docker(ctx, []string{"version"}, nil, io.Discard, io.Discard)
 	if err == nil || ctx.Err() != nil {
@@ -39,10 +51,14 @@ func (a *Agent) startDocker(ctx context.Context) {
 		a.cfg.Log.Error("No Docker daemon answers and the guest has no dockerd, so container services cannot start", "error", err)
 		return
 	}
+	pidfile := filepath.Join(a.cfg.State, "docker.pid")
+	if rmErr := os.Remove(pidfile); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+		a.cfg.Log.Warn("Stale dockerd pid file not removed; dockerd may refuse to start", "pidfile", pidfile, "error", rmErr)
+	}
 	a.cfg.Log.Info("No Docker daemon answers; starting dockerd", "error", err)
 	daemon := &process{
 		name: "dockerd",
-		argv: []string{"dockerd"},
+		argv: []string{"dockerd", "--pidfile", pidfile},
 		dir:  a.cfg.Dir,
 		env:  os.Environ,
 		logs: &logBuffer{followers: map[chan logLine]struct{}{}},

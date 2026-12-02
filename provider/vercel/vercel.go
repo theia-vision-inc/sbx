@@ -1,6 +1,6 @@
-// Package vercel runs sandboxes on Vercel Sandbox: hosted Firecracker microVMs, amd64 only, booted cold from an image in
-// Vercel Container Registry, reached through each sandbox's public HTTPS route to the guest agent, and kept as a
-// filesystem snapshot while stopped.
+// Package vercel runs sandboxes on Vercel Sandbox: hosted Firecracker microVMs, amd64 only, booted cold from a
+// filesystem snapshot of the image in Vercel Container Registry taken once it had seeded, reached through each
+// sandbox's public HTTPS route to the guest agent, and kept as a filesystem snapshot while stopped.
 package vercel
 
 import (
@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -37,6 +38,8 @@ const (
 	agentPort     = 19080
 	maxSession    = 24 * time.Hour
 	minSnapshot   = 24 * time.Hour
+	keptPrepared  = 30 * 24 * time.Hour
+	prepareWait   = 45 * time.Minute
 	launchEnv     = "SBX_LAUNCH"
 	tagRepository = "sbx-repository"
 	tagKey        = "sbx-key"
@@ -44,24 +47,27 @@ const (
 	startScript   = `umask 077 && mkdir -p /run/sbx && printf '%s' "$SBX_LAUNCH" > /run/sbx/launch.json && unset SBX_LAUNCH && exec "$@"`
 )
 
-// Config is the CLI config's [providers.vercel] table; Repo is needed only to publish, and Agent defaults to provider.AgentCommand.
+// Config is the CLI config's [providers.vercel] table; Repo is needed only to publish, Agent defaults to
+// provider.AgentCommand, and PrepareTimeout bounds the seed and first ready check of a prepare, 45m by default.
 type Config struct {
-	Domain string   `toml:"domain"`
-	Repo   string   `toml:"repo"`
-	VCR    string   `toml:"vcr"`
-	Agent  []string `toml:"agent"`
-	VCPUs  int      `toml:"vcpus"`
+	Domain         string   `toml:"domain"`
+	Repo           string   `toml:"repo"`
+	VCR            string   `toml:"vcr"`
+	Agent          []string `toml:"agent"`
+	VCPUs          int      `toml:"vcpus"`
+	PrepareTimeout string   `toml:"prepare_timeout"`
 }
 
 // Provider is the vercel provider.
 type Provider struct {
-	cfg     Config
-	token   string
-	team    string
-	project string
-	api     string
-	poll    time.Duration
-	ready   time.Duration
+	cfg            Config
+	token          string
+	team           string
+	project        string
+	api            string
+	poll           time.Duration
+	ready          time.Duration
+	prepareTimeout time.Duration
 }
 
 var _ provider.Provider = (*Provider)(nil)
@@ -77,7 +83,14 @@ func New(cfg Config) (*Provider, error) {
 	if _, err := name.NewRepository(cfg.VCR, name.StrictValidation); err != nil {
 		return nil, refuse("config", "", "VCR %q must be a Vercel Container Registry repository such as vcr.vercel.com/<team>/<project>/<repository>: %v", cfg.VCR, err)
 	}
-	p := &Provider{cfg: cfg, api: "https://api.vercel.com", poll: time.Second, ready: 5 * time.Minute}
+	p := &Provider{cfg: cfg, api: "https://api.vercel.com", poll: time.Second, ready: 5 * time.Minute, prepareTimeout: prepareWait}
+	if cfg.PrepareTimeout != "" {
+		d, err := time.ParseDuration(cfg.PrepareTimeout)
+		if err != nil || d <= 0 {
+			return nil, refuse("config", "", "prepare_timeout %q must be a positive duration such as 45m", cfg.PrepareTimeout)
+		}
+		p.prepareTimeout = d
+	}
 	for variable, field := range map[string]*string{"VERCEL_TOKEN": &p.token, "VERCEL_TEAM_ID": &p.team, "VERCEL_PROJECT_ID": &p.project} {
 		if *field = os.Getenv(variable); *field == "" {
 			return nil, refuse("config", "", "needs %s in the environment", variable)
@@ -219,15 +232,21 @@ type keepLast struct {
 	Count int `json:"count"`
 }
 
+type source struct {
+	Type       string `json:"type"`
+	SnapshotID string `json:"snapshotId"`
+}
+
 type createRequest struct {
 	ProjectID          string            `json:"projectId"`
 	Name               string            `json:"name"`
-	Image              string            `json:"image"`
+	Image              string            `json:"image,omitempty"`
+	Source             *source           `json:"source,omitempty"`
 	Ports              []int             `json:"ports"`
 	Timeout            int64             `json:"timeout"`
 	Resources          *resources        `json:"resources,omitempty"`
-	Env                map[string]string `json:"env"`
-	Tags               map[string]string `json:"tags"`
+	Env                map[string]string `json:"env,omitempty"`
+	Tags               map[string]string `json:"tags,omitempty"`
 	Persistent         bool              `json:"persistent"`
 	SnapshotExpiration int64             `json:"snapshotExpiration,omitempty"`
 	KeepLastSnapshots  keepLast          `json:"keepLastSnapshots"`
@@ -273,7 +292,8 @@ func (k vcrKeychain) Resolve(target authn.Resource) (authn.Authenticator, error)
 	return authn.DefaultKeychain.Resolve(target)
 }
 
-// Publish copies the builder's <Repo>:<key>-amd64 image to the same tag in VCR, unless VCR already holds that digest.
+// Publish copies the builder's <Repo>:<key>-amd64 image to the same tag in VCR, unless VCR already holds that digest,
+// then prepares the image key's seeded snapshot unless it has one.
 func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch string) error {
 	if imageArch != arch {
 		return refuse("publish", "", "runs %s only, not %s", arch, imageArch)
@@ -290,15 +310,83 @@ func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch st
 		e.Message = fmt.Sprintf("reading %s: %s", src, e.Message)
 		return e
 	}
-	if have, err := crane.Digest(dst, opts...); err == nil && have == want {
-		return nil
+	if have, err := crane.Digest(dst, opts...); err != nil || have != want {
+		if err := crane.Copy(src, dst, opts...); err != nil {
+			e := fail("publish", "", err)
+			e.Message = fmt.Sprintf("copying %s to %s: %s", src, dst, e.Message)
+			return e
+		}
 	}
-	if err := crane.Copy(src, dst, opts...); err != nil {
-		e := fail("publish", "", err)
-		e.Message = fmt.Sprintf("copying %s to %s: %s", src, dst, e.Message)
-		return e
+	_, err = p.prepare(ctx, "publish", key)
+	return err
+}
+
+func preparedName(key build.ImageKey) string {
+	return "sbx-prepared-" + string(key)[:16]
+}
+
+// prepare returns the latest snapshot of the image key's prepared sandbox. When it has none, prepare boots the VCR
+// image with the agent started prepared and no launch config, waits for the seed and ready check, and snapshots it.
+func (p *Provider) prepare(ctx context.Context, op string, key build.ImageKey) (string, error) {
+	name := preparedName(key)
+	if snapshot, err := p.latestSnapshot(ctx, op, name); err != nil || snapshot != "" {
+		return snapshot, err
 	}
-	return nil
+	if err := p.remove(ctx, op, name); err != nil {
+		return "", err
+	}
+	started := time.Now()
+	slog.InfoContext(ctx, "Preparing the image's seeded snapshot", "sandbox_id", name, "image", p.image(key))
+	req := createRequest{
+		ProjectID:          p.project,
+		Name:               name,
+		Image:              p.image(key),
+		Ports:              []int{agentPort},
+		Timeout:            min(p.prepareTimeout+p.ready, maxSession).Milliseconds(),
+		Persistent:         true,
+		SnapshotExpiration: keptPrepared.Milliseconds(),
+		KeepLastSnapshots:  keepLast{Count: 1},
+	}
+	if p.cfg.VCPUs > 0 {
+		req.Resources = &resources{VCPUs: p.cfg.VCPUs}
+	}
+	created, err := p.create(ctx, op, req)
+	if err != nil {
+		return "", p.abandon(ctx, name, err)
+	}
+	if _, err := p.boot(ctx, op, name, created, true); err != nil {
+		return "", p.abandon(ctx, name, err)
+	}
+	var taken struct {
+		Snapshot struct {
+			ID string `json:"id"`
+		} `json:"snapshot"`
+	}
+	expiration := map[string]int64{"expiration": keptPrepared.Milliseconds()}
+	if err := p.call(ctx, http.MethodPost, "/v3/sandboxes/sessions/"+url.PathEscape(created.Session.ID)+"/snapshot", nil, expiration, &taken); err != nil {
+		return "", p.abandon(ctx, name, fail(op, name, err))
+	}
+	slog.InfoContext(ctx, "Prepared the image's seeded snapshot", "sandbox_id", name, "snapshot_id", taken.Snapshot.ID, "elapsed", time.Since(started))
+	return taken.Snapshot.ID, nil
+}
+
+func (p *Provider) latestSnapshot(ctx context.Context, op, name string) (string, error) {
+	var page struct {
+		Snapshots []struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+		} `json:"snapshots"`
+	}
+	query := url.Values{"project": {p.project}, "name": {name}, "sortOrder": {"desc"}}
+	if err := p.call(ctx, http.MethodGet, "/v2/sandboxes/snapshots", query, nil, &page); err != nil {
+		return "", fail(op, name, err)
+	}
+	for _, snapshot := range page.Snapshots {
+		if snapshot.Status == "created" {
+			return snapshot.ID, nil
+		}
+	}
+	return "", nil
 }
 
 func millis(d, fallback time.Duration) int64 {
@@ -308,7 +396,8 @@ func millis(d, fallback time.Duration) int64 {
 	return d.Milliseconds()
 }
 
-// Launch creates a sandbox from the image key's VCR image, starts the guest agent and returns once it reports ready.
+// Launch creates a sandbox from the image key's seeded snapshot, preparing one when it has none, starts the guest agent
+// and returns once it reports ready.
 func (p *Provider) Launch(ctx context.Context, opts provider.LaunchOptions) (*provider.Sandbox, error) {
 	if opts.Arch != arch {
 		return nil, refuse("launch", "", "runs %s only, not %s", arch, opts.Arch)
@@ -329,10 +418,14 @@ func (p *Provider) Launch(ctx context.Context, opts provider.LaunchOptions) (*pr
 	if err != nil {
 		return nil, fail("launch", "", err)
 	}
+	snapshot, err := p.prepare(ctx, "launch", opts.Image)
+	if err != nil {
+		return nil, err
+	}
 	req := createRequest{
 		ProjectID:         p.project,
 		Name:              id,
-		Image:             p.image(opts.Image),
+		Source:            &source{Type: "snapshot", SnapshotID: snapshot},
 		Ports:             []int{agentPort},
 		Timeout:           millis(policy.MaxLifetime, maxSession),
 		Env:               map[string]string{launchEnv: string(payload)},
@@ -346,18 +439,18 @@ func (p *Provider) Launch(ctx context.Context, opts provider.LaunchOptions) (*pr
 	if p.cfg.VCPUs > 0 {
 		req.Resources = &resources{VCPUs: p.cfg.VCPUs}
 	}
-	created, err := p.create(ctx, req)
+	created, err := p.create(ctx, "launch", req)
 	if err != nil {
 		return nil, p.abandon(ctx, id, err)
 	}
-	sandbox, err := p.boot(ctx, "launch", id, created)
+	sandbox, err := p.boot(ctx, "launch", id, created, false)
 	if err != nil {
 		return nil, p.abandon(ctx, id, err)
 	}
 	return sandbox, nil
 }
 
-func (p *Provider) create(ctx context.Context, req createRequest) (*sandboxResponse, error) {
+func (p *Provider) create(ctx context.Context, op string, req createRequest) (*sandboxResponse, error) {
 	waiting, cancel := context.WithTimeout(ctx, p.ready)
 	defer cancel()
 	waited := false
@@ -368,7 +461,7 @@ func (p *Provider) create(ctx context.Context, req createRequest) (*sandboxRespo
 			return &created, nil
 		}
 		if !preparing(err) {
-			return nil, fail("launch", "", err)
+			return nil, fail(op, "", err)
 		}
 		if !waited {
 			slog.WarnContext(ctx, "VCR is still preparing the image; waiting", "image", req.Image)
@@ -376,15 +469,22 @@ func (p *Provider) create(ctx context.Context, req createRequest) (*sandboxRespo
 		}
 		if serr := sleep(waiting, p.poll); serr != nil {
 			if ctx.Err() != nil {
-				return nil, fail("launch", "", ctx.Err())
+				return nil, fail(op, "", ctx.Err())
 			}
-			return nil, fail("launch", "", err)
+			return nil, fail(op, "", err)
 		}
 	}
 }
 
-func (p *Provider) boot(ctx context.Context, op, id string, got *sandboxResponse) (*provider.Sandbox, error) {
-	start := commandRequest{Command: "/bin/sh", Args: append([]string{"-c", startScript, "sh"}, p.cfg.Agent...)}
+// boot starts the guest agent and waits until it reports ready, or with prepared starts it with --prepared after the
+// agent binary, the first word of Config.Agent, and waits until it reports prepared.
+func (p *Provider) boot(ctx context.Context, op, id string, got *sandboxResponse, prepared bool) (*provider.Sandbox, error) {
+	command, limit, want, check := p.cfg.Agent, p.ready, "ready", (*agent.Client).Ready
+	if prepared {
+		command = slices.Concat(command[:1], []string{"--prepared"}, command[1:])
+		limit, want, check = p.prepareTimeout, "prepared", (*agent.Client).Prepared
+	}
+	start := commandRequest{Command: "/bin/sh", Args: append([]string{"-c", startScript, "sh"}, command...)}
 	if err := p.call(ctx, http.MethodPost, "/v2/sandboxes/sessions/"+url.PathEscape(got.Session.ID)+"/cmd", nil, start, nil); err != nil {
 		return nil, fail(op, id, err)
 	}
@@ -393,19 +493,19 @@ func (p *Provider) boot(ctx context.Context, op, id string, got *sandboxResponse
 		return nil, err
 	}
 	guest := agent.NewClient(base, header)
-	waiting, cancel := context.WithTimeout(ctx, p.ready)
+	waiting, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	var last error
 	for {
-		current, err := p.sandbox(waiting, op, id)
+		current, err := p.fetch(waiting, op, id)
 		if err != nil {
 			return nil, err
 		}
 		if current.Sandbox.Status != "running" {
-			return nil, refuse(op, id, "sandbox %s before ready: %s", state(current.Sandbox.Status), current.Session.StopReason)
+			return nil, refuse(op, id, "sandbox %s before %s: %s", state(current.Sandbox.Status), want, current.Session.StopReason)
 		}
-		ready, err := guest.Ready(waiting)
-		if ready {
+		done, err := check(guest, waiting)
+		if done {
 			sandbox := toSandbox(current.Sandbox)
 			return &sandbox, nil
 		}
@@ -413,7 +513,7 @@ func (p *Provider) boot(ctx context.Context, op, id string, got *sandboxResponse
 			last = err
 		}
 		if err := sleep(waiting, p.poll); err != nil {
-			return nil, &provider.Error{Provider: providerName, Op: op, ID: id, Message: fmt.Sprintf("not ready within %s (last agent error: %v)", p.ready, last), Err: err}
+			return nil, &provider.Error{Provider: providerName, Op: op, ID: id, Message: fmt.Sprintf("not %s within %s (last agent error: %v)", want, limit, last), Err: err}
 		}
 	}
 }
@@ -421,10 +521,10 @@ func (p *Provider) boot(ctx context.Context, op, id string, got *sandboxResponse
 func (p *Provider) abandon(ctx context.Context, id string, err error) error {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	if terr := p.Terminate(cleanup, id); terr != nil {
-		err = errors.Join(err, terr)
+	if rerr := p.remove(cleanup, "abandon", id); rerr != nil {
+		err = errors.Join(err, rerr)
 	}
-	slog.WarnContext(ctx, "Launch abandoned a sandbox that never got ready", "sandbox_id", id, "error", err)
+	slog.WarnContext(ctx, "Abandoned a sandbox that never got ready", "sandbox_id", id, "error", err)
 	return err
 }
 
@@ -449,7 +549,8 @@ func toSandbox(s sandboxJSON) provider.Sandbox {
 	return sandbox
 }
 
-func (p *Provider) sandbox(ctx context.Context, op, id string) (*sandboxResponse, error) {
+// fetch returns any sandbox in the project by name; sandbox narrows it to the configured repository's.
+func (p *Provider) fetch(ctx context.Context, op, id string) (*sandboxResponse, error) {
 	var got sandboxResponse
 	err := p.call(ctx, http.MethodGet, "/v2/sandboxes/"+url.PathEscape(id), url.Values{"projectId": {p.project}}, nil, &got)
 	if status(err, http.StatusNotFound) {
@@ -458,10 +559,18 @@ func (p *Provider) sandbox(ctx context.Context, op, id string) (*sandboxResponse
 	if err != nil {
 		return nil, fail(op, id, err)
 	}
+	return &got, nil
+}
+
+func (p *Provider) sandbox(ctx context.Context, op, id string) (*sandboxResponse, error) {
+	got, err := p.fetch(ctx, op, id)
+	if err != nil {
+		return nil, err
+	}
 	if got.Sandbox.Tags[tagRepository] != p.repository() {
 		return nil, &provider.NotFoundError{ID: id}
 	}
-	return &got, nil
+	return got, nil
 }
 
 // reach returns a running sandbox's public route to the agent and the headers every agent call carries.
@@ -553,7 +662,7 @@ func (p *Provider) Resume(ctx context.Context, id string) error {
 	if !resumed.Resumed {
 		return nil
 	}
-	_, err = p.boot(ctx, "resume", id, &resumed)
+	_, err = p.boot(ctx, "resume", id, &resumed, false)
 	return err
 }
 
@@ -567,10 +676,14 @@ func (p *Provider) Terminate(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	return p.remove(ctx, "terminate", id)
+}
+
+func (p *Provider) remove(ctx context.Context, op, id string) error {
 	query := url.Values{"projectId": {p.project}, "deleteOrphanSnapshots": {"true"}}
-	err = p.call(ctx, http.MethodDelete, "/v2/sandboxes/"+url.PathEscape(id), query, nil, nil)
+	err := p.call(ctx, http.MethodDelete, "/v2/sandboxes/"+url.PathEscape(id), query, nil, nil)
 	if err != nil && !status(err, http.StatusNotFound) {
-		return fail("terminate", id, err)
+		return fail(op, id, err)
 	}
 	return nil
 }

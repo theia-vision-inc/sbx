@@ -120,7 +120,7 @@ func Serve(ctx context.Context, l net.Listener, cfg Config) error {
 	if !pulled {
 		loaded <- true
 	}
-	if len(a.containers) > 0 || pulled {
+	if usesDocker(cfg.Spec) {
 		a.run(func() {
 			a.startDocker(ctx)
 			if pulled {
@@ -169,6 +169,9 @@ func (a *Agent) run(task func()) {
 func validate(cfg Config) error {
 	if len(cfg.Spec.Seed) > 0 && cfg.State == "" {
 		return errors.New("a spec with a seed needs a state directory to record that the seed ran")
+	}
+	if usesDocker(cfg.Spec) && cfg.State == "" {
+		return errors.New("a spec with containers or pulled images needs a state directory for dockerd's pid file")
 	}
 	if cfg.Launch == nil {
 		return nil
@@ -345,11 +348,12 @@ func httpError(w http.ResponseWriter, status int, message string) {
 
 func (a *Agent) healthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(health{Ready: a.isReady()})
+	_ = json.NewEncoder(w).Encode(health{Ready: a.isReady(), Prepared: a.Prepared()})
 }
 
 type health struct {
-	Ready bool `json:"ready"`
+	Ready    bool `json:"ready"`
+	Prepared bool `json:"prepared"`
 }
 
 type execRequest struct {

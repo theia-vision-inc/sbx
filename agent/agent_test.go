@@ -105,7 +105,7 @@ type sandbox struct {
 
 func config(t *testing.T, s *spec.Spec) agent.Config {
 	t.Helper()
-	return agent.Config{Spec: s, Launch: &agent.Launch{ID: "abc", Domain: "sbx.example.com"}, Dir: t.TempDir()}
+	return agent.Config{Spec: s, Launch: &agent.Launch{ID: "abc", Domain: "sbx.example.com"}, Dir: t.TempDir(), State: t.TempDir()}
 }
 
 func boot(t *testing.T, cfg agent.Config) *sandbox {
@@ -321,6 +321,30 @@ func TestAgentStartsAndSupervisesDockerdWhenNoDaemonAnswers(t *testing.T) {
 	}
 	if strings.Contains(log, "Container failed to start") {
 		t.Errorf("agent log = %q; want no docker run before the daemon answers", log)
+	}
+}
+
+func TestStaleDockerPidIsRemoved(t *testing.T) {
+	bin := t.TempDir()
+	daemon := filepath.Join(bin, "daemon-up")
+	cfg := config(t, processSpec(map[string]spec.Service{"db": {Image: "img@sha256:" + strings.Repeat("e", 64)}}))
+	pidfile := filepath.Join(cfg.State, "docker.pid")
+	if err := os.WriteFile(pidfile, []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dockerd := "#!/bin/sh\necho \"$@\" > " + filepath.Join(bin, "dockerd.args") + "\n[ -e " + pidfile + " ] && echo stale > " + filepath.Join(bin, "dockerd.saw") + "\ntouch " + daemon + "\nexec sleep 60\n"
+	if err := os.WriteFile(filepath.Join(bin, "dockerd"), []byte(dockerd), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_DOCKER_DAEMON", daemon)
+	sb := boot(t, cfg)
+	eventually(t, "the container started", func() bool { return len(sb.docker.read(t, "started")) == 1 })
+	if got := strings.TrimSpace(readFile(t, filepath.Join(bin, "dockerd.args"))); got != "--pidfile "+pidfile {
+		t.Errorf("dockerd args = %q; want its pid file in the agent's state directory", got)
+	}
+	if _, err := os.Stat(filepath.Join(bin, "dockerd.saw")); err == nil {
+		t.Error("dockerd started with the stale pid file still in place")
 	}
 }
 

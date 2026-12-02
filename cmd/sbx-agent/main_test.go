@@ -150,6 +150,42 @@ seed = ["sh", "-c", "echo seeded >> seed.log"]`, 1))
 	}
 }
 
+func TestAgentStartsPreparedWithFlag(t *testing.T) {
+	dir := t.TempDir()
+	specFile := write(t, filepath.Join(dir, "sbx.toml"), strings.Replace(sbxToml, `ready = ["true"]`, `ready = ["true"]
+seed = ["sh", "-c", "echo seeded >> seed.log"]`, 1))
+	address := freeAddress(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	var stderr syncBuffer
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, []string{"--prepared", "--launch", filepath.Join(dir, "none.json"), "--state", t.TempDir(), "--listen", address, specFile}, &stderr)
+	}()
+	client := agent.NewClient("http://"+address, nil)
+	deadline := time.Now().Add(10 * time.Second)
+	for prepared, _ := client.Prepared(ctx); !prepared; prepared, _ = client.Prepared(ctx) {
+		if time.Now().After(deadline) {
+			t.Fatalf("never prepared; log:\n%s", stderr.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if ready, err := client.Ready(ctx); err != nil || ready {
+		t.Errorf("Ready while prepared = %v, %v; want false with no launch config", ready, err)
+	}
+	resp, err := http.Get("http://" + address + "/aws/lambda-microvms/runtime/v1/ready")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("a provider hook answered %d; want no hooks mounted", resp.StatusCode)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Errorf("run = %v; log:\n%s", err, stderr.String())
+	}
+}
+
 func TestRunRefusesBadInput(t *testing.T) {
 	dir := t.TempDir()
 	specFile := write(t, filepath.Join(dir, "sbx.toml"), sbxToml)
