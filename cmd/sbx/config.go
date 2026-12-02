@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -120,7 +121,8 @@ func decodeStrict(raw []byte, target any, prefix string, lines bool) ([]problem,
 
 // decodeProvider decodes the provider's table strictly into target, then fills its domain and repo from the shared settings.
 func (c *config) decodeProvider(name string, target any) error {
-	table := c.Providers[name]
+	table := maps.Clone(c.Providers[name])
+	delete(table, "env")
 	prefix := "providers." + name + "."
 	var problems []problem
 	for _, key := range slices.Sorted(maps.Keys(table)) {
@@ -152,4 +154,38 @@ func (c *config) need(field, value, message string) error {
 		return nil
 	}
 	return &configError{File: c.file, Problems: []problem{{Field: field, Message: message}}}
+}
+
+var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// launchEnv is the provider's env table: the variables every sandbox launched on it gets, none of them a secret of the spec.
+func (c *config) launchEnv(name string, secrets []string) (map[string]string, error) {
+	raw, ok := c.Providers[name]["env"]
+	if !ok {
+		return nil, nil
+	}
+	prefix := "providers." + name + ".env"
+	table, ok := raw.(map[string]any)
+	if !ok {
+		return nil, &configError{File: c.file, Problems: []problem{{Field: prefix, Message: "must be a table of variable names to strings"}}}
+	}
+	env := make(map[string]string, len(table))
+	var problems []problem
+	for _, key := range slices.Sorted(maps.Keys(table)) {
+		value, isString := table[key].(string)
+		switch {
+		case !envName.MatchString(key):
+			problems = append(problems, problem{Field: prefix + "." + key, Message: "must be an environment variable name"})
+		case slices.Contains(secrets, key):
+			problems = append(problems, problem{Field: prefix + "." + key, Message: "is one of the spec's secrets, which come from the environment"})
+		case !isString:
+			problems = append(problems, problem{Field: prefix + "." + key, Message: "must be a string"})
+		default:
+			env[key] = value
+		}
+	}
+	if len(problems) > 0 {
+		return nil, &configError{File: c.file, Problems: problems}
+	}
+	return env, nil
 }

@@ -16,6 +16,7 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"maps"
 	"math/big"
 	"net"
 	"net/http"
@@ -1113,5 +1114,82 @@ func TestForwardRefusesABadPort(t *testing.T) {
 		if r.code != 2 || !strings.Contains(r.stderr, "usage: sbx forward") || r.stdout != "" {
 			t.Errorf("sbx forward abc %s = %+v; want exit 2 with usage", port, r)
 		}
+	}
+}
+
+//----//
+// TESTS FOR a provider's env (the variables every sandbox launched on it gets)
+//----//
+
+func launchedEnv(t *testing.T, w *world) []map[string]string {
+	t.Helper()
+	var state struct{ LaunchEnv []map[string]string }
+	if err := json.Unmarshal([]byte(mustRead(t, w.state)), &state); err != nil {
+		t.Fatal(err)
+	}
+	return state.LaunchEnv
+}
+
+func TestProviderEnvReachesTheLaunch(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\nenv = { HTTPS_PROXY = \"http://egress.internal:3128\", NO_PROXY = \"localhost\" }\n")
+	w.ok("build")
+	w.ok("publish")
+	created := decode[sandboxOut](t, w.ok("new"))
+	want := map[string]string{"HTTPS_PROXY": "http://egress.internal:3128", "NO_PROXY": "localhost"}
+	if got := launchedEnv(t, w); len(got) != 1 || !maps.Equal(got[0], want) {
+		t.Errorf("launched with env %v; want %v", got, want)
+	}
+	w.ok("recreate", created.ID)
+	if got := launchedEnv(t, w); len(got) != 2 || !maps.Equal(got[1], want) {
+		t.Errorf("recreated with env %v; want %v", got, want)
+	}
+}
+
+func TestProviderEnvIsPerProvider(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\nenv = { A = \"1\" }\n")
+	writeFile(t, w.config, mustRead(t, w.config)+fmt.Sprintf("\n[providers.fake-other]\nstate = %q\narchs = [\"arm64\"]\nenv = { B = \"2\" }\n", w.state))
+	w.ok("build")
+	w.ok("publish")
+	w.ok("new")
+	w.ok("new", "--provider", "fake-other")
+	got := launchedEnv(t, w)
+	if len(got) != 2 || !maps.Equal(got[0], map[string]string{"A": "1"}) || !maps.Equal(got[1], map[string]string{"B": "2"}) {
+		t.Errorf("launched with env %v; want A on fake and B on fake-other", got)
+	}
+}
+
+func TestProviderEnvIsEmptyWithoutIt(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\n")
+	w.ok("build")
+	w.ok("publish")
+	w.ok("new")
+	if got := launchedEnv(t, w); len(got) != 1 || len(got[0]) != 0 {
+		t.Errorf("launched with env %v; want none", got)
+	}
+}
+
+func TestProviderEnvRefusesABadName(t *testing.T) {
+	for _, table := range []string{"env = { \"1X\" = \"v\" }", "env = { \"A-B\" = \"v\" }", "env = { OK = 5 }"} {
+		w := newWorld(t, "archs = [\"arm64\"]\n"+table+"\n")
+		w.ok("build")
+		w.ok("publish")
+		if stderr := w.fails("new"); !strings.Contains(stderr, "providers.fake.env.") {
+			t.Errorf("%s = %q; want providers.fake.env.<key> named", table, stderr)
+		}
+		if got := launchedEnv(t, w); len(got) != 0 {
+			t.Errorf("%s launched with %v", table, got)
+		}
+	}
+}
+
+func TestProviderEnvRefusesASecretName(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\nenv = { API_KEY = \"shadow\" }\n")
+	w.ok("build")
+	w.ok("publish")
+	if stderr := w.fails("new"); !strings.Contains(stderr, "providers.fake.env.API_KEY") || !strings.Contains(stderr, "secret") {
+		t.Errorf("env shadowing a secret = %q", stderr)
+	}
+	if got := launchedEnv(t, w); len(got) != 0 {
+		t.Errorf("launched with %v", got)
 	}
 }

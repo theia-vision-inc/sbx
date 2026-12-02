@@ -54,6 +54,7 @@ type fakeState struct {
 	Published []string           `json:"published"`
 	Sandboxes []provider.Sandbox `json:"sandboxes"`
 	Launched  []map[string]string
+	LaunchEnv []map[string]string
 }
 
 func newFake(_ context.Context, cfg fakeConfig) (*fake, error) {
@@ -136,6 +137,7 @@ func (f *fake) Launch(_ context.Context, opts provider.LaunchOptions) (*provider
 	}
 	s.Sandboxes = append(s.Sandboxes, sandbox)
 	s.Launched = append(s.Launched, maps.Clone(opts.Secrets))
+	s.LaunchEnv = append(s.LaunchEnv, maps.Clone(opts.Env))
 	f.save(s)
 	return &sandbox, nil
 }

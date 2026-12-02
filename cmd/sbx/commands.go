@@ -168,8 +168,12 @@ func newCommand(ctx context.Context, s *session, args []string) error {
 	if err := p.Publish(ctx, key, arch); err != nil {
 		return err
 	}
+	env, err := c.launchEnv(name, sp.Secrets)
+	if err != nil {
+		return err
+	}
 	s.log.Info("Launching a sandbox", "provider", name, "image", key, "arch", arch)
-	sb, err := p.Launch(ctx, provider.LaunchOptions{Image: key, Arch: arch, Spec: sp, Secrets: secrets})
+	sb, err := p.Launch(ctx, provider.LaunchOptions{Image: key, Arch: arch, Spec: sp, Secrets: secrets, Env: env})
 	if err != nil {
 		return err
 	}
@@ -192,11 +196,15 @@ func recreateCommand(ctx context.Context, s *session, args []string) error {
 	if err != nil {
 		return err
 	}
-	c, _, p, err := s.load(ctx)
+	c, name, p, err := s.load(ctx)
 	if err != nil {
 		return err
 	}
 	if err := c.need("domain", c.Domain, "names the public domain sandboxes are named under"); err != nil {
+		return err
+	}
+	env, err := c.launchEnv(name, sp.Secrets)
+	if err != nil {
 		return err
 	}
 	id, err := resolveID(ctx, p, rest[0])
@@ -211,7 +219,7 @@ func recreateCommand(ctx context.Context, s *session, args []string) error {
 		return err
 	}
 	s.log.Info("Recreating a sandbox on its image", "id", old.ID, "state", old.State, "image", old.Image, "arch", old.Arch)
-	sb, err := provider.Recreate(ctx, p, *old, provider.LaunchOptions{Spec: sp, Secrets: secrets})
+	sb, err := provider.Recreate(ctx, p, *old, provider.LaunchOptions{Spec: sp, Secrets: secrets, Env: env})
 	if err != nil {
 		if sb != nil {
 			s.log.Error("The new sandbox runs, but the old one was not terminated", "id", sb.ID, "old_id", old.ID)
