@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"io"
 	"net"
 	"strconv"
 
@@ -64,10 +63,7 @@ func forwardCommand(ctx context.Context, s *session, args []string) error {
 			}
 			defer upstream.Close()
 			defer context.AfterFunc(ctx, func() { conn.Close(); upstream.Close() })()
-			done := make(chan struct{}, 2)
-			go func() { io.Copy(conn, upstream); done <- struct{}{} }()
-			go func() { io.Copy(upstream, conn); done <- struct{}{} }()
-			<-done
+			ingress.Splice(conn, upstream)
 		}()
 	}
 }

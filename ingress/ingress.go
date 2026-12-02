@@ -111,7 +111,7 @@ func (s *server) serveFront(ctx context.Context, conn net.Conn) {
 	}
 	s.idle.open()
 	defer s.idle.done()
-	splice(session, upstream)
+	Splice(session, upstream)
 }
 
 func (s *server) servePassthrough(ctx context.Context, conn net.Conn, port int) {
@@ -133,7 +133,7 @@ func (s *server) servePassthrough(ctx context.Context, conn net.Conn, port int) 
 		slog.InfoContext(ctx, "Ingress route failed", "host", host, "port", port, "error", err)
 		return
 	}
-	splice(conn, upstream)
+	Splice(conn, upstream)
 }
 
 func (s *server) open(ctx context.Context, host string, port int) net.Conn {
@@ -178,7 +178,8 @@ func Dial(ctx context.Context, route Route) (net.Conn, error) {
 	return nil, fmt.Errorf("endpoint scheme %q is not tcp, ws or wss", endpoint.Scheme)
 }
 
-func splice(a, b net.Conn) {
+// Splice copies both ways between a and b until either side ends, then closes both.
+func Splice(a, b net.Conn) {
 	done := make(chan struct{}, 2)
 	go func() { io.Copy(a, b); done <- struct{}{} }()
 	go func() { io.Copy(b, a); done <- struct{}{} }()
