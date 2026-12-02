@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -125,6 +126,7 @@ func TestDeployGivesTheDeployCommandItsRevision(t *testing.T) {
 	})
 	s.Deploy = []string{"sh", "-c", `echo "deploying $SBX_REVISION"`}
 	cfg := config(t, s)
+	cfg.Launch.Env = map[string]string{"SBX_REVISION": "launch"}
 	if err := os.WriteFile(filepath.Join(cfg.Dir, "app.txt"), []byte("v1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -138,8 +140,8 @@ func TestDeployGivesTheDeployCommandItsRevision(t *testing.T) {
 		t.Errorf("progress = %q; want the deploy command to see SBX_REVISION=rev-7", progress.String())
 	}
 	eventually(t, "the restarted service", func() bool { return strings.Contains(logLines(t, sb, "web"), "v2 revision=") })
-	if logs := logLines(t, sb, "web"); !strings.Contains(logs, "v2 revision=unset\n") {
-		t.Errorf("web logs = %q; want a service started after the deploy without SBX_REVISION", logs)
+	if logs := logLines(t, sb, "web"); !strings.Contains(logs, "v2 revision=launch\n") {
+		t.Errorf("web logs = %q; want a service started after the deploy with its launch SBX_REVISION, not the deploy's", logs)
 	}
 }
 
@@ -163,11 +165,17 @@ func exists(t *testing.T, path string) bool {
 }
 
 func TestDeployRemovesAFileTheCommitDeleted(t *testing.T) {
-	sb := boot(t, config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})))
-	waitReady(t, sb)
-	if err := deployFiles(t, sb, "rev-1", file("./a.txt", "a"), file("./b.txt", "b"), &tar.Header{Name: "./link", Typeflag: tar.TypeSymlink, Linkname: "a.txt"}); err != nil {
+	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
+	s.Deploy = []string{"sh", "-c", `[ "$SBX_REVISION" = rev-1 ] || { [ ! -e b.txt ] && [ ! -L link ]; } || { echo "b.txt or link is still there"; exit 3; }`}
+	cfg := config(t, s)
+	first := boot(t, cfg)
+	waitReady(t, first)
+	if err := deployFiles(t, first, "rev-1", file("./a.txt", "a"), file("./b.txt", "b"), &tar.Header{Name: "./link", Typeflag: tar.TypeSymlink, Linkname: "a.txt"}); err != nil {
 		t.Fatalf("first Deploy = %v", err)
 	}
+	first.stop()
+	sb := boot(t, cfg)
+	waitReady(t, sb)
 	if err := deployFiles(t, sb, "rev-2", file("./a.txt", "a2")); err != nil {
 		t.Fatalf("second Deploy = %v", err)
 	}
@@ -227,32 +235,39 @@ func TestFirstDeployRemovesNothing(t *testing.T) {
 	}
 }
 
-func TestDeployRemovesADirectoryLeftEmpty(t *testing.T) {
+func TestDeployLeavesDirectoriesInPlace(t *testing.T) {
 	cfg := config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}}))
-	if err := os.Mkdir(filepath.Join(cfg.Dir, "empty"), 0o755); err != nil {
+	if err := os.Mkdir(filepath.Join(cfg.Dir, "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg.Dir, "assets/config.json"), []byte("image"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	sb := boot(t, cfg)
 	waitReady(t, sb)
 	if err := deployFiles(t, sb, "rev-1",
-		&tar.Header{Name: "gone/", Typeflag: tar.TypeDir, Mode: 0o755},
-		&tar.Header{Name: "gone/deep/", Typeflag: tar.TypeDir, Mode: 0o755},
-		file("gone/deep/x.txt", "x"),
-		file("kept/y.txt", "y"),
+		file("assets/old.js", "old"),
+		&tar.Header{Name: "kept/", Typeflag: tar.TypeDir, Mode: 0o755},
+		file("kept/old.txt", "old"),
+		file("gone/x.txt", "x"),
 	); err != nil {
 		t.Fatalf("first Deploy = %v", err)
 	}
-	if err := deployFiles(t, sb, "rev-2", file("kept/z.txt", "z")); err != nil {
+	if err := deployFiles(t, sb, "rev-2", &tar.Header{Name: "kept/", Typeflag: tar.TypeDir, Mode: 0o755}); err != nil {
 		t.Fatalf("second Deploy = %v", err)
 	}
-	if exists(t, filepath.Join(sb.dir, "gone")) {
-		t.Errorf("gone/ survived though the deploy left it empty")
+	for _, name := range []string{"assets/old.js", "kept/old.txt", "gone/x.txt"} {
+		if exists(t, filepath.Join(sb.dir, name)) {
+			t.Errorf("%s survived a deploy whose commit deleted it", name)
+		}
 	}
-	if exists(t, filepath.Join(sb.dir, "kept/y.txt")) || !exists(t, filepath.Join(sb.dir, "kept/z.txt")) {
-		t.Errorf("kept/ should hold z.txt alone")
+	if got := readFile(t, filepath.Join(sb.dir, "assets/config.json")); got != "image" {
+		t.Errorf("assets/config.json = %q; want the image's file untouched", got)
 	}
-	if !exists(t, filepath.Join(sb.dir, "empty")) {
-		t.Errorf("empty/, which no deploy delivered, is gone")
+	for _, name := range []string{"kept", "gone"} {
+		if !exists(t, filepath.Join(sb.dir, name)) {
+			t.Errorf("%s/ is gone; a deploy removes files and symlinks, never directories", name)
+		}
 	}
 }
 
@@ -276,7 +291,7 @@ func TestDeployKeepsThePreviousRecordWhenTheUnpackFails(t *testing.T) {
 	}
 }
 
-func TestDeployKeepsADirectoryThatReplacedADeliveredSymlink(t *testing.T) {
+func TestDeployKeepsADeliveredSymlinkTheNextArchiveHoldsAsADirectory(t *testing.T) {
 	sb := boot(t, config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})))
 	waitReady(t, sb)
 	if err := deployFiles(t, sb, "rev-1", file("real/a.txt", "a"), &tar.Header{Name: "lib", Typeflag: tar.TypeSymlink, Linkname: "real"}); err != nil {
@@ -288,11 +303,14 @@ func TestDeployKeepsADirectoryThatReplacedADeliveredSymlink(t *testing.T) {
 	if !exists(t, filepath.Join(sb.dir, "lib/x.txt")) {
 		t.Errorf("lib/x.txt is unreachable; the deploy removed lib, which its own archive holds as a directory")
 	}
+	if got := readFile(t, filepath.Join(sb.dir, "real/x.txt")); got != "x" {
+		t.Errorf("real/x.txt = %q; want lib, still the symlink to real, to have taken lib/x.txt", got)
+	}
 }
 
 func TestDeployReportsAFailingDeployCommand(t *testing.T) {
 	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
-	s.Deploy = []string{"sh", "-c", "echo nope; exit 4"}
+	s.Deploy = []string{"sh", "-c", `[ "$SBX_REVISION" = rev-4 ] || { echo nope; exit 4; }`}
 	sb := boot(t, config(t, s))
 	waitReady(t, sb)
 	var progress bytes.Buffer
@@ -306,6 +324,12 @@ func TestDeployReportsAFailingDeployCommand(t *testing.T) {
 	}
 	if ready, err := sb.client.Ready(context.Background()); err != nil || ready {
 		t.Errorf("Ready after a failed deploy = %v, %v; want false", ready, err)
+	}
+	if err := deployFiles(t, sb, "rev-4", file("b.txt", "b")); err != nil {
+		t.Fatalf("Deploy after the failed one = %v", err)
+	}
+	if exists(t, filepath.Join(sb.dir, "a.txt")) {
+		t.Errorf("a.txt survived; the deploy whose command failed was not recorded as delivering it")
 	}
 }
 
@@ -561,5 +585,44 @@ func TestSecretsReachEveryCommandButNeverDiskOrLogs(t *testing.T) {
 		if strings.Contains(call, secret) {
 			t.Errorf("docker argv holds the secret: %s", call)
 		}
+	}
+}
+
+func TestDeployKeepsAFileItDeliversThroughAnotherSpelling(t *testing.T) {
+	cfg := config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}}))
+	if err := os.Mkdir(filepath.Join(cfg.Dir, "real"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(cfg.Dir, "lib")); err != nil {
+		t.Fatal(err)
+	}
+	sb := boot(t, cfg)
+	waitReady(t, sb)
+	if err := deployFiles(t, sb, "rev-1", file("lib/x.txt", "x1")); err != nil {
+		t.Fatalf("first Deploy = %v", err)
+	}
+	if err := deployFiles(t, sb, "rev-2", file("real/x.txt", "x2")); err != nil {
+		t.Fatalf("second Deploy = %v", err)
+	}
+	if !exists(t, filepath.Join(sb.dir, "real/x.txt")) {
+		t.Errorf("real/x.txt is gone; removing lib/x.txt reached the file this deploy delivered")
+	}
+}
+
+func TestDeployRemovesAFileWhoseNameIsNotUTF8(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("APFS refuses a filename that is not UTF-8")
+	}
+	sb := boot(t, config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})))
+	waitReady(t, sb)
+	name := "caf\xe9.txt"
+	if err := deployFiles(t, sb, "rev-1", file(name, "x")); err != nil {
+		t.Fatalf("first Deploy = %v", err)
+	}
+	if err := deployFiles(t, sb, "rev-2", file("a.txt", "a")); err != nil {
+		t.Fatalf("second Deploy = %v", err)
+	}
+	if exists(t, filepath.Join(sb.dir, name)) {
+		t.Errorf("%q survived a deploy whose commit deleted it", name)
 	}
 }

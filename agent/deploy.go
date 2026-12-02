@@ -4,7 +4,6 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -135,57 +134,97 @@ func (a *Agent) unpack(body io.Reader) error {
 			present[p] = true
 		}
 	}
+	var kept map[string]bool
 	for _, name := range previous {
-		if !present[name] {
-			if err := removeDelivered(root, name); err != nil {
+		if present[name] {
+			continue
+		}
+		if kept == nil {
+			if kept, err = resolveAll(dir, present); err != nil {
 				return err
 			}
+		}
+		if err := removeDelivered(root, dir, name, kept); err != nil {
+			return err
 		}
 	}
 	return a.writeDelivered(slices.Sorted(maps.Keys(delivered)))
 }
 
-func (a *Agent) deliveredRecord() string { return filepath.Join(a.cfg.State, "delivered.json") }
+func (a *Agent) deliveredRecord() string { return filepath.Join(a.cfg.State, "delivered") }
 
 func (a *Agent) readDelivered() ([]string, error) {
 	data, err := os.ReadFile(a.deliveredRecord())
-	if errors.Is(err, fs.ErrNotExist) {
+	if errors.Is(err, fs.ErrNotExist) || len(data) == 0 {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	var names []string
-	if err := json.Unmarshal(data, &names); err != nil {
-		return nil, fmt.Errorf("the record of the last deploy's files is unreadable: %v", err)
-	}
-	return names, nil
+	return strings.Split(string(data), "\x00"), nil
 }
 
 func (a *Agent) writeDelivered(names []string) error {
-	data, err := json.Marshal(names)
-	if err != nil {
-		return err
-	}
 	if err := os.MkdirAll(a.cfg.State, 0o755); err != nil {
 		return err
 	}
-	next := a.deliveredRecord() + ".next"
-	if err := os.WriteFile(next, data, 0o644); err != nil {
+	temp, err := os.CreateTemp(a.cfg.State, ".delivered-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(next, a.deliveredRecord())
+	defer os.Remove(temp.Name())
+	_, err = temp.WriteString(strings.Join(names, "\x00"))
+	if err == nil {
+		err = temp.Chmod(0o644)
+	}
+	if closeErr := temp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(temp.Name(), a.deliveredRecord())
 }
 
-func removeDelivered(root *os.Root, name string) error {
-	if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+func resolve(dir, name string) (string, error) {
+	parent, err := inside(dir, filepath.Dir(name))
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(dir, parent)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(rel, filepath.Base(name)), nil
+}
+
+func resolveAll(dir string, names map[string]bool) (map[string]bool, error) {
+	resolved := map[string]bool{}
+	for name := range names {
+		real, err := resolve(dir, name)
+		if err != nil {
+			return nil, err
+		}
+		for p := real; p != "."; p = filepath.Dir(p) {
+			resolved[p] = true
+		}
+	}
+	return resolved, nil
+}
+
+func removeDelivered(root *os.Root, dir, name string, kept map[string]bool) error {
+	real, err := resolve(dir, name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	for parent := filepath.Dir(name); parent != "."; parent = filepath.Dir(parent) {
-		info, err := root.Lstat(parent)
-		if err != nil || !info.IsDir() || root.Remove(parent) != nil {
-			return nil
-		}
+	if kept[real] {
+		return nil
+	}
+	if err := root.Remove(real); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
 	return nil
 }
