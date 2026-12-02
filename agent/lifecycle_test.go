@@ -418,13 +418,14 @@ func TestFailedLoadFailsBoot(t *testing.T) {
 	}
 }
 
-func TestServeRefusesASeedOrDockerWithoutAStateDirectory(t *testing.T) {
+func TestServeRefusesToStartWithoutAStateDirectory(t *testing.T) {
+	plain := processSpec(map[string]spec.Service{"web": {Command: []string{"true"}}})
 	seeding := processSpec(map[string]spec.Service{"web": {Command: []string{"true"}}})
 	seeding.Seed = []string{"true"}
 	container := processSpec(map[string]spec.Service{"db": {Image: "img@sha256:" + strings.Repeat("f", 64)}})
 	pulling := processSpec(map[string]spec.Service{"web": {Command: []string{"true"}}})
 	pulling.Image.Pull = []string{"docker.io/library/postgres@sha256:" + strings.Repeat("a", 64)}
-	for name, s := range map[string]*spec.Spec{"seed": seeding, "container": container, "pull": pulling} {
+	for name, s := range map[string]*spec.Spec{"plain": plain, "seed": seeding, "container": container, "pull": pulling} {
 		t.Run(name, func(t *testing.T) {
 			cfg := config(t, s)
 			cfg.State = ""

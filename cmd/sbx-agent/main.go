@@ -53,7 +53,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	flags.SetOutput(stderr)
 	launchFile := flags.String("launch", "/run/sbx/launch.json", "the launch config the provider wrote")
 	listen := flags.String("listen", fmt.Sprintf(":%d", agent.Port), "the address the agent API listens on")
-	state := flags.String("state", "/var/lib/sbx", "the directory where the agent records that the seed ran")
+	state := flags.String("state", "/var/lib/sbx", "the directory where the agent records that the seed ran and which files the last deploy delivered")
 	images := flags.String("images", build.ImagesPath, "the directory of image archives loaded into Docker before the seed")
 	hooksName := flags.String("hooks", "", "the provider whose guest hooks to serve (lambda-microvm); without --launch the agent then starts prepared")
 	if err := flags.Parse(args); err != nil {

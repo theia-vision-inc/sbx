@@ -228,6 +228,7 @@ func startAgent(t *testing.T, specFile, guestDir, token string) string {
 			Spec:   s,
 			Launch: &agent.Launch{AgentToken: token, Secrets: map[string]string{"API_KEY": "k"}},
 			Dir:    guestDir,
+			State:  t.TempDir(),
 			Log:    slog.New(slog.DiscardHandler),
 		})
 	}()

@@ -169,11 +169,8 @@ func (a *Agent) run(task func()) {
 }
 
 func validate(cfg Config) error {
-	if len(cfg.Spec.Seed) > 0 && cfg.State == "" {
-		return errors.New("a spec with a seed needs a state directory to record that the seed ran")
-	}
-	if usesDocker(cfg.Spec) && cfg.State == "" {
-		return errors.New("a spec with containers or pulled images needs a state directory for dockerd's pid file")
+	if cfg.State == "" {
+		return errors.New("the agent needs a state directory for the seed marker, the files each deploy delivered and dockerd's pid file")
 	}
 	if cfg.Launch == nil {
 		return nil

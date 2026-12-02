@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -99,15 +100,20 @@ func (a *Agent) unpack(body io.Reader) error {
 	if err != nil {
 		return err
 	}
+	previous, err := a.readDelivered()
+	if err != nil {
+		return err
+	}
 	gz, err := gzip.NewReader(body)
 	if err != nil {
 		return fmt.Errorf("the project files are not a gzip tar: %v", err)
 	}
 	archive := tar.NewReader(gz)
+	delivered := map[string]bool{}
 	for {
 		h, err := archive.Next()
 		if errors.Is(err, io.EOF) {
-			return nil
+			break
 		}
 		if err != nil {
 			return fmt.Errorf("the project files are not a gzip tar: %v", err)
@@ -115,10 +121,70 @@ func (a *Agent) unpack(body io.Reader) error {
 		if h.Typeflag == tar.TypeXGlobalHeader {
 			continue
 		}
-		if err := extract(root, dir, h, archive); err != nil {
+		name, err := entryPath(h)
+		if err != nil {
 			return err
 		}
+		if err := extract(root, dir, name, h, archive); err != nil {
+			return err
+		}
+		if h.Typeflag != tar.TypeDir {
+			delivered[name] = true
+		}
 	}
+	for _, name := range previous {
+		if !delivered[name] {
+			if err := removeDelivered(root, name); err != nil {
+				return err
+			}
+		}
+	}
+	return a.writeDelivered(slices.Sorted(maps.Keys(delivered)))
+}
+
+func (a *Agent) deliveredRecord() string { return filepath.Join(a.cfg.State, "delivered.json") }
+
+func (a *Agent) readDelivered() ([]string, error) {
+	data, err := os.ReadFile(a.deliveredRecord())
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	if err := json.Unmarshal(data, &names); err != nil {
+		return nil, fmt.Errorf("the record of the last deploy's files is unreadable: %v", err)
+	}
+	return names, nil
+}
+
+func (a *Agent) writeDelivered(names []string) error {
+	data, err := json.Marshal(names)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(a.cfg.State, 0o755); err != nil {
+		return err
+	}
+	next := a.deliveredRecord() + ".next"
+	if err := os.WriteFile(next, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(next, a.deliveredRecord())
+}
+
+func removeDelivered(root *os.Root, name string) error {
+	if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	for parent := filepath.Dir(name); parent != "."; parent = filepath.Dir(parent) {
+		info, err := root.Lstat(parent)
+		if err != nil || !info.IsDir() || root.Remove(parent) != nil {
+			return nil
+		}
+	}
+	return nil
 }
 
 func entryPath(h *tar.Header) (string, error) {
@@ -138,11 +204,7 @@ func entryPath(h *tar.Header) (string, error) {
 	return name, nil
 }
 
-func extract(root *os.Root, dir string, h *tar.Header, r io.Reader) error {
-	name, err := entryPath(h)
-	if err != nil {
-		return err
-	}
+func extract(root *os.Root, dir, name string, h *tar.Header, r io.Reader) error {
 	if h.Typeflag == tar.TypeDir {
 		return mkdirAll(root, name)
 	}
