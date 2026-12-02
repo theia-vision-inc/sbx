@@ -970,8 +970,12 @@ func TestNewChecksTheConfig(t *testing.T) {
 	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", t.TempDir()+"/none")
 	t.Setenv("AWS_PROFILE", "")
 	good := Config{Region: "us-east-1", Image: "sbx-theia", Domain: "sbx.example.com"}
-	if _, err := New(context.Background(), good); err != nil {
+	p, err := New(context.Background(), good)
+	if err != nil {
 		t.Fatalf("New: %v", err)
+	}
+	if p.build <= time.Hour {
+		t.Errorf("build wait = %s; want past the ready hook's 3600 s so a build that uses it all can finish", p.build)
 	}
 	for _, bad := range []Config{
 		{Region: "us-east-1", Image: "sbx theia", Domain: "sbx.example.com"},

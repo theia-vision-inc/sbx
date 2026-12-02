@@ -327,16 +327,15 @@ func (a *Agent) handler() http.Handler {
 	mux.HandleFunc("POST /exec", a.exec)
 	mux.HandleFunc("GET /logs", a.logs)
 	mux.HandleFunc("POST /deploy", a.deploy)
-	bridged := map[int]bool{}
-	for _, name := range slices.Sorted(maps.Keys(a.cfg.Spec.Ports)) {
-		port := a.cfg.Spec.Ports[name].Guest
-		if bridged[port] {
-			continue
+	mux.HandleFunc("/tcp/{port}", func(w http.ResponseWriter, r *http.Request) {
+		port, err := strconv.Atoi(r.PathValue("port"))
+		if err != nil || port < 1 || port > 65535 || strconv.Itoa(port) != r.PathValue("port") {
+			http.NotFound(w, r)
+			return
 		}
-		bridged[port] = true
 		path := "/tcp/" + strconv.Itoa(port)
-		mux.Handle(path, http.StripPrefix(path, bridge.Handler(net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), "")))
-	}
+		http.StripPrefix(path, bridge.Handler(net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), "")).ServeHTTP(w, r)
+	})
 	if a.cfg.Hooks != nil {
 		mux.Handle("/", a.cfg.Hooks(a))
 	}

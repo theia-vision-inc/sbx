@@ -75,9 +75,14 @@ func (a *Agent) startDocker(ctx context.Context) {
 	a.cfg.Log.Info("Docker daemon answers")
 }
 
-// loadImages runs docker load for every file in the images directory, in name order, and reports whether all loaded.
+// loadImages runs docker load for every file in the images directory, in name order, unless Docker already holds every
+// pulled ref, as on a disk restored from a snapshot, and reports whether all loaded.
 func (a *Agent) loadImages(ctx context.Context) bool {
 	started := time.Now()
+	if docker(ctx, append([]string{"image", "inspect", "--format", "{{.Id}}"}, a.cfg.Spec.Image.Pull...), nil, io.Discard, io.Discard) == nil {
+		a.cfg.Log.Info("Images already in Docker", "count", len(a.cfg.Spec.Image.Pull))
+		return true
+	}
 	entries, err := os.ReadDir(a.cfg.Images)
 	if err != nil {
 		a.cfg.Log.Error("Image load failed", "error", err)

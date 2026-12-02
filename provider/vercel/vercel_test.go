@@ -72,6 +72,7 @@ type fakeVercel struct {
 	createErrs     []int
 	dropCreate     bool
 	failOnCmd      string
+	stallPrepared  bool
 	snapshots      []fakeSnapshot
 	snapshotsTaken []map[string]any
 }
@@ -117,6 +118,13 @@ func (f *fakeVercel) bySession(id string) *fakeSandbox {
 }
 
 func (f *fakeVercel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	stall := f.stallPrepared && r.Method == http.MethodGet && r.URL.Path == "/v2/sandboxes/"+prepared
+	f.mu.Unlock()
+	if stall {
+		<-r.Context().Done()
+		return
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	path := r.URL.Path
@@ -229,7 +237,7 @@ func (f *fakeVercel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if f.failOnCmd != "" {
 				s.Status, s.Reason = "stopped", f.failOnCmd
 			} else {
-				f.agent.start(s.Env["SBX_LAUNCH"], s.Env["SBX_AGENT_TOKEN"], fmt.Sprint(body["args"]))
+				f.agent.start(s.Env["SBX_LAUNCH"], s.Env["SBX_AGENT_TOKEN"])
 			}
 			f.answer(w, http.StatusOK, map[string]any{"command": map[string]any{"id": "cmd_1", "name": body["command"], "args": body["args"], "cwd": "/", "sessionId": sid, "exitCode": nil, "startedAt": 1}})
 		default:
@@ -272,7 +280,7 @@ func (f *fakeVercel) apiCalls() []string {
 	return append([]string(nil), f.calls...)
 }
 
-// fakeAgent serves the guest agent API, prepared once started with --prepared and ready only once a start delivered a launch config.
+// fakeAgent serves the guest agent API, prepared once started with SBX_AGENT_TOKEN set and ready only once a start delivered a launch config.
 type fakeAgent struct {
 	mu         sync.Mutex
 	never      bool
@@ -286,10 +294,10 @@ type fakeAgent struct {
 	paths      []string
 }
 
-func (a *fakeAgent) start(raw, token, args string) {
+func (a *fakeAgent) start(raw, token string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if strings.Contains(args, " --prepared ") {
+	if token != "" {
 		a.prepares++
 		a.prepToken = token
 		return
@@ -900,8 +908,8 @@ func TestPublishPreparesOnce(t *testing.T) {
 	if len(agent.prepAuths) == 0 || slices.ContainsFunc(agent.prepAuths, func(h string) bool { return h != token }) {
 		t.Errorf("prepare healthz tokens = %v, want every poll to carry %q", agent.prepAuths, token)
 	}
-	if args := fmt.Sprint(fake.commands[0]["args"]); !strings.HasSuffix(args, "sh /usr/local/bin/sbx-agent --prepared /opt/theia/sbx.toml]") {
-		t.Errorf("prepare start args = %s, want the agent started with --prepared", args)
+	if args := fmt.Sprint(fake.commands[0]["args"]); !strings.HasSuffix(args, "sh /usr/local/bin/sbx-agent /opt/theia/sbx.toml]") {
+		t.Errorf("prepare start args = %s, want the configured agent command unchanged", args)
 	}
 	if !slices.Contains(agent.paths, "/healthz") {
 		t.Errorf("agent paths = %v, want healthz polled", agent.paths)
@@ -976,6 +984,18 @@ func TestPublishFailsWhenPrepareTimesOut(t *testing.T) {
 	}
 }
 
+func TestPublishNamesThePrepareTimeoutWhenItEndsDuringAStatusRequest(t *testing.T) {
+	p, fake, _ := harness(t)
+	registries(t, p)
+	fake.snapshots = nil
+	fake.stallPrepared = true
+	p.prepareTimeout = 50 * time.Millisecond
+	err := p.Publish(context.Background(), key, "amd64")
+	if got := providerError(t, err); got.Op != "publish" || !strings.Contains(got.Error(), "not prepared within 50ms") {
+		t.Fatalf("Publish = %v, want the prepare timeout named", err)
+	}
+}
+
 //----//
 // TESTS FOR New (configuration and credentials from the environment)
 //----//
@@ -989,8 +1009,8 @@ func TestNewReadsCredentialsFromTheEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if p.token != apiToken || p.team != team || p.project != project || p.api != "https://api.vercel.com" || p.prepareTimeout != 45*time.Minute {
-		t.Fatalf("New = token %q team %q project %q api %q prepare %s", p.token, p.team, p.project, p.api, p.prepareTimeout)
+	if p.token != apiToken || p.team != team || p.project != project || p.api != "https://api.vercel.com" || p.prepareTimeout+p.ready > 45*time.Minute {
+		t.Fatalf("New = token %q team %q project %q api %q prepare %s; want a default prepare session within Hobby's 45 minutes", p.token, p.team, p.project, p.api, p.prepareTimeout+p.ready)
 	}
 	slow := good
 	slow.PrepareTimeout = "2h"

@@ -141,6 +141,9 @@ func imagesLayer(scratch string, pull []string, options []remote.Option) (string
 			err = writeEntry(tw, fmt.Sprintf("%s/%d.tar", ImagesPath[1:], i), 0o644, info.Size(), f)
 		}
 		f.Close()
+		if err == nil {
+			err = os.Remove(archive)
+		}
 		if err != nil {
 			return "", err
 		}

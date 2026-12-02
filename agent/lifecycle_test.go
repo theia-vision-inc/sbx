@@ -358,8 +358,24 @@ func TestPulledImagesLoadBeforeSeed(t *testing.T) {
 	waitReady(t, sb)
 	want := []string{
 		"docker version",
+		"docker image inspect --format {{.Id}} " + strings.Join(cfg.Spec.Image.Pull, " "),
 		"docker load -i " + filepath.Join(cfg.Images, "0.tar"),
 		"docker load -i " + filepath.Join(cfg.Images, "1.tar"),
+		"seed",
+	}
+	if calls := sb.docker.read(t, "calls"); !slices.Equal(calls, want) {
+		t.Errorf("calls = %q\nwant    %q", calls, want)
+	}
+}
+
+func TestImagesDockerHoldsAreNotLoadedAgain(t *testing.T) {
+	t.Setenv("FAKE_DOCKER_IMAGES_PRESENT", "1")
+	cfg := pullingConfig(t)
+	sb := boot(t, cfg)
+	waitReady(t, sb)
+	want := []string{
+		"docker version",
+		"docker image inspect --format {{.Id}} " + strings.Join(cfg.Spec.Image.Pull, " "),
 		"seed",
 	}
 	if calls := sb.docker.read(t, "calls"); !slices.Equal(calls, want) {
@@ -428,7 +444,7 @@ func TestServeRefusesASeedOrDockerWithoutAStateDirectory(t *testing.T) {
 // TESTS FOR the port bridges
 //----//
 
-func TestBridgeReachesASpecPortBehindTheAgentToken(t *testing.T) {
+func TestBridgeReachesAnyGuestPortBehindTheAgentToken(t *testing.T) {
 	echo, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -448,10 +464,7 @@ func TestBridgeReachesASpecPortBehindTheAgentToken(t *testing.T) {
 	}()
 	port := echo.Addr().(*net.TCPAddr).Port
 	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
-	s.Ports = map[string]spec.Port{
-		"mqtt":  {Protocol: spec.ProtocolTLS, Guest: port, Public: 8883},
-		"again": {Protocol: spec.ProtocolHTTPS, Guest: port},
-	}
+	s.Ports = map[string]spec.Port{"mqtt": {Protocol: spec.ProtocolTLS, Guest: port + 1, Public: 8883}}
 	cfg := config(t, s)
 	cfg.Launch.AgentToken = "tok-5"
 	sb := boot(t, cfg)
@@ -461,8 +474,10 @@ func TestBridgeReachesASpecPortBehindTheAgentToken(t *testing.T) {
 	if _, resp, err := websocket.Dial(ctx, ws, nil); err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
 		t.Errorf("bridge without the token = %v, %v; want 403", resp, err)
 	}
-	if _, resp, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(sb.base, "http")+"/tcp/1", &websocket.DialOptions{HTTPHeader: http.Header{agent.TokenHeader: {"tok-5"}}}); err == nil || resp == nil || resp.StatusCode != http.StatusNotFound {
-		t.Errorf("bridge to a port the spec lacks = %v, %v; want 404", resp, err)
+	for _, bad := range []string{"0", "65536", "08883", "web"} {
+		if _, resp, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(sb.base, "http")+"/tcp/"+bad, &websocket.DialOptions{HTTPHeader: http.Header{agent.TokenHeader: {"tok-5"}}}); err == nil || resp == nil || resp.StatusCode != http.StatusNotFound {
+			t.Errorf("bridge to port %s = %v, %v; want 404", bad, resp, err)
+		}
 	}
 	conn, _, err := websocket.Dial(ctx, ws, &websocket.DialOptions{HTTPHeader: http.Header{agent.TokenHeader: {"tok-5"}}})
 	if err != nil {

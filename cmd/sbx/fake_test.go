@@ -29,7 +29,7 @@ func init() {
 	providers["fake-other"] = entry(newFake)
 }
 
-// fakeConfig is the [providers.fake] table: capabilities, where its state lives, the route every guest port gets (or its own in routes, keyed by guest port) and the guest agent every sandbox shares.
+// fakeConfig is the [providers.fake] table: capabilities, where its state lives, the route every guest port gets (or its own in routes, keyed by guest port), carrying the agent token when set, and the guest agent every sandbox shares.
 type fakeConfig struct {
 	State          string            `toml:"state"`
 	Archs          []string          `toml:"archs"`
@@ -227,8 +227,12 @@ func (f *fake) Route(_ context.Context, id string, guest int) (provider.Route, e
 	if _, _, err := f.find(id); err != nil {
 		return provider.Route{}, err
 	}
+	route := provider.Route{Endpoint: f.cfg.Route}
 	if endpoint, ok := f.cfg.Routes[strconv.Itoa(guest)]; ok {
-		return provider.Route{Endpoint: endpoint}, nil
+		route.Endpoint = endpoint
 	}
-	return provider.Route{Endpoint: f.cfg.Route}, nil
+	if f.cfg.AgentToken != "" {
+		route.Header = http.Header{agent.TokenHeader: {f.cfg.AgentToken}}
+	}
+	return route, nil
 }

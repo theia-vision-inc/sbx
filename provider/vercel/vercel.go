@@ -18,7 +18,6 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -39,7 +38,7 @@ const (
 	maxSession    = 24 * time.Hour
 	minSnapshot   = 24 * time.Hour
 	keptPrepared  = 30 * 24 * time.Hour
-	prepareWait   = 45 * time.Minute
+	prepareWait   = 40 * time.Minute
 	launchEnv     = "SBX_LAUNCH"
 	tokenEnv      = "SBX_AGENT_TOKEN"
 	tagRepository = "sbx-repository"
@@ -49,7 +48,7 @@ const (
 )
 
 // Config is the CLI config's [providers.vercel] table; Repo is needed only to publish, Agent defaults to
-// provider.AgentCommand, and PrepareTimeout bounds the seed and first ready check of a prepare, 45m by default.
+// provider.AgentCommand, and PrepareTimeout bounds the seed and first ready check of a prepare, 40m by default, so with the agent start it fits Hobby's 45-minute session.
 type Config struct {
 	Domain         string   `toml:"domain"`
 	Repo           string   `toml:"repo"`
@@ -88,7 +87,7 @@ func New(cfg Config) (*Provider, error) {
 	if cfg.PrepareTimeout != "" {
 		d, err := time.ParseDuration(cfg.PrepareTimeout)
 		if err != nil || d <= 0 {
-			return nil, refuse("config", "", "prepare_timeout %q must be a positive duration such as 45m", cfg.PrepareTimeout)
+			return nil, refuse("config", "", "prepare_timeout %q must be a positive duration such as 40m", cfg.PrepareTimeout)
 		}
 		p.prepareTimeout = d
 	}
@@ -327,7 +326,7 @@ func preparedName(key build.ImageKey) string {
 }
 
 // prepare returns the latest snapshot of the image key's prepared sandbox. When it has none, prepare boots the VCR
-// image with the agent started prepared and no launch config, waits for the seed and ready check, and snapshots it.
+// image with SBX_AGENT_TOKEN set, which starts the agent prepared, and no launch config, waits for the seed and ready check, and snapshots it.
 func (p *Provider) prepare(ctx context.Context, op string, key build.ImageKey) (string, error) {
 	name := preparedName(key)
 	if snapshot, err := p.latestSnapshot(ctx, op, name); err != nil || snapshot != "" {
@@ -469,16 +468,15 @@ func (p *Provider) create(ctx context.Context, op string, req createRequest) (*s
 	}
 }
 
-// boot starts the guest agent and waits until it reports ready, or with a prepareToken starts it with --prepared after
-// the agent binary, the first word of Config.Agent, and waits, sending that token, until it reports prepared.
+// boot starts the guest agent and waits until it reports ready, or with a prepareToken, which the create request put
+// in the agent's environment to start it prepared, waits, sending that token, until it reports prepared.
 func (p *Provider) boot(ctx context.Context, op, id string, got *sandboxResponse, prepareToken string) (*provider.Sandbox, error) {
-	command, limit, want, check := p.cfg.Agent, p.ready, "ready", (*agent.Client).Ready
+	limit, want, check := p.ready, "ready", (*agent.Client).Ready
 	prepared := prepareToken != ""
 	if prepared {
-		command = slices.Concat(command[:1], []string{"--prepared"}, command[1:])
 		limit, want, check = p.prepareTimeout, "prepared", (*agent.Client).Prepared
 	}
-	start := commandRequest{Command: "/bin/sh", Args: append([]string{"-c", startScript, "sh"}, command...)}
+	start := commandRequest{Command: "/bin/sh", Args: append([]string{"-c", startScript, "sh"}, p.cfg.Agent...)}
 	if err := p.call(ctx, http.MethodPost, "/v2/sandboxes/sessions/"+url.PathEscape(got.Session.ID)+"/cmd", nil, start, nil); err != nil {
 		return nil, fail(op, id, err)
 	}
@@ -493,9 +491,15 @@ func (p *Provider) boot(ctx context.Context, op, id string, got *sandboxResponse
 	waiting, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	var last error
+	expired := func(err error) error {
+		return &provider.Error{Provider: providerName, Op: op, ID: id, Message: fmt.Sprintf("not %s within %s (last agent error: %v)", want, limit, last), Err: err}
+	}
 	for {
 		current, err := p.fetch(waiting, op, id)
 		if err != nil {
+			if waiting.Err() != nil && ctx.Err() == nil {
+				return nil, expired(err)
+			}
 			return nil, err
 		}
 		if current.Sandbox.Status != "running" {
@@ -510,7 +514,7 @@ func (p *Provider) boot(ctx context.Context, op, id string, got *sandboxResponse
 			last = err
 		}
 		if err := sleep(waiting, p.poll); err != nil {
-			return nil, &provider.Error{Provider: providerName, Op: op, ID: id, Message: fmt.Sprintf("not %s within %s (last agent error: %v)", want, limit, last), Err: err}
+			return nil, expired(err)
 		}
 	}
 }

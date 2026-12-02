@@ -41,6 +41,7 @@ const (
 	maxLifetime      = 8 * time.Hour
 	defaultIdle      = 15 * time.Minute
 	defaultSuspended = 13500 * time.Second
+	readyHook        = 3600 * time.Second
 	internalError    = "Internal service error."
 )
 
@@ -118,7 +119,7 @@ func New(ctx context.Context, cfg Config) (*Provider, error) {
 		sts:   sts.NewFromConfig(awsCfg),
 		poll:  250 * time.Millisecond,
 		ready: 2 * time.Minute,
-		build: 30 * time.Minute,
+		build: readyHook + 10*time.Minute,
 	}, nil
 }
 
@@ -259,7 +260,7 @@ func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch st
 	hooks := &types.Hooks{
 		Port:              aws.Int32(agentPort),
 		MicrovmHooks:      &types.MicrovmHooks{Run: types.HookStateEnabled, RunTimeoutInSeconds: aws.Int32(60)},
-		MicrovmImageHooks: &types.MicrovmImageHooks{Ready: types.HookStateEnabled, ReadyTimeoutInSeconds: aws.Int32(3600), Validate: types.HookStateDisabled},
+		MicrovmImageHooks: &types.MicrovmImageHooks{Ready: types.HookStateEnabled, ReadyTimeoutInSeconds: aws.Int32(int32(readyHook.Seconds())), Validate: types.HookStateDisabled},
 	}
 	capabilities := []types.Capability{types.CapabilityAll}
 	image, err := p.imageARN(ctx, "publish")

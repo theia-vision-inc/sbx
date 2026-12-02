@@ -152,7 +152,7 @@ seed = ["sh", "-c", "echo seeded >> seed.log"]`, 1))
 	}
 }
 
-func TestAgentStartsPreparedWithFlag(t *testing.T) {
+func TestAgentStartsPreparedWithAToken(t *testing.T) {
 	dir := t.TempDir()
 	specFile := write(t, filepath.Join(dir, "sbx.toml"), strings.Replace(sbxToml, `ready = ["true"]`, `ready = ["true"]
 seed = ["sh", "-c", "echo seeded >> seed.log"]`, 1))
@@ -162,7 +162,7 @@ seed = ["sh", "-c", "echo seeded >> seed.log"]`, 1))
 	done := make(chan error, 1)
 	t.Setenv("SBX_AGENT_TOKEN", "prep-tok")
 	go func() {
-		done <- run(ctx, []string{"--prepared", "--launch", filepath.Join(dir, "none.json"), "--state", t.TempDir(), "--listen", address, specFile}, &stderr)
+		done <- run(ctx, []string{"--launch", filepath.Join(dir, "none.json"), "--state", t.TempDir(), "--listen", address, specFile}, &stderr)
 	}()
 	client := agent.NewClient("http://"+address, http.Header{agent.TokenHeader: {"prep-tok"}})
 	deadline := time.Now().Add(10 * time.Second)
@@ -191,17 +191,6 @@ seed = ["sh", "-c", "echo seeded >> seed.log"]`, 1))
 	}
 }
 
-func TestPreparedAgentRefusesWithoutToken(t *testing.T) {
-	specFile := write(t, filepath.Join(t.TempDir(), "sbx.toml"), sbxToml)
-	t.Setenv("SBX_AGENT_TOKEN", "")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	err := run(ctx, []string{"--prepared", "--listen", freeAddress(t), specFile}, &bytes.Buffer{})
-	if err == nil || !strings.Contains(err.Error(), "SBX_AGENT_TOKEN") {
-		t.Fatalf("run --prepared without a token = %v; want a refusal naming SBX_AGENT_TOKEN", err)
-	}
-}
-
 func TestPreparedAgentEnforcesToken(t *testing.T) {
 	dir := t.TempDir()
 	specFile := write(t, filepath.Join(dir, "sbx.toml"), sbxToml)
@@ -211,7 +200,7 @@ func TestPreparedAgentEnforcesToken(t *testing.T) {
 	done := make(chan error, 1)
 	t.Setenv("SBX_AGENT_TOKEN", "prep-tok")
 	go func() {
-		done <- run(ctx, []string{"--prepared", "--state", t.TempDir(), "--listen", address, specFile}, &stderr)
+		done <- run(ctx, []string{"--state", t.TempDir(), "--listen", address, specFile}, &stderr)
 	}()
 	right := agent.NewClient("http://"+address, http.Header{agent.TokenHeader: {"prep-tok"}})
 	deadline := time.Now().Add(10 * time.Second)

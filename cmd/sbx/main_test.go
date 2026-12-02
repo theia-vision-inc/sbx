@@ -995,6 +995,21 @@ func TestForwardTunnelsToTheGuestPort(t *testing.T) {
 	}
 }
 
+func TestForwardReachesAnUnpublishedPortThroughTheAgentBridge(t *testing.T) {
+	guest := freeAddress(t)
+	startEcho(t, guest)
+	_, port, _ := net.SplitHostPort(guest)
+	guestSpec := filepath.Join(t.TempDir(), "sbx.toml")
+	writeFile(t, guestSpec, sbxToml)
+	agentAddr := startAgent(t, guestSpec, t.TempDir(), "tok-fwd")
+	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\nagent_token = \"tok-fwd\"\n[providers.fake.routes]\n%s = %q\n", port, "ws://"+agentAddr+"/tcp/"+port))
+	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
+	listen := startForward(t, w, "abc", port)
+	if !echoes(t, listen) {
+		t.Error("bytes sent to the forwarded port did not echo back through the agent's bridge")
+	}
+}
+
 func TestForwardSurvivesARefusedConnection(t *testing.T) {
 	guest := freeAddress(t)
 	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\n[providers.fake.routes]\n9222 = %q\n", "tcp://"+guest))
