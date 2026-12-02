@@ -4,7 +4,7 @@ The shared ingress, one small process for providers that lack public ports. `Run
 
 | File | What it does |
 | :--- | :--- |
-| `ingress.go` | `Route`, `Config` and `Run`: the HTTPS front, the SNI router that reads the ClientHello through `crypto/tls` without loading a certificate, `dial`, which opens a route, the splice and the idle stop. |
+| `ingress.go` | `Route`, `Config` and `Run`: the HTTPS front, the SNI router that reads the ClientHello through `crypto/tls` without loading a certificate, `Dial`, which opens a route, the splice and the idle stop. |
 | `certs.go` | `CertSource` and its two implementations: `FileCerts` for PEM files, such as a wildcard from a private CA, and `ACMECerts` for an ACME wildcard obtained by DNS-01 through Route 53; and `CertError`. |
 | `ingress_test.go` | A browser that trusts only the test CA reaches `web-<id>` through a bridge; device mutual TLS on 8883 passes through untouched, by bridge and by direct dial; unknown names, failed lookups, missing server names and bad endpoints close; the 10 s ClientHello deadline; idle stop, which refused connections do not hold off. |
 | `certs_test.go` | A missing PEM file is a `CertError`; the ACME source serves a fresh cache without calling the CA, ignores one cached for another domain or CA directory, keeps serving a due one while a renewal fails, renews on the first handshake past two thirds of a certificate's life and then waits before retrying, and fails with the CA's problem type when the cache is missing or expired. |

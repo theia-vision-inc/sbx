@@ -25,6 +25,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -896,5 +897,125 @@ func TestCapabilitiesPrintsTheProvidersCapabilities(t *testing.T) {
 	}
 	if r := w.sbx("capabilities", "extra"); r.code != 2 {
 		t.Errorf("capabilities with an argument = %+v; want usage", r)
+	}
+}
+
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+func startEcho(t *testing.T, addr string) {
+	t.Helper()
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() { io.Copy(c, c); c.Close() }()
+		}
+	}()
+}
+
+func startForward(t *testing.T, w *world, args ...string) string {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	stdout := &lockedBuffer{}
+	done := make(chan int, 1)
+	go func() {
+		done <- run(ctx, append([]string{"forward", "--config", w.config, "--spec", w.specArg}, args...), system{stdout: stdout, stderr: io.Discard, lookupEnv: w.lookupEnv, build: w.buildCLI})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case code := <-done:
+			if code != 0 {
+				t.Errorf("sbx forward exited %d after its context ended; want 0", code)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("sbx forward did not stop when its context ended")
+		}
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if line := stdout.String(); strings.HasSuffix(line, "\n") {
+			return decode[struct {
+				Listen string `json:"listen"`
+			}](t, result{stdout: line}).Listen
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("sbx forward never printed its listen address")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func echoes(t *testing.T, addr string) bool {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(conn, "ping"); err != nil {
+		return false
+	}
+	got := make([]byte, 4)
+	_, err = io.ReadFull(conn, got)
+	return err == nil && string(got) == "ping"
+}
+
+func TestForwardTunnelsToTheGuestPort(t *testing.T) {
+	guest := freeAddress(t)
+	startEcho(t, guest)
+	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\n[providers.fake.routes]\n9222 = %q\n", "tcp://"+guest))
+	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
+	listen := startForward(t, w, "--listen", "127.0.0.1:0", "ab", "9222")
+	if !echoes(t, listen) {
+		t.Error("bytes sent to the forwarded port did not echo back from the guest")
+	}
+}
+
+func TestForwardSurvivesARefusedConnection(t *testing.T) {
+	guest := freeAddress(t)
+	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\n[providers.fake.routes]\n9222 = %q\n", "tcp://"+guest))
+	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
+	listen := startForward(t, w, "abc", "9222")
+	if echoes(t, listen) {
+		t.Fatal("a connection to a closed guest port echoed")
+	}
+	startEcho(t, guest)
+	if !echoes(t, listen) {
+		t.Error("the forward did not carry a connection after an earlier one was refused")
+	}
+}
+
+func TestForwardRefusesABadPort(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\n")
+	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
+	for _, port := range []string{"0", "70000", "-1", "web"} {
+		r := w.sbx("forward", "abc", port)
+		if r.code != 2 || !strings.Contains(r.stderr, "usage: sbx forward") || r.stdout != "" {
+			t.Errorf("sbx forward abc %s = %+v; want exit 2 with usage", port, r)
+		}
 	}
 }
