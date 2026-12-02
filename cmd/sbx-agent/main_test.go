@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -158,10 +160,11 @@ seed = ["sh", "-c", "echo seeded >> seed.log"]`, 1))
 	ctx, cancel := context.WithCancel(context.Background())
 	var stderr syncBuffer
 	done := make(chan error, 1)
+	t.Setenv("SBX_AGENT_TOKEN", "prep-tok")
 	go func() {
 		done <- run(ctx, []string{"--prepared", "--launch", filepath.Join(dir, "none.json"), "--state", t.TempDir(), "--listen", address, specFile}, &stderr)
 	}()
-	client := agent.NewClient("http://"+address, nil)
+	client := agent.NewClient("http://"+address, http.Header{agent.TokenHeader: {"prep-tok"}})
 	deadline := time.Now().Add(10 * time.Second)
 	for prepared, _ := client.Prepared(ctx); !prepared; prepared, _ = client.Prepared(ctx) {
 		if time.Now().After(deadline) {
@@ -172,7 +175,9 @@ seed = ["sh", "-c", "echo seeded >> seed.log"]`, 1))
 	if ready, err := client.Ready(ctx); err != nil || ready {
 		t.Errorf("Ready while prepared = %v, %v; want false with no launch config", ready, err)
 	}
-	resp, err := http.Get("http://" + address + "/aws/lambda-microvms/runtime/v1/ready")
+	req, _ := http.NewRequest(http.MethodGet, "http://"+address+"/aws/lambda-microvms/runtime/v1/ready", nil)
+	req.Header.Set(agent.TokenHeader, "prep-tok")
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,6 +188,60 @@ seed = ["sh", "-c", "echo seeded >> seed.log"]`, 1))
 	cancel()
 	if err := <-done; err != nil {
 		t.Errorf("run = %v; log:\n%s", err, stderr.String())
+	}
+}
+
+func TestPreparedAgentRefusesWithoutToken(t *testing.T) {
+	specFile := write(t, filepath.Join(t.TempDir(), "sbx.toml"), sbxToml)
+	t.Setenv("SBX_AGENT_TOKEN", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err := run(ctx, []string{"--prepared", "--listen", freeAddress(t), specFile}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "SBX_AGENT_TOKEN") {
+		t.Fatalf("run --prepared without a token = %v; want a refusal naming SBX_AGENT_TOKEN", err)
+	}
+}
+
+func TestPreparedAgentEnforcesToken(t *testing.T) {
+	dir := t.TempDir()
+	specFile := write(t, filepath.Join(dir, "sbx.toml"), sbxToml)
+	address := freeAddress(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	var stderr syncBuffer
+	done := make(chan error, 1)
+	t.Setenv("SBX_AGENT_TOKEN", "prep-tok")
+	go func() {
+		done <- run(ctx, []string{"--prepared", "--state", t.TempDir(), "--listen", address, specFile}, &stderr)
+	}()
+	right := agent.NewClient("http://"+address, http.Header{agent.TokenHeader: {"prep-tok"}})
+	deadline := time.Now().Add(10 * time.Second)
+	for prepared, _ := right.Prepared(ctx); !prepared; prepared, _ = right.Prepared(ctx) {
+		if time.Now().After(deadline) {
+			t.Fatalf("never prepared; log:\n%s", stderr.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for _, token := range []string{"", "wrong"} {
+		h := http.Header{}
+		if token != "" {
+			h.Set(agent.TokenHeader, token)
+		}
+		_, err := agent.NewClient("http://"+address, h).Exec(ctx, []string{"true"}, nil, io.Discard, io.Discard)
+		var agentErr *agent.Error
+		if !errors.As(err, &agentErr) || agentErr.Status != http.StatusForbidden {
+			t.Errorf("Exec with token %q = %v; want a 403 *agent.Error", token, err)
+		}
+	}
+	var stdout bytes.Buffer
+	if code, err := right.Exec(ctx, []string{"sh", "-c", `echo "[$SBX_AGENT_TOKEN]"`}, nil, &stdout, &stdout); err != nil || code != 0 || stdout.String() != "[]\n" {
+		t.Errorf("Exec with the token = %d, %v, %q; want it served without the token in its environment", code, err, stdout.String())
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Errorf("run = %v; log:\n%s", err, stderr.String())
+	}
+	if strings.Contains(stderr.String(), "prep-tok") {
+		t.Errorf("log holds the token: %s", stderr.String())
 	}
 }
 

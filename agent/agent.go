@@ -51,10 +51,12 @@ type Launch struct {
 	Env        map[string]string `json:"env"`
 }
 
-// Config is what Serve runs: the spec, its launch config (nil starts prepared), the directories, the log and any provider hooks.
+// Config is what Serve runs: the spec, its launch config (nil starts prepared), the token a prepared agent checks until
+// a launch config brings its own, the directories, the log and any provider hooks.
 type Config struct {
 	Spec   *spec.Spec
 	Launch *Launch
+	Token  string
 	Dir    string
 	State  string
 	Images string
@@ -206,6 +208,15 @@ func (a *Agent) currentLaunch() Launch {
 	return *a.launch
 }
 
+func (a *Agent) token() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.launch == nil {
+		return a.cfg.Token
+	}
+	return a.launch.AgentToken
+}
+
 func environ(launch Launch, service, request map[string]string) []string {
 	env := []string{"SBX_ID=" + launch.ID, "SBX_DOMAIN=" + launch.Domain}
 	for _, m := range []map[string]string{service, launch.Env, launch.Secrets, request} {
@@ -330,7 +341,7 @@ func (a *Agent) handler() http.Handler {
 		mux.Handle("/", a.cfg.Hooks(a))
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		token := []byte(a.currentLaunch().AgentToken)
+		token := []byte(a.token())
 		if len(token) > 0 && subtle.ConstantTimeCompare([]byte(r.Header.Get(TokenHeader)), token) != 1 {
 			a.cfg.Log.Info("Agent request refused its token", "path", r.URL.Path)
 			httpError(w, http.StatusForbidden, "The agent token is missing or wrong.")

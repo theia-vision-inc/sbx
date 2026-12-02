@@ -229,7 +229,7 @@ func (f *fakeVercel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if f.failOnCmd != "" {
 				s.Status, s.Reason = "stopped", f.failOnCmd
 			} else {
-				f.agent.start(s.Env["SBX_LAUNCH"], fmt.Sprint(body["args"]))
+				f.agent.start(s.Env["SBX_LAUNCH"], s.Env["SBX_AGENT_TOKEN"], fmt.Sprint(body["args"]))
 			}
 			f.answer(w, http.StatusOK, map[string]any{"command": map[string]any{"id": "cmd_1", "name": body["command"], "args": body["args"], "cwd": "/", "sessionId": sid, "exitCode": nil, "startedAt": 1}})
 		default:
@@ -278,17 +278,20 @@ type fakeAgent struct {
 	never      bool
 	unprepared bool
 	prepares   int
+	prepToken  string
+	prepAuths  []string
 	launches   []provider.LaunchConfig
 	execs      []map[string]any
 	deploys    []string
 	paths      []string
 }
 
-func (a *fakeAgent) start(raw, args string) {
+func (a *fakeAgent) start(raw, token, args string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if strings.Contains(args, " --prepared ") {
 		a.prepares++
+		a.prepToken = token
 		return
 	}
 	var launch provider.LaunchConfig
@@ -302,6 +305,11 @@ func (a *fakeAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer a.mu.Unlock()
 	a.paths = append(a.paths, r.URL.Path)
 	if len(a.launches) == 0 && a.prepares > 0 && r.URL.Path == "/healthz" {
+		a.prepAuths = append(a.prepAuths, r.Header.Get("X-Sbx-Agent-Token"))
+		if a.prepToken == "" || r.Header.Get("X-Sbx-Agent-Token") != a.prepToken {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]bool{"ready": false, "prepared": !a.unprepared})
 		return
 	}
@@ -881,8 +889,16 @@ func TestPublishPreparesOnce(t *testing.T) {
 	if create["name"] != prepared || create["image"] != p.cfg.VCR+":"+string(key)+"-amd64" || create["persistent"] != true {
 		t.Errorf("prepare create name/image/persistent = %v %v %v", create["name"], create["image"], create["persistent"])
 	}
-	if env, _ := create["env"].(map[string]any); env["SBX_LAUNCH"] != nil {
-		t.Errorf("prepare create env = %v, want no launch config", env)
+	env, _ := create["env"].(map[string]any)
+	token, _ := env["SBX_AGENT_TOKEN"].(string)
+	if env["SBX_LAUNCH"] != nil || len(token) < 32 || len(env) != 1 {
+		t.Errorf("prepare create env = %v, want only a fresh SBX_AGENT_TOKEN and no launch config", env)
+	}
+	if tags, _ := create["tags"].(map[string]any); len(tags) != 0 {
+		t.Errorf("prepare create tags = %v, want none, so the token is nowhere but the env", tags)
+	}
+	if len(agent.prepAuths) == 0 || slices.ContainsFunc(agent.prepAuths, func(h string) bool { return h != token }) {
+		t.Errorf("prepare healthz tokens = %v, want every poll to carry %q", agent.prepAuths, token)
 	}
 	if args := fmt.Sprint(fake.commands[0]["args"]); !strings.HasSuffix(args, "sh /usr/local/bin/sbx-agent --prepared /opt/theia/sbx.toml]") {
 		t.Errorf("prepare start args = %s, want the agent started with --prepared", args)

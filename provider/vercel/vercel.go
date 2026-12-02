@@ -41,6 +41,7 @@ const (
 	keptPrepared  = 30 * 24 * time.Hour
 	prepareWait   = 45 * time.Minute
 	launchEnv     = "SBX_LAUNCH"
+	tokenEnv      = "SBX_AGENT_TOKEN"
 	tagRepository = "sbx-repository"
 	tagKey        = "sbx-key"
 	tagToken      = "sbx-agent-token"
@@ -337,11 +338,13 @@ func (p *Provider) prepare(ctx context.Context, op string, key build.ImageKey) (
 	}
 	started := time.Now()
 	slog.InfoContext(ctx, "Preparing the image's seeded snapshot", "sandbox_id", name, "image", p.image(key))
+	prepareToken := token()
 	req := createRequest{
 		ProjectID:          p.project,
 		Name:               name,
 		Image:              p.image(key),
 		Ports:              []int{agentPort},
+		Env:                map[string]string{tokenEnv: prepareToken},
 		Timeout:            min(p.prepareTimeout+p.ready, maxSession).Milliseconds(),
 		Persistent:         true,
 		SnapshotExpiration: keptPrepared.Milliseconds(),
@@ -354,7 +357,7 @@ func (p *Provider) prepare(ctx context.Context, op string, key build.ImageKey) (
 	if err != nil {
 		return "", p.abandon(ctx, name, err)
 	}
-	if _, err := p.boot(ctx, op, name, created, true); err != nil {
+	if _, err := p.boot(ctx, op, name, created, prepareToken); err != nil {
 		return "", p.abandon(ctx, name, err)
 	}
 	var taken struct {
@@ -443,7 +446,7 @@ func (p *Provider) Launch(ctx context.Context, opts provider.LaunchOptions) (*pr
 	if err != nil {
 		return nil, p.abandon(ctx, id, err)
 	}
-	sandbox, err := p.boot(ctx, "launch", id, created, false)
+	sandbox, err := p.boot(ctx, "launch", id, created, "")
 	if err != nil {
 		return nil, p.abandon(ctx, id, err)
 	}
@@ -476,10 +479,11 @@ func (p *Provider) create(ctx context.Context, op string, req createRequest) (*s
 	}
 }
 
-// boot starts the guest agent and waits until it reports ready, or with prepared starts it with --prepared after the
-// agent binary, the first word of Config.Agent, and waits until it reports prepared.
-func (p *Provider) boot(ctx context.Context, op, id string, got *sandboxResponse, prepared bool) (*provider.Sandbox, error) {
+// boot starts the guest agent and waits until it reports ready, or with a prepareToken starts it with --prepared after
+// the agent binary, the first word of Config.Agent, and waits, sending that token, until it reports prepared.
+func (p *Provider) boot(ctx context.Context, op, id string, got *sandboxResponse, prepareToken string) (*provider.Sandbox, error) {
 	command, limit, want, check := p.cfg.Agent, p.ready, "ready", (*agent.Client).Ready
+	prepared := prepareToken != ""
 	if prepared {
 		command = slices.Concat(command[:1], []string{"--prepared"}, command[1:])
 		limit, want, check = p.prepareTimeout, "prepared", (*agent.Client).Prepared
@@ -491,6 +495,9 @@ func (p *Provider) boot(ctx context.Context, op, id string, got *sandboxResponse
 	base, header, err := p.route(op, id, got)
 	if err != nil {
 		return nil, err
+	}
+	if prepared {
+		header.Set(agent.TokenHeader, prepareToken)
 	}
 	guest := agent.NewClient(base, header)
 	waiting, cancel := context.WithTimeout(ctx, limit)
@@ -662,7 +669,7 @@ func (p *Provider) Resume(ctx context.Context, id string) error {
 	if !resumed.Resumed {
 		return nil
 	}
-	_, err = p.boot(ctx, "resume", id, &resumed, false)
+	_, err = p.boot(ctx, "resume", id, &resumed, "")
 	return err
 }
 

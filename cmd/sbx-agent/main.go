@@ -40,6 +40,9 @@ func main() {
 	}
 }
 
+// tokenEnv holds the token a prepared agent checks; the agent unsets it so no service, seed or exec inherits it.
+const tokenEnv = "SBX_AGENT_TOKEN"
+
 // hooks are the provider guest hooks --hooks can mount, by provider name.
 var hooks = map[string]func(*agent.Agent) http.Handler{
 	"lambda-microvm": guest.Handler,
@@ -53,7 +56,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	state := flags.String("state", "/var/lib/sbx", "the directory where the agent records that the seed ran")
 	images := flags.String("images", build.ImagesPath, "the directory of image archives loaded into Docker before the seed")
 	hooksName := flags.String("hooks", "", "the provider whose guest hooks to serve (lambda-microvm); without --launch the agent then starts prepared")
-	prepared := flags.Bool("prepared", false, "start prepared with no launch config, reading no launch file, so a provider can snapshot the seeded guest")
+	prepared := flags.Bool("prepared", false, "start prepared with no launch config, reading no launch file, guarded by the token in SBX_AGENT_TOKEN, so a provider can snapshot the seeded guest")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -74,6 +77,13 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	token := os.Getenv(tokenEnv)
+	if err := os.Unsetenv(tokenEnv); err != nil {
+		return err
+	}
+	if *prepared && token == "" {
+		return fmt.Errorf("--prepared needs the agent token in %s, since no launch config guards the API", tokenEnv)
+	}
 	var launch *agent.Launch
 	if !*prepared && (mount == nil || launchGiven) {
 		if launch, err = readLaunch(*launchFile); err != nil {
@@ -93,6 +103,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	return agent.Serve(ctx, l, agent.Config{
 		Spec:   s,
 		Launch: launch,
+		Token:  token,
 		Dir:    dir,
 		State:  *state,
 		Images: *images,
