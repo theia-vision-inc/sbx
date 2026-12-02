@@ -140,6 +140,10 @@ func newCommand(ctx context.Context, s *session, args []string) error {
 	if err := c.need("domain", c.Domain, "names the public domain sandboxes are named under"); err != nil {
 		return err
 	}
+	env, err := c.launchEnv(name, sp.Secrets)
+	if err != nil {
+		return err
+	}
 	if *pinName == "" {
 		*pinName = sp.Name
 	}
@@ -166,10 +170,6 @@ func newCommand(ctx context.Context, s *session, args []string) error {
 		return fmt.Errorf("pin %s's image %s was never built for %s, the architecture %s runs; run sbx publish --provider %s", *pinName, key, arch, name, name)
 	}
 	if err := p.Publish(ctx, key, arch); err != nil {
-		return err
-	}
-	env, err := c.launchEnv(name, sp.Secrets)
-	if err != nil {
 		return err
 	}
 	s.log.Info("Launching a sandbox", "provider", name, "image", key, "arch", arch)

@@ -1147,14 +1147,16 @@ func TestProviderEnvReachesTheLaunch(t *testing.T) {
 
 func TestProviderEnvIsPerProvider(t *testing.T) {
 	w := newWorld(t, "archs = [\"arm64\"]\nenv = { A = \"1\" }\n")
-	writeFile(t, w.config, mustRead(t, w.config)+fmt.Sprintf("\n[providers.fake-other]\nstate = %q\narchs = [\"arm64\"]\nenv = { B = \"2\" }\n", w.state))
+	writeFile(t, w.config, mustRead(t, w.config)+fmt.Sprintf("\n[providers.fake-other]\nstate = %q\narchs = [\"arm64\"]\n\n[providers.fake-other.env]\nB = \"2\"\n", w.state))
 	w.ok("build")
 	w.ok("publish")
 	w.ok("new")
-	w.ok("new", "--provider", "fake-other")
+	other := decode[sandboxOut](t, w.ok("new", "--provider", "fake-other"))
+	w.ok("recreate", "--provider", "fake-other", other.ID)
 	got := launchedEnv(t, w)
-	if len(got) != 2 || !maps.Equal(got[0], map[string]string{"A": "1"}) || !maps.Equal(got[1], map[string]string{"B": "2"}) {
-		t.Errorf("launched with env %v; want A on fake and B on fake-other", got)
+	a, b := map[string]string{"A": "1"}, map[string]string{"B": "2"}
+	if len(got) != 3 || !maps.Equal(got[0], a) || !maps.Equal(got[1], b) || !maps.Equal(got[2], b) {
+		t.Errorf("launched with env %v; want A on fake, and B on fake-other's launch and recreate", got)
 	}
 }
 
@@ -1169,27 +1171,52 @@ func TestProviderEnvIsEmptyWithoutIt(t *testing.T) {
 }
 
 func TestProviderEnvRefusesABadName(t *testing.T) {
-	for _, table := range []string{"env = { \"1X\" = \"v\" }", "env = { \"A-B\" = \"v\" }", "env = { OK = 5 }"} {
+	for _, table := range []string{"env = { \"1X\" = \"v\" }", "env = { \"A-B\" = \"v\" }", "env = { OK = 5 }", "env = 5"} {
 		w := newWorld(t, "archs = [\"arm64\"]\n"+table+"\n")
-		w.ok("build")
-		w.ok("publish")
-		if stderr := w.fails("new"); !strings.Contains(stderr, "providers.fake.env.") {
-			t.Errorf("%s = %q; want providers.fake.env.<key> named", table, stderr)
-		}
-		if got := launchedEnv(t, w); len(got) != 0 {
-			t.Errorf("%s launched with %v", table, got)
+		if stderr := w.fails("ls"); !strings.Contains(stderr, "providers.fake.env") {
+			t.Errorf("%s = %q; want providers.fake.env named", table, stderr)
 		}
 	}
+}
+
+func publishedCount(t *testing.T, w *world) int {
+	t.Helper()
+	var state struct{ Published []string }
+	if err := json.Unmarshal([]byte(mustRead(t, w.state)), &state); err != nil {
+		t.Fatal(err)
+	}
+	return len(state.Published)
 }
 
 func TestProviderEnvRefusesASecretName(t *testing.T) {
 	w := newWorld(t, "archs = [\"arm64\"]\nenv = { API_KEY = \"shadow\" }\n")
 	w.ok("build")
 	w.ok("publish")
+	published := publishedCount(t, w)
 	if stderr := w.fails("new"); !strings.Contains(stderr, "providers.fake.env.API_KEY") || !strings.Contains(stderr, "secret") {
 		t.Errorf("env shadowing a secret = %q", stderr)
 	}
 	if got := launchedEnv(t, w); len(got) != 0 {
 		t.Errorf("launched with %v", got)
+	}
+	if got := publishedCount(t, w); got != published {
+		t.Errorf("new published %d times before refusing its env; want none", got-published)
+	}
+}
+
+func TestProviderEnvRefusedOnRecreateKeepsTheOriginal(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\n")
+	w.ok("build")
+	w.ok("publish")
+	created := decode[sandboxOut](t, w.ok("new"))
+	writeFile(t, w.config, mustRead(t, w.config)+"env = { API_KEY = \"shadow\" }\n")
+	if stderr := w.fails("recreate", created.ID); !strings.Contains(stderr, "providers.fake.env.API_KEY") {
+		t.Errorf("recreate with env shadowing a secret = %q; want providers.fake.env.API_KEY named", stderr)
+	}
+	if got := launchedEnv(t, w); len(got) != 1 {
+		t.Errorf("launched %d times; want only the original", len(got))
+	}
+	if listed := decode[[]sandboxOut](t, w.ok("ls")); len(listed) != 1 || listed[0].ID != created.ID || listed[0].State != "running" {
+		t.Errorf("ls after a refused recreate = %+v; want %s still running", listed, created.ID)
 	}
 }

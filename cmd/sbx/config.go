@@ -121,6 +121,9 @@ func decodeStrict(raw []byte, target any, prefix string, lines bool) ([]problem,
 
 // decodeProvider decodes the provider's table strictly into target, then fills its domain and repo from the shared settings.
 func (c *config) decodeProvider(name string, target any) error {
+	if _, err := c.launchEnv(name, nil); err != nil {
+		return err
+	}
 	table := maps.Clone(c.Providers[name])
 	delete(table, "env")
 	prefix := "providers." + name + "."
