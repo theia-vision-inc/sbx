@@ -39,7 +39,7 @@ func (a *Agent) deploy(w http.ResponseWriter, r *http.Request) {
 	s := &stream{w: w}
 	progress := func(message string) { s.send(deployLine{Progress: message}) }
 	a.cfg.Log.Info("Deploy started", "revision", revision)
-	err := a.apply(r.Context(), r.Body, progress)
+	err := a.apply(r.Context(), revision, r.Body, progress)
 	<-a.deploying
 	if err != nil {
 		a.cfg.Log.Warn("Deploy failed", "revision", revision, "error", err)
@@ -50,7 +50,7 @@ func (a *Agent) deploy(w http.ResponseWriter, r *http.Request) {
 	s.send(deployLine{Revision: revision})
 }
 
-func (a *Agent) apply(ctx context.Context, body io.Reader, progress func(string)) error {
+func (a *Agent) apply(ctx context.Context, revision string, body io.Reader, progress func(string)) error {
 	gen := a.unready()
 	// Go's HTTP/1 server closes the request body once the response starts, so it is unpacked before any progress.
 	if err := a.unpack(body); err != nil {
@@ -59,7 +59,7 @@ func (a *Agent) apply(ctx context.Context, body io.Reader, progress func(string)
 	progress("Unpacked the project files")
 	if len(a.cfg.Spec.Deploy) > 0 {
 		progress("Running the deploy command")
-		cmd := command(ctx, a.cfg.Dir, a.cfg.Spec.Deploy, a.commandEnv(nil))
+		cmd := command(ctx, a.cfg.Dir, a.cfg.Spec.Deploy, append(a.commandEnv(nil), "SBX_REVISION="+revision))
 		output := &lineWriter{emit: progress}
 		cmd.Stdout, cmd.Stderr = output, output
 		if err := cmd.Start(); err != nil {

@@ -18,7 +18,7 @@ The project spec: one `sbx.toml` that says what goes into a sandbox image and ho
 | `services.<name>` | at least one | Either `image` (a container, pinned by digest, with optional `volumes`) or `command` (a process built into the image), never both. `env` sets variables for either. |
 | `seed` | no | A command run once while preparing the image, after the services start. |
 | `ready` | yes | The readiness check: the sandbox is ready once it exits 0. It must also pass without the secrets, because a provider that prepares runs it before any arrive ([ADR 0012](../docs/decisions/0012-guest-lifecycle.md)). |
-| `deploy` | no | The hook that puts new project files live in a running sandbox. |
+| `deploy` | no | The hook that puts new project files live in a running sandbox; it gets the deploy's revision as `SBX_REVISION`. |
 | `ports.<name>` | no | A DNS-label name, a `guest` port and a `protocol`: `https` (served on 443 at `<name>-<id>.<domain>`) or `tls` (passed through untouched on its `public` port). |
 | `secrets` | no | Environment variable names whose values are injected at launch into every service, seed, ready and deploy command, and never baked into the image. |
 | `policy.idle`, `policy.suspended_ttl`, `policy.max_lifetime` | no | Go durations for idle suspend, how long a suspended sandbox lives, and total lifetime; unset leaves the provider's default. |

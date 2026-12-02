@@ -119,6 +119,30 @@ func TestDeploySwapsAppCodeAndRerunsReady(t *testing.T) {
 	waitReady(t, sb)
 }
 
+func TestDeployGivesTheDeployCommandItsRevision(t *testing.T) {
+	s := processSpec(map[string]spec.Service{
+		"web": {Command: []string{"sh", "-c", `echo "$(cat app.txt) revision=${SBX_REVISION-unset}"; exec sleep 60`}},
+	})
+	s.Deploy = []string{"sh", "-c", `echo "deploying $SBX_REVISION"`}
+	cfg := config(t, s)
+	if err := os.WriteFile(filepath.Join(cfg.Dir, "app.txt"), []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sb := boot(t, cfg)
+	waitReady(t, sb)
+	var progress bytes.Buffer
+	if err := sb.client.Deploy(context.Background(), "rev-7", bytes.NewReader(archive(t, file("app.txt", "v2"))), &progress); err != nil {
+		t.Fatalf("Deploy = %v; progress:\n%s", err, progress.String())
+	}
+	if !strings.Contains(progress.String(), "deploying rev-7\n") {
+		t.Errorf("progress = %q; want the deploy command to see SBX_REVISION=rev-7", progress.String())
+	}
+	eventually(t, "the restarted service", func() bool { return strings.Contains(logLines(t, sb, "web"), "v2 revision=") })
+	if logs := logLines(t, sb, "web"); !strings.Contains(logs, "v2 revision=unset\n") {
+		t.Errorf("web logs = %q; want a service started after the deploy without SBX_REVISION", logs)
+	}
+}
+
 func TestDeployReportsAFailingDeployCommand(t *testing.T) {
 	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
 	s.Deploy = []string{"sh", "-c", "echo nope; exit 4"}
