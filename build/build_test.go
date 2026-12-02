@@ -3,6 +3,7 @@ package build_test
 import (
 	"archive/tar"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -70,7 +71,7 @@ func demoProject(t *testing.T) string {
 func demoSpec() *spec.Spec {
 	return &spec.Spec{
 		Name:  "demo",
-		Image: spec.Image{Dockerfile: "Dockerfile", Pull: []string{postgres, lambda}},
+		Image: spec.Image{Dockerfile: "Dockerfile"},
 		Services: map[string]spec.Service{
 			"floci": {Image: floci},
 			"web":   {Command: []string{"./web"}},
@@ -284,21 +285,25 @@ func platforms(calls [][]string) []string {
 // TESTS FOR Builder.Build (the image key)
 //----//
 
+func pullingSpec(refs ...string) *spec.Spec {
+	s := demoSpec()
+	s.Image.Pull = refs
+	return s
+}
+
 func TestBuildKeyIsStable(t *testing.T) {
 	dir := demoProject(t)
-	first := keyOf(t, dir, demoSpec())
+	first := keyOf(t, dir, pullingSpec(postgres, lambda))
 	if len(first) != 64 {
 		t.Fatalf("key = %q, want 64 hex characters", first)
 	}
-	if again := keyOf(t, dir, demoSpec()); again != first {
+	if again := keyOf(t, dir, pullingSpec(postgres, lambda)); again != first {
 		t.Errorf("same inputs gave %s then %s", first, again)
 	}
-	reordered := demoSpec()
-	reordered.Image.Pull = []string{lambda, postgres}
-	if got := keyOf(t, dir, reordered); got != first {
+	if got := keyOf(t, dir, pullingSpec(lambda, postgres)); got != first {
 		t.Errorf("reordered pull list changed the key: %s, want %s", got, first)
 	}
-	if got := keyOf(t, demoProject(t), demoSpec()); got != first {
+	if got := keyOf(t, demoProject(t), pullingSpec(postgres, lambda)); got != first {
 		t.Errorf("the same project in another directory changed the key: %s, want %s", got, first)
 	}
 }
@@ -338,8 +343,8 @@ func TestBuildKeyChanges(t *testing.T) {
 	for name, change := range cases {
 		t.Run(name, func(t *testing.T) {
 			dir := demoProject(t)
-			before := keyOf(t, dir, demoSpec())
-			s := demoSpec()
+			before := keyOf(t, dir, pullingSpec(postgres, lambda))
+			s := pullingSpec(postgres, lambda)
 			change(t, dir, s)
 			if after := keyOf(t, dir, s); after == before {
 				t.Errorf("key did not change: %s", after)
@@ -692,6 +697,166 @@ func TestBuildAgentOrSpecChangeRecomposesWithoutRebuilding(t *testing.T) {
 				t.Errorf("%s in the new image = %q; want %q", change.path, got, change.body)
 			}
 		})
+	}
+}
+
+// pushPullable pushes an index of a linux/arm64 and a linux/amd64 image to repo in the registry of b and returns its pinned ref.
+func pushPullable(t *testing.T, b build.Builder, repo string) string {
+	t.Helper()
+	var index v1.ImageIndex = empty.Index
+	for _, arch := range []string{"arm64", "amd64"} {
+		img, err := random.Image(64, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		config, err := img.ConfigFile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		config.OS, config.Architecture = "linux", arch
+		if img, err = mutate.ConfigFile(img, config); err != nil {
+			t.Fatal(err)
+		}
+		index = mutate.AppendManifests(index, mutate.IndexAddendum{Add: img, Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "linux", Architecture: arch}}})
+	}
+	tag, err := name.ParseReference(strings.Split(b.Repo, "/")[0] + "/" + repo + ":latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.WriteIndex(tag, index); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := index.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tag.Context().Digest(digest.String()).String()
+}
+
+// tarEntries reads a tar held in a string, keyed by entry name.
+func tarEntries(t *testing.T, body string) map[string]string {
+	t.Helper()
+	entries := map[string]string{}
+	tr := tar.NewReader(strings.NewReader(body))
+	for {
+		header, err := tr.Next()
+		if err == io.EOF {
+			return entries
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		content, err := io.ReadAll(tr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries[header.Name] = string(content)
+	}
+}
+
+func blob(entries map[string]string, digest v1.Hash) (string, bool) {
+	body, ok := entries["blobs/"+digest.Algorithm+"/"+digest.Hex]
+	return body, ok
+}
+
+func TestComposeAddsPulledImages(t *testing.T) {
+	b, cli := builder(t)
+	pgRef, lambdaRef := pushPullable(t, b, "library/postgres"), pushPullable(t, b, "lambda/python")
+	pull := []string{pgRef, lambdaRef}
+	key, _, err := b.Build(context.Background(), specFile(demoProject(t)), pullingSpec(pull...), []string{"arm64", "amd64"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, arch := range []string{"arm64", "amd64"} {
+		t.Run(arch, func(t *testing.T) {
+			userLayers, err := image(t, pushedTag(cli.calls[i])).Layers()
+			if err != nil {
+				t.Fatal(err)
+			}
+			layers, err := image(t, b.Repo+":"+string(key)+"-"+arch).Layers()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stored := map[string]string{}
+			for _, layer := range layers[len(userLayers):] {
+				for path, file := range layerFiles(t, layer) {
+					if strings.HasPrefix(path, "sbx/images/") {
+						stored[path] = file.Body
+					}
+				}
+			}
+			if len(stored) != len(pull) {
+				t.Fatalf("sbx/images/ holds %d files; want one per pulled ref, %d", len(stored), len(pull))
+			}
+			names := map[string]bool{}
+			for path, archive := range stored {
+				entries := tarEntries(t, archive)
+				var index v1.IndexManifest
+				if err := json.Unmarshal([]byte(entries["index.json"]), &index); err != nil || len(index.Manifests) != 1 {
+					t.Fatalf("%s index.json = %q, %v; want one root descriptor", path, entries["index.json"], err)
+				}
+				root := index.Manifests[0]
+				ref := root.Annotations["io.containerd.image.name"]
+				names[ref] = true
+				if !strings.HasSuffix(ref, "@"+root.Digest.String()) {
+					t.Errorf("%s names %q with root %s; want the pinned ref and its digest", path, ref, root.Digest)
+				}
+				raw, ok := blob(entries, root.Digest)
+				if !ok {
+					t.Fatalf("%s lacks its root index blob", path)
+				}
+				children, err := v1.ParseIndexManifest(strings.NewReader(raw))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var present []string
+				for _, child := range children.Manifests {
+					manifest, ok := blob(entries, child.Digest)
+					if !ok {
+						continue
+					}
+					present = append(present, child.Platform.String())
+					m, err := v1.ParseManifest(strings.NewReader(manifest))
+					if err != nil {
+						t.Fatal(err)
+					}
+					config, ok := blob(entries, m.Config.Digest)
+					if !ok {
+						t.Fatalf("%s lacks the config of its %s manifest", path, child.Platform)
+					}
+					if c, err := v1.ParseConfigFile(strings.NewReader(config)); err != nil || c.Architecture != arch {
+						t.Errorf("%s stored config for %v, %v; want %s", path, c, err, arch)
+					}
+					for _, layer := range m.Layers {
+						if _, ok := blob(entries, layer.Digest); !ok {
+							t.Errorf("%s lacks layer %s", path, layer.Digest)
+						}
+					}
+				}
+				if want := []string{"linux/" + arch}; !slices.Equal(present, want) {
+					t.Errorf("%s stores the manifests for %v; want only %v", path, present, want)
+				}
+			}
+			if !names[pgRef] || !names[lambdaRef] {
+				t.Errorf("stored image names %v; want %s and %s", names, pgRef, lambdaRef)
+			}
+		})
+	}
+
+	plain, _, err := b.Build(context.Background(), specFile(demoProject(t)), demoSpec(), []string{"arm64"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	layers, err := image(t, b.Repo+":"+string(plain)+"-arm64").Layers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, layer := range layers {
+		for path := range layerFiles(t, layer) {
+			if strings.HasPrefix(path, "sbx/images") {
+				t.Errorf("an image built with no pull holds %s", path)
+			}
+		}
 	}
 }
 

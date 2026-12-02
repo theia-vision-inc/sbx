@@ -18,6 +18,7 @@ import (
 	"syscall"
 
 	"github.com/theia-vision-inc/sbx/agent"
+	"github.com/theia-vision-inc/sbx/build"
 	"github.com/theia-vision-inc/sbx/provider/lambdamicrovm/guest"
 	"github.com/theia-vision-inc/sbx/spec"
 )
@@ -49,6 +50,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	launchFile := flags.String("launch", "/run/sbx/launch.json", "the launch config the provider wrote")
 	listen := flags.String("listen", fmt.Sprintf(":%d", agent.Port), "the address the agent API listens on")
 	state := flags.String("state", "/var/lib/sbx", "the directory where the agent records that the seed ran")
+	images := flags.String("images", build.ImagesPath, "the directory of image archives loaded into Docker before the seed")
 	hooksName := flags.String("hooks", "", "the provider whose guest hooks to serve (lambda-microvm); without --launch the agent then starts prepared")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -91,6 +93,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 		Launch: launch,
 		Dir:    dir,
 		State:  *state,
+		Images: *images,
 		Log:    log,
 		Hooks:  mount,
 	})

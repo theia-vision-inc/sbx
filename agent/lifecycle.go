@@ -47,9 +47,9 @@ func (a *Agent) Deliver(launch Launch) error {
 	return nil
 }
 
-// boot seeds the sandbox when it needs it, then runs the first ready check unless the seed failed.
-func (a *Agent) boot() {
-	seeded := a.seed()
+// boot waits for the pulled images to load, seeds the sandbox when it needs it, then runs the first ready check unless either failed.
+func (a *Agent) boot(loaded <-chan bool) {
+	seeded := <-loaded && a.seed()
 	close(a.booted)
 	if seeded {
 		a.checkReady(0)

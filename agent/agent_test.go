@@ -61,6 +61,8 @@ run)
 		while [ "$(ls "$FAKE_DOCKER_RUN_BARRIER" | wc -l)" -lt 2 ]; do sleep 0.05; done
 	fi
 	printf '%s\n' "${API_KEY:-none}" >> "$dir/started" ;;
+load)
+	[ -z "$FAKE_DOCKER_FAIL_LOAD" ] || { echo "Error: open $3: no such file" >&2; exit 1; } ;;
 logs)
 	[ -z "$FAKE_DOCKER_FAIL_LOGS" ] || { echo "Error: No such container: sbx-db" >&2; exit 1; }
 	echo "db up"

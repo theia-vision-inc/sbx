@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -56,6 +57,26 @@ func (a *Agent) startDocker(ctx context.Context) {
 		}
 	}
 	a.cfg.Log.Info("Docker daemon answers")
+}
+
+// loadImages runs docker load for every file in the images directory, in name order, and reports whether all loaded.
+func (a *Agent) loadImages(ctx context.Context) bool {
+	started := time.Now()
+	entries, err := os.ReadDir(a.cfg.Images)
+	if err != nil {
+		a.cfg.Log.Error("Image load failed", "error", err)
+		return false
+	}
+	for _, entry := range entries {
+		if err := docker(ctx, []string{"load", "-i", filepath.Join(a.cfg.Images, entry.Name())}, nil, io.Discard, io.Discard); err != nil {
+			if ctx.Err() == nil {
+				a.cfg.Log.Error("Image load failed", "error", err)
+			}
+			return false
+		}
+	}
+	a.cfg.Log.Info("Images loaded", "count", len(entries), "elapsed", time.Since(started))
+	return true
 }
 
 func docker(ctx context.Context, args, env []string, stdout, stderr io.Writer) error {

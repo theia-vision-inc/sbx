@@ -316,6 +316,73 @@ func TestFailedSeedLeavesTheSandboxNeitherPreparedNorReady(t *testing.T) {
 	}
 }
 
+// pullingConfig is a process-only spec with image.pull, an images directory of two archives and a seed that logs to the fake docker's calls.
+func pullingConfig(t *testing.T) agent.Config {
+	t.Helper()
+	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
+	s.Image.Pull = []string{"docker.io/library/postgres@sha256:" + strings.Repeat("a", 64), "public.ecr.aws/lambda/python@sha256:" + strings.Repeat("b", 64)}
+	s.Seed = []string{"sh", "-c", `echo seed >> "$(dirname "$(command -v docker)")/calls"`}
+	cfg := config(t, s)
+	cfg.State = t.TempDir()
+	cfg.Images = t.TempDir()
+	for _, file := range []string{"0.tar", "1.tar"} {
+		if err := os.WriteFile(filepath.Join(cfg.Images, file), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return cfg
+}
+
+func TestPulledImagesLoadBeforeSeed(t *testing.T) {
+	cfg := pullingConfig(t)
+	sb := boot(t, cfg)
+	waitReady(t, sb)
+	want := []string{
+		"docker version",
+		"docker load -i " + filepath.Join(cfg.Images, "0.tar"),
+		"docker load -i " + filepath.Join(cfg.Images, "1.tar"),
+		"seed",
+	}
+	if calls := sb.docker.read(t, "calls"); !slices.Equal(calls, want) {
+		t.Errorf("calls = %q\nwant    %q", calls, want)
+	}
+}
+
+func TestDockerStartsForPulledImages(t *testing.T) {
+	bin := t.TempDir()
+	daemon := filepath.Join(bin, "daemon-up")
+	if err := os.WriteFile(filepath.Join(bin, "dockerd"), []byte("#!/bin/sh\ntouch "+daemon+"\nexec sleep 60\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_DOCKER_DAEMON", daemon)
+	sb := boot(t, pullingConfig(t))
+	waitReady(t, sb)
+	if _, err := os.Stat(daemon); err != nil {
+		t.Errorf("dockerd never ran: %v", err)
+	}
+	if !strings.Contains(sb.log.String(), "starting dockerd") {
+		t.Errorf("agent log = %q; want dockerd started for the pulled images", sb.log.String())
+	}
+}
+
+func TestFailedLoadFailsBoot(t *testing.T) {
+	t.Setenv("FAKE_DOCKER_FAIL_LOAD", "1")
+	sb := boot(t, pullingConfig(t))
+	eventually(t, "the failed load logged", func() bool { return strings.Contains(sb.log.String(), "Image load failed") })
+	time.Sleep(700 * time.Millisecond)
+	if calls := sb.docker.read(t, "calls"); slices.Contains(calls, "seed") {
+		t.Errorf("calls = %q; want no seed after a failed load", calls)
+	}
+	ready, err := sb.client.Ready(context.Background())
+	if err != nil || ready {
+		t.Errorf("Ready after a failed load = %v, %v; want false", ready, err)
+	}
+	if !strings.Contains(sb.log.String(), "no such file") {
+		t.Errorf("agent log = %q; want docker's reason", sb.log.String())
+	}
+}
+
 func TestServeRefusesASeedWithoutAStateDirectory(t *testing.T) {
 	s := processSpec(map[string]spec.Service{"web": {Command: []string{"true"}}})
 	s.Seed = []string{"true"}

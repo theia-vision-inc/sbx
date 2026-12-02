@@ -57,6 +57,7 @@ type Config struct {
 	Launch *Launch
 	Dir    string
 	State  string
+	Images string
 	Log    *slog.Logger
 	Hooks  func(*Agent) http.Handler
 }
@@ -114,15 +115,23 @@ func Serve(ctx context.Context, l net.Listener, cfg Config) error {
 		a.processes[name] = p
 		a.run(func() { p.supervise(ctx) })
 	}
-	if len(a.containers) > 0 {
+	pulled := len(cfg.Spec.Image.Pull) > 0
+	loaded := make(chan bool, 1)
+	if !pulled {
+		loaded <- true
+	}
+	if len(a.containers) > 0 || pulled {
 		a.run(func() {
 			a.startDocker(ctx)
+			if pulled {
+				loaded <- a.loadImages(ctx)
+			}
 			for _, c := range a.containers {
 				a.run(func() { a.superviseContainer(ctx, c) })
 			}
 		})
 	}
-	a.run(a.boot)
+	a.run(func() { a.boot(loaded) })
 
 	server := &http.Server{
 		Handler:           a.handler(),

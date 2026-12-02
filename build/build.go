@@ -87,7 +87,7 @@ func (b Builder) Build(ctx context.Context, file string, s *spec.Spec, archs []s
 		if err := b.buildBase(ctx, dir, s, arch, baseTag); err != nil {
 			return "", nil, err
 		}
-		if err := compose(ctx, baseTag, tag, arch, agents[arch], specFile); err != nil {
+		if err := compose(ctx, baseTag, tag, arch, agents[arch], specFile, s.Image.Pull); err != nil {
 			return "", nil, err
 		}
 		built = append(built, arch)
