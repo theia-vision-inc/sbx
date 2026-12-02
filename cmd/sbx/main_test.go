@@ -727,6 +727,28 @@ func TestIngressPassesTLSPortsThroughUntouched(t *testing.T) {
 	stopsWhenIdle(t, done)
 }
 
+func TestIngressRoutesTLSPortsSharingAPublicPort(t *testing.T) {
+	answering := func(body string) *httptest.Server {
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, body) }))
+		t.Cleanup(server.Close)
+		return server
+	}
+	core, config := answering("guest 4443"), answering("guest 4444")
+	front := freeAddress(t)
+	_, port, _ := net.SplitHostPort(front)
+	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\n[providers.fake.routes]\n4443 = %q\n4444 = %q\n", "tcp://"+core.Listener.Addr().String(), "tcp://"+config.Listener.Addr().String()))
+	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
+	shared := fmt.Sprintf("[ports.core]\nprotocol = \"tls\"\nguest = 4443\npublic = %[1]s\n\n[ports.config]\nprotocol = \"tls\"\nguest = 4444\npublic = %[1]s\n", port)
+	writeFile(t, w.specArg, strings.Replace(sbxToml, mqttPort, shared, 1))
+	_, done := startIngress(t, w)
+	for url, want := range map[string]string{"https://core-abc.sbx.test/": "guest 4443", "https://config-abc.sbx.test/": "guest 4444"} {
+		if body := getThrough(t, front, url); body != want {
+			t.Errorf("%s answered %q; want %q", url, body, want)
+		}
+	}
+	stopsWhenIdle(t, done)
+}
+
 func TestIngressFailsAndFreesTheFrontWhenAPassthroughPortIsTaken(t *testing.T) {
 	w := newWorld(t, "archs = [\"arm64\"]\n")
 	taken, err := net.Listen("tcp", "127.0.0.1:0")

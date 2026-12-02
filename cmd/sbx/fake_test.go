@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
@@ -28,18 +29,19 @@ func init() {
 	providers["fake-other"] = entry(newFake)
 }
 
-// fakeConfig is the [providers.fake] table: capabilities, where its state lives, the route every guest port gets and the guest agent every sandbox shares.
+// fakeConfig is the [providers.fake] table: capabilities, where its state lives, the route every guest port gets (or its own in routes, keyed by guest port) and the guest agent every sandbox shares.
 type fakeConfig struct {
-	State          string   `toml:"state"`
-	Archs          []string `toml:"archs"`
-	MaxLifetime    string   `toml:"max_lifetime"`
-	RawTCP         bool     `toml:"raw_tcp"`
-	Route          string   `toml:"route"`
-	Agent          string   `toml:"agent"`
-	AgentToken     string   `toml:"agent_token"`
-	TerminateError string   `toml:"terminate_error"`
-	Domain         string   `toml:"domain"`
-	Repo           string   `toml:"repo"`
+	State          string            `toml:"state"`
+	Archs          []string          `toml:"archs"`
+	MaxLifetime    string            `toml:"max_lifetime"`
+	RawTCP         bool              `toml:"raw_tcp"`
+	Route          string            `toml:"route"`
+	Routes         map[string]string `toml:"routes"`
+	Agent          string            `toml:"agent"`
+	AgentToken     string            `toml:"agent_token"`
+	TerminateError string            `toml:"terminate_error"`
+	Domain         string            `toml:"domain"`
+	Repo           string            `toml:"repo"`
 }
 
 // fake keeps its sandboxes in a JSON file, so state survives from one run of the CLI to the next, runs exec on the host and deploys to a real agent.
@@ -221,9 +223,12 @@ func (f *fake) Deploy(ctx context.Context, id, revision string, tarGz io.Reader,
 	return agent.NewClient(f.cfg.Agent, http.Header{agent.TokenHeader: {f.cfg.AgentToken}}).Deploy(ctx, revision, tarGz, progress)
 }
 
-func (f *fake) Route(_ context.Context, id string, _ int) (provider.Route, error) {
+func (f *fake) Route(_ context.Context, id string, guest int) (provider.Route, error) {
 	if _, _, err := f.find(id); err != nil {
 		return provider.Route{}, err
+	}
+	if endpoint, ok := f.cfg.Routes[strconv.Itoa(guest)]; ok {
+		return provider.Route{Endpoint: endpoint}, nil
 	}
 	return provider.Route{Endpoint: f.cfg.Route}, nil
 }
