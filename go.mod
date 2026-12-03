@@ -1,6 +1,6 @@
 module github.com/theia-vision-inc/sbx
 
-go 1.25.0
+go 1.26.0
 
 require (
 	github.com/aws/aws-sdk-go-v2 v1.49.0
@@ -16,7 +16,7 @@ require (
 	github.com/moby/patternmatcher v0.6.1
 	github.com/modal-labs/modal-client/go v0.12.0
 	github.com/pelletier/go-toml/v2 v2.4.3
-	golang.org/x/sys v0.47.0
+	golang.org/x/sys v0.50.0
 	google.golang.org/grpc v1.83.2
 )
 
