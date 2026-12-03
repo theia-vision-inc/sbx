@@ -12,6 +12,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"reflect"
 	"slices"
 	"strconv"
@@ -1081,5 +1083,30 @@ func TestNewReadsCredentialsFromTheEnvironment(t *testing.T) {
 			t.Errorf("New without %s = %v, want an error naming it", unset, err)
 		}
 		t.Setenv(unset, "set")
+	}
+}
+
+func TestStartScriptScopesTheUmaskToTheLaunchFile(t *testing.T) {
+	dir := t.TempDir()
+	script := strings.ReplaceAll(startScript, "/run/sbx", dir+"/sbx")
+	want, err := exec.Command("sh", "-c", "umask").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sh", "-c", script, "sh", "sh", "-c", "umask")
+	cmd.Env = append(os.Environ(), "SBX_LAUNCH={}")
+	got, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("start script: %v", err)
+	}
+	if string(got) != string(want) {
+		t.Errorf("agent umask = %s; want the inherited %s, since a 077 umask makes every deployed directory unreadable to the service user", got, want)
+	}
+	info, err := os.Stat(dir + "/sbx/launch.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		t.Errorf("launch.json mode = %v; want no group or world access", info.Mode().Perm())
 	}
 }

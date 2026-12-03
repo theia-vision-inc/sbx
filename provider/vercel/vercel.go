@@ -44,7 +44,7 @@ const (
 	tagRepository = "sbx-repository"
 	tagKey        = "sbx-key"
 	tagToken      = "sbx-agent-token"
-	startScript   = `umask 077 && mkdir -p /run/sbx && printf '%s' "$SBX_LAUNCH" > /run/sbx/launch.json && unset SBX_LAUNCH && exec "$@"`
+	startScript   = `mkdir -p /run/sbx && (umask 077 && printf '%s' "$SBX_LAUNCH" > /run/sbx/launch.json) && unset SBX_LAUNCH && exec "$@"`
 )
 
 // Config is the CLI config's [providers.vercel] table; Repo is needed only to publish, Agent defaults to
