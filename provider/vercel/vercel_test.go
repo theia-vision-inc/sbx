@@ -1,0 +1,1112 @@
+package vercel
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/crane"
+	"github.com/google/go-containerregistry/pkg/registry"
+	"github.com/google/go-containerregistry/pkg/v1/random"
+	"github.com/theia-vision-inc/sbx/build"
+	"github.com/theia-vision-inc/sbx/provider"
+	"github.com/theia-vision-inc/sbx/spec"
+)
+
+const (
+	key      build.ImageKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	otherKey build.ImageKey = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	apiToken                = "vercel-token"
+	team                    = "team_theia"
+	project                 = "prj_sandbox"
+	prepared                = "sbx-prepared-0123456789abcdef"
+)
+
+var expires = time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+
+// fakeSandbox is one named sandbox the fake Vercel API keeps.
+type fakeSandbox struct {
+	Name    string
+	Status  string
+	Session string
+	Tags    map[string]string
+	Env     map[string]string
+	Reason  string
+}
+
+// fakeSnapshot is one filesystem snapshot the fake Vercel API keeps, newest last.
+type fakeSnapshot struct {
+	ID      string
+	Sandbox string
+	Status  string
+}
+
+// fakeVercel speaks the Sandbox REST shapes @vercel/sandbox calls, keeping sandboxes in memory and recording calls.
+type fakeVercel struct {
+	mu             sync.Mutex
+	agent          *fakeAgent
+	agentURL       string
+	sandboxes      map[string]*fakeSandbox
+	order          []string
+	sessions       int
+	calls          []string
+	creates        []map[string]any
+	commands       []map[string]any
+	deleted        []string
+	createErrs     []int
+	dropCreate     bool
+	failOnCmd      string
+	stallPrepared  bool
+	rejectSnapshot bool
+	snapshots      []fakeSnapshot
+	snapshotsTaken []map[string]any
+}
+
+func (f *fakeVercel) answer(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+func vercelError(code, message string) map[string]any {
+	return map[string]any{"error": map[string]string{"code": code, "message": message}}
+}
+
+func (f *fakeVercel) newSession(s *fakeSandbox) {
+	f.sessions++
+	s.Session = fmt.Sprintf("sbx_session%02d", f.sessions)
+	s.Status = "running"
+	s.Reason = ""
+}
+
+func (f *fakeVercel) view(s *fakeSandbox) map[string]any {
+	sandbox := map[string]any{"name": s.Name, "status": s.Status, "currentSessionId": s.Session, "persistent": true, "tags": s.Tags, "createdAt": 1, "updatedAt": 1}
+	session := map[string]any{"id": s.Session, "status": s.Status}
+	routes := []map[string]any{}
+	if s.Status == "running" {
+		sandbox["expiresAt"] = expires.UnixMilli()
+		routes = append(routes, map[string]any{"port": 19080, "subdomain": "sb-" + s.Name, "url": f.agentURL})
+	}
+	if s.Reason != "" {
+		session["stopReason"] = s.Reason
+	}
+	return map[string]any{"sandbox": sandbox, "session": session, "routes": routes}
+}
+
+func (f *fakeVercel) bySession(id string) *fakeSandbox {
+	for _, s := range f.sandboxes {
+		if s.Session == id {
+			return s
+		}
+	}
+	return nil
+}
+
+func (f *fakeVercel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	stall := f.stallPrepared && r.Method == http.MethodGet && r.URL.Path == "/v2/sandboxes/"+prepared
+	f.mu.Unlock()
+	if stall {
+		<-r.Context().Done()
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	path := r.URL.Path
+	f.calls = append(f.calls, r.Method+" "+path)
+	if r.Header.Get("Authorization") != "Bearer "+apiToken || r.URL.Query().Get("teamId") != team {
+		f.answer(w, http.StatusForbidden, vercelError("forbidden", "Not authorized."))
+		return
+	}
+	var body map[string]any
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
+	switch {
+	case r.Method == http.MethodPost && path == "/v3/sandboxes":
+		f.creates = append(f.creates, body)
+		if ms, set := body["snapshotExpiration"].(float64); set && ms != 0 && (ms < float64((24*time.Hour).Milliseconds()) || ms > float64((10*365*24*time.Hour).Milliseconds())) {
+			f.answer(w, http.StatusBadRequest, vercelError("bad_request", "snapshotExpiration must be 0 or between 1 day and 10 years."))
+			return
+		}
+		if len(f.createErrs) > 0 {
+			status := f.createErrs[0]
+			f.createErrs = f.createErrs[1:]
+			if status == http.StatusTooManyRequests {
+				f.answer(w, status, vercelError("concurrency_limit", "You have reached the concurrent sandboxes limit of 10 for your plan."))
+			} else {
+				f.answer(w, status, vercelError("image_not_ready", "The image is still being prepared."))
+			}
+			return
+		}
+		if _, taken := f.sandboxes[body["name"].(string)]; taken {
+			f.answer(w, http.StatusConflict, vercelError("sandbox_exists", "A sandbox with this name already exists."))
+			return
+		}
+		s := &fakeSandbox{Name: body["name"].(string), Tags: map[string]string{}, Env: map[string]string{}}
+		tags, _ := body["tags"].(map[string]any)
+		for k, v := range tags {
+			s.Tags[k] = v.(string)
+		}
+		env, _ := body["env"].(map[string]any)
+		for k, v := range env {
+			s.Env[k] = v.(string)
+		}
+		f.newSession(s)
+		f.sandboxes[s.Name] = s
+		f.order = append(f.order, s.Name)
+		if f.dropCreate {
+			panic(http.ErrAbortHandler)
+		}
+		f.answer(w, http.StatusOK, f.view(s))
+	case r.Method == http.MethodPost && strings.HasPrefix(path, "/v3/sandboxes/sessions/") && strings.HasSuffix(path, "/snapshot"):
+		s := f.bySession(strings.TrimSuffix(strings.TrimPrefix(path, "/v3/sandboxes/sessions/"), "/snapshot"))
+		if s == nil || s.Status != "running" {
+			f.answer(w, http.StatusGone, vercelError("sandbox_stopped", "The session is not running."))
+			return
+		}
+		if f.rejectSnapshot {
+			f.answer(w, http.StatusBadRequest, vercelError("snapshot_failed", "The snapshot could not be taken."))
+			return
+		}
+		f.snapshotsTaken = append(f.snapshotsTaken, body)
+		id := fmt.Sprintf("snap_%02d", len(f.snapshotsTaken))
+		f.snapshots = append(f.snapshots, fakeSnapshot{ID: id, Sandbox: s.Name, Status: "created"})
+		s.Status, s.Reason = "stopped", "snapshot"
+		f.answer(w, http.StatusOK, map[string]any{"snapshot": map[string]any{"id": id, "status": "created"}, "session": map[string]any{"id": s.Session, "status": "snapshotting"}})
+	case r.Method == http.MethodGet && path == "/v2/sandboxes/snapshots":
+		q := r.URL.Query()
+		if q.Get("project") != project || q.Get("name") == "" || q.Get("sortOrder") != "desc" {
+			f.answer(w, http.StatusBadRequest, vercelError("bad_request", "Unexpected snapshot listing "+r.URL.RawQuery))
+			return
+		}
+		listed := []any{}
+		for i := len(f.snapshots) - 1; i >= 0; i-- {
+			if snap := f.snapshots[i]; snap.Sandbox == q.Get("name") {
+				listed = append(listed, map[string]any{"id": snap.ID, "status": snap.Status, "sourceSessionId": "sbx_old"})
+			}
+		}
+		f.answer(w, http.StatusOK, map[string]any{"snapshots": listed, "pagination": map[string]any{"count": len(listed), "next": nil}})
+	case r.Method == http.MethodGet && path == "/v2/sandboxes":
+		if r.URL.Query().Get("project") != project || r.URL.Query().Get("tags") != "sbx-repository:theia" {
+			f.answer(w, http.StatusBadRequest, vercelError("bad_request", "Unexpected listing "+r.URL.RawQuery))
+			return
+		}
+		i, _ := strconv.Atoi(r.URL.Query().Get("cursor"))
+		page := map[string]any{"sandboxes": []any{}, "pagination": map[string]any{"count": 0, "next": nil}}
+		var listed []string
+		for _, name := range f.order {
+			if s, ok := f.sandboxes[name]; ok && s.Tags["sbx-repository"] == "theia" {
+				listed = append(listed, name)
+			}
+		}
+		if i < len(listed) {
+			page["sandboxes"] = []any{f.view(f.sandboxes[listed[i]])["sandbox"]}
+			page["pagination"] = map[string]any{"count": 1, "next": nil}
+			if i+1 < len(listed) {
+				page["pagination"] = map[string]any{"count": 1, "next": strconv.Itoa(i + 1)}
+			}
+		}
+		f.answer(w, http.StatusOK, page)
+	case strings.HasPrefix(path, "/v2/sandboxes/sessions/"):
+		rest := strings.TrimPrefix(path, "/v2/sandboxes/sessions/")
+		sid, action, _ := strings.Cut(rest, "/")
+		s := f.bySession(sid)
+		if s == nil || s.Status != "running" {
+			f.answer(w, http.StatusGone, vercelError("sandbox_stopped", "The session is not running."))
+			return
+		}
+		switch action {
+		case "stop":
+			s.Status = "stopped"
+			s.Reason = "requested"
+			f.answer(w, http.StatusOK, map[string]any{"session": map[string]any{"id": sid, "status": "stopped"}})
+		case "cmd":
+			f.commands = append(f.commands, body)
+			if f.failOnCmd != "" {
+				s.Status, s.Reason = "stopped", f.failOnCmd
+			} else {
+				f.agent.start(s.Env["SBX_LAUNCH"], s.Env["SBX_AGENT_TOKEN"])
+			}
+			f.answer(w, http.StatusOK, map[string]any{"command": map[string]any{"id": "cmd_1", "name": body["command"], "args": body["args"], "cwd": "/", "sessionId": sid, "exitCode": nil, "startedAt": 1}})
+		default:
+			f.answer(w, http.StatusNotFound, vercelError("not_found", "No such route."))
+		}
+	case strings.HasPrefix(path, "/v2/sandboxes/"):
+		name := strings.TrimPrefix(path, "/v2/sandboxes/")
+		s, ok := f.sandboxes[name]
+		if !ok || r.URL.Query().Get("projectId") != project {
+			f.answer(w, http.StatusNotFound, vercelError("not_found", "Sandbox not found."))
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			view := f.view(s)
+			view["resumed"] = false
+			if r.URL.Query().Get("resume") == "true" && s.Status == "stopped" {
+				f.newSession(s)
+				view = f.view(s)
+				view["resumed"] = true
+			}
+			f.answer(w, http.StatusOK, view)
+		case http.MethodDelete:
+			if r.URL.Query().Get("deleteOrphanSnapshots") != "true" {
+				f.answer(w, http.StatusBadRequest, vercelError("bad_request", "Expected deleteOrphanSnapshots."))
+				return
+			}
+			delete(f.sandboxes, name)
+			f.deleted = append(f.deleted, name)
+			f.answer(w, http.StatusOK, map[string]any{"sandbox": f.view(s)["sandbox"]})
+		}
+	default:
+		f.answer(w, http.StatusNotFound, vercelError("not_found", "No such route."))
+	}
+}
+
+func (f *fakeVercel) apiCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...)
+}
+
+// fakeAgent serves the guest agent API, prepared once started with SBX_AGENT_TOKEN set and ready only once a start delivered a launch config.
+type fakeAgent struct {
+	mu         sync.Mutex
+	never      bool
+	unprepared bool
+	prepares   int
+	prepToken  string
+	prepAuths  []string
+	launches   []provider.LaunchConfig
+	execs      []map[string]any
+	deploys    []string
+	paths      []string
+}
+
+func (a *fakeAgent) start(raw, token string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if token != "" {
+		a.prepares++
+		a.prepToken = token
+		return
+	}
+	var launch provider.LaunchConfig
+	if err := json.Unmarshal([]byte(raw), &launch); err == nil {
+		a.launches = append(a.launches, launch)
+	}
+}
+
+func (a *fakeAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.paths = append(a.paths, r.URL.Path)
+	if len(a.launches) == 0 && a.prepares > 0 && r.URL.Path == "/healthz" {
+		a.prepAuths = append(a.prepAuths, r.Header.Get("X-Sbx-Agent-Token"))
+		if a.prepToken == "" || r.Header.Get("X-Sbx-Agent-Token") != a.prepToken {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]bool{"ready": false, "prepared": !a.unprepared})
+		return
+	}
+	if len(a.launches) == 0 {
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	if r.Header.Get("X-Sbx-Agent-Token") != a.launches[len(a.launches)-1].AgentToken {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	enc := json.NewEncoder(w)
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/healthz":
+		_ = enc.Encode(map[string]bool{"ready": !a.never})
+	case r.Method == http.MethodPost && r.URL.Path == "/exec":
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		a.execs = append(a.execs, body)
+		_ = enc.Encode(map[string]string{"stdout": "hello "})
+		_ = enc.Encode(map[string]string{"stderr": "warn\n"})
+		_ = enc.Encode(map[string]string{"stdout": "world\n"})
+		_ = enc.Encode(map[string]int{"exit": 3})
+	case r.Method == http.MethodPost && r.URL.Path == "/deploy":
+		body, _ := io.ReadAll(r.Body)
+		a.deploys = append(a.deploys, r.Header.Get("X-Sbx-Revision")+" "+string(body))
+		_ = enc.Encode(map[string]string{"progress": "Running the deploy command"})
+		_ = enc.Encode(map[string]string{"revision": r.Header.Get("X-Sbx-Revision")})
+	case r.Method == http.MethodGet && r.URL.Path == "/logs":
+		if r.URL.Query().Get("service") != "chrome" || r.URL.Query().Get("follow") != "false" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = enc.Encode(map[string]string{"service": "chrome", "stream": "stdout", "line": "started"})
+		_ = enc.Encode(map[string]string{"service": "chrome", "stream": "stderr", "line": "devtools on 9222"})
+	default:
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+func (a *fakeAgent) lastLaunch() provider.LaunchConfig {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.launches[len(a.launches)-1]
+}
+
+func harness(t *testing.T) (*Provider, *fakeVercel, *fakeAgent) {
+	t.Helper()
+	agent := &fakeAgent{}
+	agentServer := httptest.NewServer(agent)
+	t.Cleanup(agentServer.Close)
+	fake := &fakeVercel{
+		agent:     agent,
+		agentURL:  agentServer.URL,
+		sandboxes: map[string]*fakeSandbox{},
+		snapshots: []fakeSnapshot{{ID: "snap_ready", Sandbox: prepared, Status: "created"}},
+	}
+	api := httptest.NewServer(fake)
+	t.Cleanup(api.Close)
+	p := &Provider{
+		cfg: Config{
+			Domain: "sbx.example.com",
+			Repo:   "registry.example.com/theia/sandbox",
+			VCR:    "vcr.vercel.com/theia-team/sandbox/theia",
+			Agent:  []string{"/usr/local/bin/sbx-agent", "/opt/theia/sbx.toml"},
+			VCPUs:  4,
+		},
+		token:          apiToken,
+		team:           team,
+		project:        project,
+		api:            api.URL,
+		poll:           time.Millisecond,
+		ready:          2 * time.Second,
+		prepareTimeout: 2 * time.Second,
+	}
+	return p, fake, agent
+}
+
+func theia(t *testing.T) *spec.Spec {
+	t.Helper()
+	s, err := spec.Load("../../spec/testdata/theia.toml")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	return s
+}
+
+func theiaOptions(t *testing.T) provider.LaunchOptions {
+	return provider.LaunchOptions{
+		Image: key,
+		Arch:  "amd64",
+		Spec:  theia(t),
+		Secrets: map[string]string{
+			"WORKOS_API_KEY":           "sk_test_x",
+			"WORKOS_CLIENT_ID":         "client_x",
+			"WORKOS_M2M_CLIENT_SECRET": "m2m",
+		},
+		Env: map[string]string{"THEIA_ENV": "sandbox"},
+	}
+}
+
+// logs sends the default slog logger's JSON records to a buffer until the test ends.
+func logs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
+}
+
+func providerError(t *testing.T, err error) *provider.Error {
+	t.Helper()
+	var got *provider.Error
+	if !errors.As(err, &got) {
+		t.Fatalf("error = %v (%T), want a *provider.Error", err, err)
+	}
+	return got
+}
+
+//----//
+// TESTS FOR Capabilities (what vercel declares)
+//----//
+
+func TestCapabilitiesDeclareColdBootsAndNoRawTCP(t *testing.T) {
+	p, _, _ := harness(t)
+	want := provider.Capabilities{
+		Isolation:      provider.IsolationVM,
+		Hosting:        provider.HostingHosted,
+		MemorySnapshot: false,
+		AutoResume:     false,
+		MaxLifetime:    0,
+		RawTCP:         false,
+		Archs:          []string{"amd64"},
+		MemoryQuota:    "Vercel plan limits: concurrent sandboxes (10 on Hobby, 10,000 on Pro) and 2 GB per vCPU, at most 8 vCPUs on Pro",
+	}
+	if got := p.Capabilities(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("Capabilities = %+v, want %+v", got, want)
+	}
+}
+
+//----//
+// TESTS FOR the Provider interface (the Acceptance cases end to end against fakes)
+//----//
+
+func TestTheiaCasesThroughTheInterface(t *testing.T) {
+	p, fake, agent := harness(t)
+	var sbx provider.Provider = p
+	ctx := context.Background()
+
+	launched, err := sbx.Launch(ctx, theiaOptions(t))
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	id := launched.ID
+	if !strings.HasPrefix(id, "sbx-") || len(id) != 20 || strings.ToLower(id) != id {
+		t.Fatalf("sandbox id = %q, want sbx- and 16 lowercase hex", id)
+	}
+	want := provider.Sandbox{ID: id, State: provider.StateRunning, Image: key, Arch: "amd64", Expires: expires}
+	if *launched != want {
+		t.Fatalf("Launch = %+v, want %+v", *launched, want)
+	}
+
+	create := fake.creates[0]
+	if create["projectId"] != project || create["name"] != id {
+		t.Errorf("create project/name = %v %v", create["projectId"], create["name"])
+	}
+	if fmt.Sprint(create["ports"]) != "[19080]" || create["persistent"] != true {
+		t.Errorf("create ports/persistent = %v %v", create["ports"], create["persistent"])
+	}
+	if create["timeout"] != float64((8*time.Hour).Milliseconds()) || create["snapshotExpiration"] != float64((24*time.Hour).Milliseconds()) {
+		t.Errorf("create timeout/snapshotExpiration = %v %v, want the spec's 8h and its 3h45m raised to Vercel's one-day floor, in ms", create["timeout"], create["snapshotExpiration"])
+	}
+	if fmt.Sprint(create["keepLastSnapshots"]) != "map[count:1]" || fmt.Sprint(create["resources"]) != "map[vcpus:4]" {
+		t.Errorf("create keepLastSnapshots/resources = %v %v", create["keepLastSnapshots"], create["resources"])
+	}
+	launch := agent.lastLaunch()
+	if launch.ID != id || launch.Domain != "sbx.example.com" || launch.Secrets["WORKOS_API_KEY"] != "sk_test_x" || launch.Env["THEIA_ENV"] != "sandbox" || len(launch.AgentToken) < 32 {
+		t.Errorf("launch config = %+v", launch)
+	}
+	tags := create["tags"].(map[string]any)
+	if tags["sbx-repository"] != "theia" || tags["sbx-key"] != string(key) || tags["sbx-agent-token"] != launch.AgentToken {
+		t.Errorf("create tags = %v", tags)
+	}
+	command := fake.commands[0]
+	args := fmt.Sprint(command["args"])
+	if command["command"] != "/bin/sh" || command["sudo"] != nil || !strings.HasSuffix(args, "sh /usr/local/bin/sbx-agent /opt/theia/sbx.toml]") || !strings.Contains(args, "/run/sbx/launch.json") {
+		t.Errorf("start command = %v %v sudo=%v; want no sudo, since the image runs as root and has no sudo binary", command["command"], command["args"], command["sudo"])
+	}
+
+	got, err := sbx.Get(ctx, id)
+	if err != nil || *got != want {
+		t.Fatalf("Get = %+v, %v; want %+v", got, err, want)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code, err := sbx.Exec(ctx, id, []string{"psql", "-c", "select 1"}, map[string]string{"PGUSER": "theia"}, &stdout, &stderr)
+	if err != nil || code != 3 || stdout.String() != "hello world\n" || stderr.String() != "warn\n" {
+		t.Fatalf("Exec = %d, %v, stdout %q, stderr %q", code, err, stdout.String(), stderr.String())
+	}
+	if body := agent.execs[0]; fmt.Sprint(body["command"]) != "[psql -c select 1]" || fmt.Sprint(body["env"]) != "map[PGUSER:theia]" {
+		t.Errorf("agent exec body = %v", body)
+	}
+
+	var logs bytes.Buffer
+	if err := sbx.Logs(ctx, id, "chrome", false, &logs); err != nil {
+		t.Fatalf("Logs: %v", err)
+	}
+	if logs.String() != "started\ndevtools on 9222\n" {
+		t.Errorf("Logs wrote %q", logs.String())
+	}
+	if err := sbx.Logs(ctx, id, "nope", false, io.Discard); err == nil {
+		t.Errorf("Logs of an unknown service succeeded")
+	}
+
+	var progress bytes.Buffer
+	if err := sbx.Deploy(ctx, id, "abc123", strings.NewReader("tarball"), &progress); err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	if fmt.Sprint(agent.deploys) != "[abc123 tarball]" || progress.String() != "Running the deploy command\n" {
+		t.Errorf("Deploy sent %q and wrote progress %q", agent.deploys, progress.String())
+	}
+
+	route, err := provider.Resolver(sbx, theia(t), "sbx.example.com")(ctx, "iot-"+id+".sbx.example.com", 8883)
+	if err != nil {
+		t.Fatalf("Resolve iot: %v", err)
+	}
+	wsURL := "ws" + strings.TrimPrefix(fake.agentURL, "http") + "/tcp/8883"
+	if route.Endpoint != wsURL || route.Header.Get("X-Sbx-Agent-Token") != launch.AgentToken {
+		t.Errorf("Route = %+v, want %s with the agent token", route, wsURL)
+	}
+
+	second, err := sbx.Launch(ctx, theiaOptions(t))
+	if err != nil {
+		t.Fatalf("second Launch: %v", err)
+	}
+	fake.sandboxes["foreign"] = &fakeSandbox{Name: "foreign", Status: "running", Tags: map[string]string{"sbx-repository": "other"}}
+	fake.order = append(fake.order, "foreign")
+	list, err := sbx.List(ctx)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(list) != 2 || list[0].ID != id || list[1].ID != second.ID || list[0].Image != key || list[0].State != provider.StateRunning {
+		t.Fatalf("List = %+v, want %s and %s", list, id, second.ID)
+	}
+
+	if err := sbx.Terminate(ctx, id); err != nil {
+		t.Fatalf("Terminate: %v", err)
+	}
+	if err := sbx.Terminate(ctx, id); err != nil {
+		t.Fatalf("second Terminate: %v", err)
+	}
+	if len(fake.deleted) != 1 || fake.deleted[0] != id {
+		t.Fatalf("deleted = %v, want %s once", fake.deleted, id)
+	}
+	var missing *provider.NotFoundError
+	if _, err := sbx.Get(ctx, id); !errors.As(err, &missing) || missing.ID != id {
+		t.Fatalf("Get after Terminate = %v, want a *provider.NotFoundError", err)
+	}
+}
+
+func TestSuspendKeepsTheFilesystemAndResumeColdBootsTheAgent(t *testing.T) {
+	p, fake, agent := harness(t)
+	ctx := context.Background()
+	launched, err := p.Launch(ctx, theiaOptions(t))
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	if err := p.Suspend(ctx, launched.ID); err != nil {
+		t.Fatalf("Suspend: %v", err)
+	}
+	got, err := p.Get(ctx, launched.ID)
+	if err != nil || got.State != provider.StateSuspended || !got.Expires.IsZero() {
+		t.Fatalf("Get after Suspend = %+v, %v; want suspended with no expiry", got, err)
+	}
+	if err := p.Suspend(ctx, launched.ID); err != nil {
+		t.Fatalf("second Suspend: %v", err)
+	}
+	_, err = p.Exec(ctx, launched.ID, []string{"true"}, nil, io.Discard, io.Discard)
+	if got := providerError(t, err); !strings.Contains(got.Error(), "suspended") {
+		t.Fatalf("Exec on a suspended sandbox = %v, want a refusal naming the state", err)
+	}
+	if _, err := p.Route(ctx, launched.ID, 8883); err == nil {
+		t.Fatalf("Route to a suspended sandbox succeeded")
+	}
+
+	if err := p.Resume(ctx, launched.ID); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if len(fake.commands) != 2 || len(agent.launches) != 2 || !reflect.DeepEqual(agent.launches[1], agent.launches[0]) {
+		t.Fatalf("Resume started the agent %d times with %d launches, want a second start with the same launch config", len(fake.commands), len(agent.launches))
+	}
+	if got, _ := p.Get(ctx, launched.ID); got.State != provider.StateRunning {
+		t.Fatalf("state after Resume = %q", got.State)
+	}
+	if err := p.Resume(ctx, launched.ID); err != nil || len(fake.commands) != 2 {
+		t.Fatalf("Resume of a running sandbox = %v after %d agent starts, want no new start", err, len(fake.commands))
+	}
+}
+
+func TestGetRefusesMissingAndForeignSandboxes(t *testing.T) {
+	p, fake, _ := harness(t)
+	fake.sandboxes["foreign"] = &fakeSandbox{Name: "foreign", Status: "running", Tags: map[string]string{"sbx-repository": "other"}}
+	for _, id := range []string{"sbx-missing", "foreign"} {
+		_, err := p.Get(context.Background(), id)
+		var missing *provider.NotFoundError
+		if !errors.As(err, &missing) || missing.ID != id {
+			t.Errorf("Get(%s) error = %v, want a *provider.NotFoundError", id, err)
+		}
+	}
+	if err := p.Terminate(context.Background(), "foreign"); err != nil || len(fake.deleted) != 0 {
+		t.Errorf("Terminate of a foreign sandbox = %v, deleted %v; want it left alone", err, fake.deleted)
+	}
+}
+
+//----//
+// TESTS FOR Launch (refusals, Vercel's errors and cleanup)
+//----//
+
+func TestLaunchRefusesAnArchitectureVercelCannotRunBeforeAnyAPICall(t *testing.T) {
+	p, fake, _ := harness(t)
+	opts := theiaOptions(t)
+	opts.Arch = "arm64"
+	_, err := p.Launch(context.Background(), opts)
+	if got := providerError(t, err); !strings.Contains(got.Error(), "amd64") || len(fake.apiCalls()) != 0 {
+		t.Fatalf("Launch on arm64 = %v after %v, want a refusal before any API call", err, fake.apiCalls())
+	}
+}
+
+func TestLaunchRefusesALifetimePastTheSessionCap(t *testing.T) {
+	p, fake, _ := harness(t)
+	opts := theiaOptions(t)
+	opts.Spec.Policy.MaxLifetime = 25 * time.Hour
+	if _, err := p.Launch(context.Background(), opts); !strings.Contains(fmt.Sprint(err), "24h0m0s") {
+		t.Errorf("Launch past the session cap = %v, want a refusal naming 24h0m0s", err)
+	}
+	if calls := fake.apiCalls(); len(calls) != 0 {
+		t.Fatalf("API calls = %v, want none", calls)
+	}
+}
+
+func TestLaunchDefaultsTheSessionAndSnapshotLifetimes(t *testing.T) {
+	p, fake, _ := harness(t)
+	opts := theiaOptions(t)
+	opts.Spec.Policy = spec.Policy{}
+	p.cfg.VCPUs = 0
+	if _, err := p.Launch(context.Background(), opts); err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	create := fake.creates[0]
+	if create["timeout"] != float64((24 * time.Hour).Milliseconds()) {
+		t.Errorf("default timeout = %v, want 24h in ms", create["timeout"])
+	}
+	if expiration, ok := create["snapshotExpiration"]; ok {
+		t.Errorf("create snapshotExpiration = %v, want it omitted for Vercel's 30-day default", expiration)
+	}
+	if _, ok := create["resources"]; ok {
+		t.Errorf("create resources = %v, want Vercel's default", create["resources"])
+	}
+}
+
+func TestLaunchRaisesASuspendedTTLUnderVercelsOneDayFloor(t *testing.T) {
+	for _, c := range []struct {
+		ttl, want time.Duration
+	}{
+		{time.Minute, 24 * time.Hour},
+		{24 * time.Hour, 24 * time.Hour},
+		{72 * time.Hour, 72 * time.Hour},
+	} {
+		p, fake, _ := harness(t)
+		opts := theiaOptions(t)
+		opts.Spec.Policy = spec.Policy{SuspendedTTL: c.ttl}
+		if _, err := p.Launch(context.Background(), opts); err != nil {
+			t.Fatalf("Launch with suspended_ttl %s: %v", c.ttl, err)
+		}
+		if got := fake.creates[0]["snapshotExpiration"]; got != float64(c.want.Milliseconds()) {
+			t.Errorf("suspended_ttl %s sent snapshotExpiration %v, want %s in ms", c.ttl, got, c.want)
+		}
+	}
+}
+
+func TestLaunchErrorKeepsVercelsCodeAndMessage(t *testing.T) {
+	p, fake, _ := harness(t)
+	fake.createErrs = []int{http.StatusTooManyRequests}
+	_, err := p.Launch(context.Background(), theiaOptions(t))
+	got := providerError(t, err)
+	reason := "You have reached the concurrent sandboxes limit of 10 for your plan."
+	if got.Provider != "vercel" || got.Op != "launch" || got.Code != "concurrency_limit" || got.Message != reason || !strings.Contains(err.Error(), reason) {
+		t.Fatalf("error = %+v (%v), want Vercel's code and message", got, err)
+	}
+	var api *apiError
+	if !errors.As(err, &api) || api.Status != http.StatusTooManyRequests {
+		t.Errorf("error does not keep Vercel's status as its cause: %v", err)
+	}
+}
+
+func TestLaunchWaitsForVCRToPrepareTheImage(t *testing.T) {
+	out := logs(t)
+	p, fake, _ := harness(t)
+	fake.snapshots = nil
+	fake.createErrs = []int{http.StatusBadRequest, http.StatusBadRequest}
+	if _, err := p.Launch(context.Background(), theiaOptions(t)); err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	if len(fake.creates) != 4 {
+		t.Fatalf("creates = %d, want two image_not_ready answers, the prepare sandbox, then the launched one", len(fake.creates))
+	}
+	image := "vcr.vercel.com/theia-team/sandbox/theia:" + string(key) + "-amd64"
+	if n := strings.Count(out.String(), `"msg":"VCR is still preparing the image; waiting","image":"`+image+`"`); n != 1 {
+		t.Errorf("logs = %s, want one wait record naming the image", out)
+	}
+
+	p, fake, _ = harness(t)
+	p.ready = 30 * time.Millisecond
+	fake.snapshots = nil
+	fake.createErrs = make([]int, 1000)
+	for i := range fake.createErrs {
+		fake.createErrs[i] = http.StatusBadRequest
+	}
+	_, err := p.Launch(context.Background(), theiaOptions(t))
+	if got := providerError(t, err); got.Code != "image_not_ready" {
+		t.Fatalf("Launch while the image never gets ready = %+v, want Vercel's image_not_ready", got)
+	}
+}
+
+func TestLaunchDeletesASandboxThatNeverGetsReady(t *testing.T) {
+	out := logs(t)
+	p, fake, agent := harness(t)
+	agent.never = true
+	p.ready = 50 * time.Millisecond
+	_, err := p.Launch(context.Background(), theiaOptions(t))
+	if err == nil {
+		t.Fatal("Launch succeeded with an agent that is never ready")
+	}
+	if len(fake.deleted) != 1 || fake.deleted[0] != fake.order[0] {
+		t.Fatalf("deleted = %v, want the launched sandbox %s", fake.deleted, fake.order[0])
+	}
+	if !strings.Contains(out.String(), `"msg":"Abandoned a sandbox that never got ready","sandbox_id":"`+fake.order[0]+`","error":"vercel launch `+fake.order[0]) {
+		t.Errorf("logs = %s, want the deleted sandbox's id and the launch error", out)
+	}
+
+	p, fake, _ = harness(t)
+	fake.dropCreate = true
+	_, err = p.Launch(context.Background(), theiaOptions(t))
+	if err == nil || len(fake.deleted) != 1 || fake.deleted[0] != fake.order[0] {
+		t.Fatalf("Launch whose create answer was lost = %v, deleted %v; want an error and the created sandbox %v deleted", err, fake.deleted, fake.order)
+	}
+
+	p, fake, _ = harness(t)
+	fake.failOnCmd = "exited"
+	_, err = p.Launch(context.Background(), theiaOptions(t))
+	if !strings.Contains(fmt.Sprint(err), "suspended before ready: exited") || len(fake.deleted) != 1 {
+		t.Fatalf("Launch of a sandbox that stops before ready = %v, deleted %v; want its stop reason and the sandbox deleted", err, fake.deleted)
+	}
+
+	p, fake, agent = harness(t)
+	agent.never = true
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(20 * time.Millisecond); cancel() }()
+	_, err = p.Launch(ctx, theiaOptions(t))
+	if !errors.Is(err, context.Canceled) || len(fake.deleted) != 1 {
+		t.Fatalf("cancelled Launch = %v, deleted %v; want context.Canceled and the sandbox deleted", err, fake.deleted)
+	}
+}
+
+//----//
+// TESTS FOR Publish (the builder's image copied into Vercel Container Registry)
+//----//
+
+// recordingRegistry is an in-memory OCI registry behind a Basic challenge, as VCR is, recording the credentials each request carried.
+type recordingRegistry struct {
+	mu    sync.Mutex
+	next  http.Handler
+	auths []string
+	puts  int
+}
+
+func (r *recordingRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	r.mu.Lock()
+	auth := req.Header.Get("Authorization")
+	r.auths = append(r.auths, auth)
+	if auth == "" {
+		r.mu.Unlock()
+		w.Header().Set("WWW-Authenticate", `Basic realm="vcr"`)
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if req.Method == http.MethodPut && strings.Contains(req.URL.Path, "/manifests/") {
+		r.puts++
+	}
+	r.mu.Unlock()
+	r.next.ServeHTTP(w, req)
+}
+
+var quiet = registry.Logger(log.New(io.Discard, "", 0))
+
+func registries(t *testing.T, p *Provider) (string, *recordingRegistry) {
+	t.Helper()
+	source := httptest.NewServer(registry.New(quiet))
+	t.Cleanup(source.Close)
+	vcr := &recordingRegistry{next: registry.New(quiet)}
+	vcrServer := httptest.NewServer(vcr)
+	t.Cleanup(vcrServer.Close)
+	p.cfg.Repo = strings.TrimPrefix(source.URL, "http://") + "/theia/sandbox"
+	p.cfg.VCR = strings.TrimPrefix(vcrServer.URL, "http://") + "/theia-team/sandbox/theia"
+	img, err := random.Image(256, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := p.cfg.Repo + ":" + string(key) + "-amd64"
+	if err := crane.Push(img, src); err != nil {
+		t.Fatalf("push source: %v", err)
+	}
+	return src, vcr
+}
+
+func TestPublishCopiesTheBuiltImageIntoVCROnce(t *testing.T) {
+	p, fake, _ := harness(t)
+	src, vcr := registries(t, p)
+	if err := p.Publish(context.Background(), key, "amd64"); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	dst := p.cfg.VCR + ":" + string(key) + "-amd64"
+	want, _ := crane.Digest(src)
+	if got, err := crane.Digest(dst, crane.WithAuth(&authn.Basic{Username: team, Password: apiToken})); err != nil || got != want {
+		t.Fatalf("VCR digest = %s, %v; want %s", got, err, want)
+	}
+	if vcr.puts != 1 {
+		t.Fatalf("VCR manifest puts = %d, want 1", vcr.puts)
+	}
+	basic := "Basic " + base64.StdEncoding.EncodeToString([]byte(team+":"+apiToken))
+	for _, auth := range vcr.auths {
+		if auth != "" && auth != basic {
+			t.Fatalf("VCR request carried %q, want the team id and Vercel token", auth)
+		}
+	}
+	if !slices.Contains(vcr.auths, basic) {
+		t.Fatalf("no VCR request carried the team id and Vercel token: %v", vcr.auths)
+	}
+
+	if err := p.Publish(context.Background(), key, "amd64"); err != nil {
+		t.Fatalf("second Publish: %v", err)
+	}
+	if vcr.puts != 1 || len(fake.creates) != 0 {
+		t.Fatalf("second Publish put %d manifests and created %d sandboxes, want a cache hit", vcr.puts, len(fake.creates))
+	}
+}
+
+func TestPublishRefusesAnArchitectureAndAMissingImage(t *testing.T) {
+	p, _, _ := harness(t)
+	_, vcr := registries(t, p)
+	err := p.Publish(context.Background(), key, "arm64")
+	if got := providerError(t, err); !strings.Contains(got.Error(), "amd64") || len(vcr.auths) != 0 {
+		t.Fatalf("Publish arm64 = %v after %d VCR requests, want a refusal before any registry call", err, len(vcr.auths))
+	}
+	err = p.Publish(context.Background(), otherKey, "amd64")
+	if got := providerError(t, err); got.Code == "" || !strings.Contains(got.Error(), string(otherKey)) {
+		t.Fatalf("Publish of an unbuilt key = %+v (%v), want the registry's code and the missing image named", got, err)
+	}
+}
+
+//----//
+// TESTS FOR prepare (one seeded filesystem snapshot per image key)
+//----//
+
+func TestPublishPreparesOnce(t *testing.T) {
+	p, fake, agent := harness(t)
+	registries(t, p)
+	fake.snapshots = nil
+	if err := p.Publish(context.Background(), key, "amd64"); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if len(fake.creates) != 1 {
+		t.Fatalf("creates = %d, want the prepare sandbox", len(fake.creates))
+	}
+	create := fake.creates[0]
+	if create["name"] != prepared || create["image"] != p.cfg.VCR+":"+string(key)+"-amd64" || create["persistent"] != true {
+		t.Errorf("prepare create name/image/persistent = %v %v %v", create["name"], create["image"], create["persistent"])
+	}
+	env, _ := create["env"].(map[string]any)
+	token, _ := env["SBX_AGENT_TOKEN"].(string)
+	if env["SBX_LAUNCH"] != nil || len(token) < 32 || len(env) != 1 {
+		t.Errorf("prepare create env = %v, want only a fresh SBX_AGENT_TOKEN and no launch config", env)
+	}
+	if tags, _ := create["tags"].(map[string]any); len(tags) != 0 {
+		t.Errorf("prepare create tags = %v, want none, so the token is nowhere but the env", tags)
+	}
+	if len(agent.prepAuths) == 0 || slices.ContainsFunc(agent.prepAuths, func(h string) bool { return h != token }) {
+		t.Errorf("prepare healthz tokens = %v, want every poll to carry %q", agent.prepAuths, token)
+	}
+	if args := fmt.Sprint(fake.commands[0]["args"]); !strings.HasSuffix(args, "sh /usr/local/bin/sbx-agent /opt/theia/sbx.toml]") {
+		t.Errorf("prepare start args = %s, want the configured agent command unchanged", args)
+	}
+	if !slices.Contains(agent.paths, "/healthz") {
+		t.Errorf("agent paths = %v, want healthz polled", agent.paths)
+	}
+	if len(fake.snapshotsTaken) != 1 || fake.snapshotsTaken[0]["expiration"] != float64((30*24*time.Hour).Milliseconds()) {
+		t.Errorf("snapshots taken = %v, want one expiring in 30 days, in ms", fake.snapshotsTaken)
+	}
+	if s := fake.sandboxes[prepared]; s == nil || s.Status != "stopped" {
+		t.Errorf("prepare sandbox = %+v, want it kept and stopped", s)
+	}
+
+	if err := p.Publish(context.Background(), key, "amd64"); err != nil {
+		t.Fatalf("second Publish: %v", err)
+	}
+	if len(fake.creates) != 1 || len(fake.snapshotsTaken) != 1 {
+		t.Errorf("second Publish created %d sandboxes and took %d snapshots, want none new", len(fake.creates)-1, len(fake.snapshotsTaken)-1)
+	}
+}
+
+func TestLaunchCreatesFromTheSnapshot(t *testing.T) {
+	p, fake, agent := harness(t)
+	fake.snapshots = append(fake.snapshots, fakeSnapshot{ID: "snap_gone", Sandbox: prepared, Status: "deleted"})
+	launched, err := p.Launch(context.Background(), theiaOptions(t))
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	if len(fake.creates) != 1 {
+		t.Fatalf("creates = %d, want only the launched sandbox", len(fake.creates))
+	}
+	create := fake.creates[0]
+	if fmt.Sprint(create["source"]) != "map[snapshotId:snap_ready type:snapshot]" {
+		t.Errorf("create source = %v, want the prepared sandbox's latest created snapshot", create["source"])
+	}
+	if image, set := create["image"]; set {
+		t.Errorf("create image = %v, want none beside the snapshot", image)
+	}
+	if env, _ := create["env"].(map[string]any); env["SBX_LAUNCH"] == nil || agent.lastLaunch().ID != launched.ID {
+		t.Errorf("create env = %v, want the launch config", env)
+	}
+}
+
+func TestLaunchPreparesWhenTheSnapshotIsGone(t *testing.T) {
+	p, fake, _ := harness(t)
+	fake.snapshots = nil
+	fake.sandboxes[prepared] = &fakeSandbox{Name: prepared, Status: "stopped"}
+	if _, err := p.Launch(context.Background(), theiaOptions(t)); err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	if fmt.Sprint(fake.deleted) != "["+prepared+"]" {
+		t.Errorf("deleted = %v, want the snapshotless prepare sandbox replaced", fake.deleted)
+	}
+	if len(fake.creates) != 2 || fake.creates[0]["name"] != prepared {
+		t.Fatalf("creates = %v, want the prepare sandbox then the launched one", fake.creates)
+	}
+	if fmt.Sprint(fake.creates[1]["source"]) != "map[snapshotId:snap_01 type:snapshot]" {
+		t.Errorf("launch create source = %v, want the new snapshot", fake.creates[1]["source"])
+	}
+}
+
+func TestPublishFailsWhenPrepareTimesOut(t *testing.T) {
+	p, fake, agent := harness(t)
+	registries(t, p)
+	fake.snapshots = nil
+	agent.unprepared = true
+	p.prepareTimeout = 50 * time.Millisecond
+	err := p.Publish(context.Background(), key, "amd64")
+	if got := providerError(t, err); got.Op != "publish" || !strings.Contains(got.Error(), "not prepared within 50ms") {
+		t.Fatalf("Publish = %v, want the prepare timeout named", err)
+	}
+	if fmt.Sprint(fake.deleted) != "["+prepared+"]" || len(fake.snapshotsTaken) != 0 {
+		t.Errorf("deleted %v and took %d snapshots, want the prepare sandbox deleted and no snapshot", fake.deleted, len(fake.snapshotsTaken))
+	}
+}
+
+func TestEachPrepareGetsItsOwnToken(t *testing.T) {
+	p, fake, _ := harness(t)
+	registries(t, p)
+	fake.snapshots = nil
+	if err := p.Publish(context.Background(), key, "amd64"); err != nil {
+		t.Fatalf("first Publish: %v", err)
+	}
+	fake.snapshots = nil
+	if err := p.Publish(context.Background(), key, "amd64"); err != nil {
+		t.Fatalf("second Publish: %v", err)
+	}
+	if len(fake.creates) != 2 {
+		t.Fatalf("creates = %d, want two prepares", len(fake.creates))
+	}
+	var tokens []string
+	for _, create := range fake.creates {
+		env, _ := create["env"].(map[string]any)
+		token, _ := env["SBX_AGENT_TOKEN"].(string)
+		tokens = append(tokens, token)
+	}
+	if tokens[0] == "" || tokens[0] == tokens[1] {
+		t.Errorf("prepare tokens = %q, want two different fresh tokens", tokens)
+	}
+}
+
+func TestPublishDeletesThePrepareWhenVercelRejectsTheSnapshot(t *testing.T) {
+	p, fake, _ := harness(t)
+	registries(t, p)
+	fake.snapshots = nil
+	fake.rejectSnapshot = true
+	err := p.Publish(context.Background(), key, "amd64")
+	if got := providerError(t, err); got.Op != "publish" || got.Code != "snapshot_failed" {
+		t.Fatalf("Publish = %v, want Vercel's snapshot_failed", err)
+	}
+	if fmt.Sprint(fake.deleted) != "["+prepared+"]" || len(fake.snapshots) != 0 {
+		t.Errorf("deleted %v and kept snapshots %v, want the prepare sandbox deleted and no snapshot", fake.deleted, fake.snapshots)
+	}
+}
+
+func TestPublishNamesThePrepareTimeoutWhenItEndsDuringAStatusRequest(t *testing.T) {
+	p, fake, _ := harness(t)
+	registries(t, p)
+	fake.snapshots = nil
+	fake.stallPrepared = true
+	p.prepareTimeout = 50 * time.Millisecond
+	err := p.Publish(context.Background(), key, "amd64")
+	if got := providerError(t, err); got.Op != "publish" || !strings.Contains(got.Error(), "not prepared within 50ms") {
+		t.Fatalf("Publish = %v, want the prepare timeout named", err)
+	}
+}
+
+//----//
+// TESTS FOR New (configuration and credentials from the environment)
+//----//
+
+func TestNewReadsCredentialsFromTheEnvironment(t *testing.T) {
+	good := Config{Domain: "sbx.example.com", VCR: "vcr.vercel.com/theia-team/sandbox/theia", Agent: []string{"sbx-agent", "/opt/theia/sbx.toml"}}
+	t.Setenv("VERCEL_TOKEN", apiToken)
+	t.Setenv("VERCEL_TEAM_ID", team)
+	t.Setenv("VERCEL_PROJECT_ID", project)
+	p, err := New(good)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if p.token != apiToken || p.team != team || p.project != project || p.api != "https://api.vercel.com" || p.prepareTimeout+p.ready > 45*time.Minute {
+		t.Fatalf("New = token %q team %q project %q api %q prepare %s; want a default prepare session within Hobby's 45 minutes", p.token, p.team, p.project, p.api, p.prepareTimeout+p.ready)
+	}
+	slow := good
+	slow.PrepareTimeout = "2h"
+	if p, err := New(slow); err != nil || p.prepareTimeout != 2*time.Hour {
+		t.Errorf("New with prepare_timeout 2h = %v; want a 2h prepare timeout", err)
+	}
+	if p, err := New(Config{Domain: good.Domain, VCR: good.VCR}); err != nil || fmt.Sprint(p.cfg.Agent) != "[/usr/local/bin/sbx-agent /sbx/sbx.toml]" {
+		t.Errorf("New without Agent = %v; want the image's own guest command", err)
+	}
+	for _, bad := range []Config{
+		{VCR: good.VCR, Agent: good.Agent},
+		{Domain: good.Domain, Agent: good.Agent},
+		{Domain: good.Domain, VCR: "vcr.vercel.com/Not A Repo", Agent: good.Agent},
+		{Domain: good.Domain, VCR: good.VCR, Agent: good.Agent, PrepareTimeout: "soon"},
+		{Domain: good.Domain, VCR: good.VCR, Agent: good.Agent, PrepareTimeout: "-1m"},
+	} {
+		if _, err := New(bad); err == nil {
+			t.Errorf("New(%+v) succeeded", bad)
+		}
+	}
+	for _, unset := range []string{"VERCEL_TOKEN", "VERCEL_TEAM_ID", "VERCEL_PROJECT_ID"} {
+		t.Setenv(unset, "")
+		if _, err := New(good); err == nil || !strings.Contains(err.Error(), unset) {
+			t.Errorf("New without %s = %v, want an error naming it", unset, err)
+		}
+		t.Setenv(unset, "set")
+	}
+}
+
+func TestStartScriptScopesTheUmaskToTheLaunchFile(t *testing.T) {
+	dir := t.TempDir()
+	script := strings.ReplaceAll(startScript, "/run/sbx", dir+"/sbx")
+	want, err := exec.Command("sh", "-c", "umask").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sh", "-c", script, "sh", "sh", "-c", "umask")
+	cmd.Env = append(os.Environ(), "SBX_LAUNCH={}")
+	got, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("start script: %v", err)
+	}
+	if string(got) != string(want) {
+		t.Errorf("agent umask = %s; want the inherited %s, since a 077 umask makes every deployed directory unreadable to the service user", got, want)
+	}
+	info, err := os.Stat(dir + "/sbx/launch.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		t.Errorf("launch.json mode = %v; want no group or world access", info.Mode().Perm())
+	}
+}

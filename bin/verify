@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# The gate CI's check job runs: format, vet, staticcheck, module tidiness and tests.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+unformatted=$(git ls-files --cached --others --exclude-standard "*.go" | xargs -r gofmt -l)
+if [ -n "$unformatted" ]; then
+  echo "gofmt: these files need formatting:" >&2
+  echo "$unformatted" >&2
+  exit 1
+fi
+go vet ./...
+go tool staticcheck ./...
+go mod tidy -diff
+go test -race ./...

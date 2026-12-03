@@ -1,0 +1,24 @@
+# The gate set: the shared docs check, then bin/verify (format, vet, staticcheck, tidy, tests).
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: theia-vision-inc/ai/.github/actions/check-docs@main
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: format + vet + staticcheck + tidy + tests (bin/verify)
+        run: ./bin/verify
