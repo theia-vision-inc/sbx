@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"net"
@@ -301,12 +302,27 @@ func (a *Agent) checkReady(gen uint64) <-chan struct{} {
 		started := time.Now()
 		var logged string
 		for a.current(gen) {
-			cmd := command(a.ctx, a.cfg.Dir, a.cfg.Spec.Ready, a.commandEnv(nil))
+			launch := a.currentLaunch()
+			cmd := command(a.ctx, a.cfg.Dir, a.cfg.Spec.Ready, append(os.Environ(), environ(launch, nil, nil)...))
 			output := &tailWriter{}
-			cmd.Stdout, cmd.Stderr = output, output
-			err := cmd.Start()
+			// os/exec waits for a non-file writer's pipe to close, which a background child holds open.
+			r, w, err := os.Pipe()
 			if err == nil {
-				err = wait(cmd)
+				drained := make(chan struct{})
+				go func() {
+					_, _ = io.Copy(output, r)
+					close(drained)
+				}()
+				cmd.Stdout, cmd.Stderr = w, w
+				err = cmd.Start()
+				_ = w.Close()
+				if err == nil {
+					err = wait(cmd)
+				}
+				// A child that left the process group survives wait's kill and can hold the pipe open.
+				_ = r.SetReadDeadline(time.Now().Add(stopGrace))
+				<-drained
+				_ = r.Close()
 			}
 			if err == nil {
 				if a.markReady(gen) {
@@ -319,7 +335,12 @@ func (a *Agent) checkReady(gen uint64) <-chan struct{} {
 			if reason == "" {
 				reason = err.Error()
 			}
-			if reason != logged && a.ctx.Err() == nil {
+			for _, value := range launch.Secrets {
+				if value != "" {
+					reason = strings.ReplaceAll(reason, value, "[redacted]")
+				}
+			}
+			if reason != logged && a.current(gen) && a.ctx.Err() == nil {
 				a.cfg.Log.Warn("Ready check failed", "reason", reason)
 				logged = reason
 			}

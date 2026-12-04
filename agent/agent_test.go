@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -200,14 +201,85 @@ func TestReadyReportsTheReadyCheck(t *testing.T) {
 	waitReady(t, sb)
 }
 
-func TestFailingReadyCheckLogsItsReasonOncePerChange(t *testing.T) {
+func readyFailures(log string) []string {
+	var reasons []string
+	for _, m := range regexp.MustCompile(`msg="Ready check failed" reason=("[^"]*"|\S+)`).FindAllStringSubmatch(log, -1) {
+		reasons = append(reasons, strings.Trim(m[1], `"`))
+	}
+	return reasons
+}
+
+func TestFailingReadyCheckLogsItsLastLineEachTimeItChanges(t *testing.T) {
 	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
-	s.Ready = []string{"sh", "-c", `echo probe MQTT failed >&2; exit 1`}
+	s.Ready = []string{"sh", "-c", `n=$(($(cat polls 2>/dev/null || echo 0) + 1)); echo $n > polls
+case $n in
+1|2) echo early; echo connecting >&2 ;;
+3|4) echo early >&2; echo "auth failed" ;;
+*) echo connecting ;;
+esac
+exit 1`}
 	sb := boot(t, config(t, s))
-	eventually(t, "the failed check logged", func() bool { return strings.Contains(sb.log.String(), "probe MQTT failed") })
+	eventually(t, "three failures logged", func() bool { return len(readyFailures(sb.log.String())) >= 3 })
 	time.Sleep(1200 * time.Millisecond)
-	if n := strings.Count(sb.log.String(), "probe MQTT failed"); n != 1 {
-		t.Errorf("the reason was logged %d times across several polls; want once, in %q", n, sb.log.String())
+	if got, want := readyFailures(sb.log.String()), []string{"connecting", "auth failed", "connecting"}; !slices.Equal(got, want) {
+		t.Errorf("ready failures logged = %q; want %q", got, want)
+	}
+}
+
+func TestFailingReadyCheckWithNoOutputLogsItsError(t *testing.T) {
+	for name, ready := range map[string][]string{
+		"silent exit":     {"sh", "-c", "exit 3"},
+		"missing program": {"/nonexistent-ready-probe"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
+			s.Ready = ready
+			sb := boot(t, config(t, s))
+			eventually(t, "the failure logged", func() bool { return len(readyFailures(sb.log.String())) > 0 })
+			want := map[string]string{"silent exit": "exit status 3", "missing program": "/nonexistent-ready-probe"}[name]
+			if got := readyFailures(sb.log.String())[0]; !strings.Contains(got, want) {
+				t.Errorf("reason = %q; want it to contain %q", got, want)
+			}
+		})
+	}
+}
+
+func TestFailingReadyCheckRedactsLaunchSecrets(t *testing.T) {
+	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
+	s.Secrets = []string{"API_KEY"}
+	s.Ready = []string{"sh", "-c", `echo "auth failed for $API_KEY"; exit 1`}
+	cfg := config(t, s)
+	cfg.Launch.Secrets = map[string]string{"API_KEY": secret}
+	sb := boot(t, cfg)
+	eventually(t, "the failure logged", func() bool { return len(readyFailures(sb.log.String())) > 0 })
+	if got := readyFailures(sb.log.String())[0]; got != "auth failed for [redacted]" {
+		t.Errorf("reason = %q; want the secret redacted", got)
+	}
+	if strings.Contains(sb.log.String(), secret) {
+		t.Errorf("the agent's log holds the secret:\n%s", sb.log.String())
+	}
+}
+
+func TestReadyCheckIsNotHeldOpenByABackgroundChild(t *testing.T) {
+	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
+	s.Ready = []string{"sh", "-c", "sleep 30 & echo started; exit 0"}
+	sb := boot(t, config(t, s))
+	started := time.Now()
+	waitReady(t, sb)
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Errorf("ready took %v; want it as soon as the command exits", elapsed)
+	}
+}
+
+func TestReadyCheckStoppedByShutdownLogsNoFailure(t *testing.T) {
+	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
+	s.Ready = []string{"sh", "-c", "touch probing; echo still starting; sleep 30"}
+	cfg := config(t, s)
+	sb := boot(t, cfg)
+	eventually(t, "a probe in flight", func() bool { _, err := os.Stat(filepath.Join(cfg.Dir, "probing")); return err == nil })
+	sb.stop()
+	if got := readyFailures(sb.log.String()); len(got) > 0 {
+		t.Errorf("ready failures logged at shutdown = %q; want none", got)
 	}
 }
 
