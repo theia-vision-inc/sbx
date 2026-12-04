@@ -96,7 +96,7 @@ func (a *Agent) runSeed(marker string) bool {
 	}
 	if err := wait(cmd); err != nil {
 		if a.ctx.Err() == nil {
-			a.cfg.Log.Error("Seed failed", "exit_code", exitCode(cmd), "output", output.lastLine())
+			a.cfg.Log.Error("Seed failed", "exit_code", exitCode(cmd), "output", output.tail())
 		}
 		reason := fmt.Sprintf("Seed exited with code %d: %s", exitCode(cmd), output.lastLine())
 		if !errors.As(err, new(*exec.ExitError)) {

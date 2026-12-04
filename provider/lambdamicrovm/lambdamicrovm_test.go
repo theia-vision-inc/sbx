@@ -59,6 +59,7 @@ type fakeAWS struct {
 	pending     int
 	pendingAuth bool
 	identityErr error
+	tokenErr    error
 }
 
 func newFake(endpoint string) *fakeAWS {
@@ -216,6 +217,9 @@ func (f *fakeAWS) ResumeMicrovm(_ context.Context, in *lambdamicrovms.ResumeMicr
 
 func (f *fakeAWS) CreateMicrovmAuthToken(_ context.Context, in *lambdamicrovms.CreateMicrovmAuthTokenInput, _ ...func(*lambdamicrovms.Options)) (*lambdamicrovms.CreateMicrovmAuthTokenOutput, error) {
 	f.record("CreateMicrovmAuthToken")
+	if f.tokenErr != nil {
+		return nil, f.tokenErr
+	}
 	f.mu.Lock()
 	vm, ok := f.vms[aws.ToString(in.MicrovmIdentifier)]
 	refused := ok && vm.State == types.MicrovmStatePending && !f.pendingAuth
@@ -652,6 +656,20 @@ func TestGetRefusesMissingAndForeignMicroVMs(t *testing.T) {
 		if !errors.As(err, &missing) || missing.ID != id {
 			t.Errorf("Get(%s) error = %v, want a *provider.NotFoundError", id, err)
 		}
+	}
+}
+
+func TestRouteOfAMicroVMEndingBetweenCallsIsNotFound(t *testing.T) {
+	p, fake, _ := harness(t)
+	fake.vms["microvm-ending"] = &lambdamicrovms.GetMicrovmOutput{
+		MicrovmId: aws.String("microvm-ending"), ImageArn: aws.String(imageARN),
+		ImageVersion: aws.String("1"), Endpoint: aws.String(fake.endpoint), State: types.MicrovmStateRunning,
+	}
+	fake.tokenErr = notFound()
+	_, err := p.Route(context.Background(), "microvm-ending", 4443)
+	var missing *provider.NotFoundError
+	if !errors.As(err, &missing) || missing.ID != "microvm-ending" {
+		t.Errorf("Route error = %v, want a *provider.NotFoundError", err)
 	}
 }
 
