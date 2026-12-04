@@ -1180,6 +1180,17 @@ func TestProviderEnvRefusesABadName(t *testing.T) {
 	}
 }
 
+func TestProviderEnvRefusesAValueWithANUL(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\nenv = { TOKEN = \"hunter2\\u0000x\" }\n")
+	stderr := w.fails("ls")
+	if !strings.Contains(stderr, "providers.fake.env.TOKEN") || !strings.Contains(stderr, "NUL") {
+		t.Errorf("env value with a NUL = %q; want providers.fake.env.TOKEN and NUL named", stderr)
+	}
+	if strings.Contains(stderr, "hunter2") {
+		t.Errorf("the refusal printed the value: %q", stderr)
+	}
+}
+
 func publishedCount(t *testing.T, w *world) int {
 	t.Helper()
 	var state struct{ Published []string }
