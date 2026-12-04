@@ -1133,11 +1133,11 @@ func launchedEnv(t *testing.T, w *world) []map[string]string {
 }
 
 func TestProviderEnvReachesTheLaunch(t *testing.T) {
-	w := newWorld(t, "archs = [\"arm64\"]\nenv = { HTTPS_PROXY = \"http://egress.internal:3128\", NO_PROXY = \"localhost\" }\n")
+	w := newWorld(t, "archs = [\"arm64\"]\nenv = { HTTPS_PROXY = \"http://egress.internal:3128\", NO_PROXY = \"localhost\", MULTI = \"a\\nb\\tc\" }\n")
 	w.ok("build")
 	w.ok("publish")
 	created := decode[sandboxOut](t, w.ok("new"))
-	want := map[string]string{"HTTPS_PROXY": "http://egress.internal:3128", "NO_PROXY": "localhost"}
+	want := map[string]string{"HTTPS_PROXY": "http://egress.internal:3128", "NO_PROXY": "localhost", "MULTI": "a\nb\tc"}
 	if got := launchedEnv(t, w); len(got) != 1 || !maps.Equal(got[0], want) {
 		t.Errorf("launched with env %v; want %v", got, want)
 	}
@@ -1178,6 +1178,17 @@ func TestProviderEnvRefusesABadName(t *testing.T) {
 		if stderr := w.fails("ls"); !strings.Contains(stderr, "providers.fake.env") {
 			t.Errorf("%s = %q; want providers.fake.env named", table, stderr)
 		}
+	}
+}
+
+func TestProviderEnvRefusesAValueWithANUL(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\nenv = { TOKEN = \"hunter2\\u0000x\" }\n")
+	stderr := w.fails("ls")
+	if !strings.Contains(stderr, "providers.fake.env.TOKEN") || !strings.Contains(stderr, "NUL") {
+		t.Errorf("env value with a NUL = %q; want providers.fake.env.TOKEN and NUL named", stderr)
+	}
+	if strings.Contains(stderr, "hunter2") {
+		t.Errorf("the refusal printed the value: %q", stderr)
 	}
 }
 
