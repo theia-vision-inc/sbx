@@ -40,7 +40,6 @@ func (e *Error) Error() string {
 
 func (e *Error) Unwrap() error { return e.Err }
 
-// SeedError is the agent's report that its seed failed, with the exit code and last output line; no later poll changes it.
 type SeedError struct {
 	Message string
 }
@@ -170,8 +169,7 @@ func (c *Client) health(ctx context.Context, op string) (health, error) {
 	return h, nil
 }
 
-// Prepared reports whether the agent has seeded and passed its ready check since boot, with or without a launch config,
-// and returns a *SeedError once its seed has failed.
+// Prepared reports whether the agent has seeded and passed its ready check since boot, with or without a launch config.
 func (c *Client) Prepared(ctx context.Context) (bool, error) {
 	h, err := c.health(ctx, "prepared")
 	if err == nil && h.SeedError != "" {
