@@ -122,7 +122,7 @@ func (f *fakeVercel) bySession(id string) *fakeSandbox {
 
 func (f *fakeVercel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
-	stall := f.stallPrepared && r.Method == http.MethodGet && r.URL.Path == "/v2/sandboxes/"+prepared
+	stall := f.stallPrepared && r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v2/sandboxes/"+prepared+"-")
 	f.mu.Unlock()
 	if stall {
 		<-r.Context().Done()
@@ -281,6 +281,12 @@ func (f *fakeVercel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// unprepare leaves the image key with no prepare sandbox and no snapshot.
+func (f *fakeVercel) unprepare() {
+	f.snapshots = nil
+	delete(f.sandboxes, prepared)
+}
+
 func (f *fakeVercel) apiCalls() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -379,7 +385,8 @@ func harness(t *testing.T) (*Provider, *fakeVercel, *fakeAgent) {
 	fake := &fakeVercel{
 		agent:     agent,
 		agentURL:  agentServer.URL,
-		sandboxes: map[string]*fakeSandbox{},
+		sandboxes: map[string]*fakeSandbox{prepared: {Name: prepared, Status: "stopped", Tags: map[string]string{"sbx-repository": "theia", "sbx-key": string(key)}}},
+		order:     []string{prepared},
 		snapshots: []fakeSnapshot{{ID: "snap_ready", Sandbox: prepared, Status: "created"}},
 	}
 	api := httptest.NewServer(fake)
@@ -567,8 +574,8 @@ func TestTheiaCasesThroughTheInterface(t *testing.T) {
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
-	if len(list) != 2 || list[0].ID != id || list[1].ID != second.ID || list[0].Image != key || list[0].State != provider.StateRunning {
-		t.Fatalf("List = %+v, want %s and %s", list, id, second.ID)
+	if len(list) != 3 || list[0].ID != prepared || list[0].State != provider.StateSuspended || list[1].ID != id || list[2].ID != second.ID || list[1].Image != key || list[1].State != provider.StateRunning {
+		t.Fatalf("List = %+v, want the prepare sandbox, %s and %s", list, id, second.ID)
 	}
 
 	if err := sbx.Terminate(ctx, id); err != nil {
@@ -724,7 +731,7 @@ func TestLaunchErrorKeepsVercelsCodeAndMessage(t *testing.T) {
 func TestLaunchWaitsForVCRToPrepareTheImage(t *testing.T) {
 	out := logs(t)
 	p, fake, _ := harness(t)
-	fake.snapshots = nil
+	fake.unprepare()
 	fake.createErrs = []int{http.StatusBadRequest, http.StatusBadRequest}
 	if _, err := p.Launch(context.Background(), theiaOptions(t)); err != nil {
 		t.Fatalf("Launch: %v", err)
@@ -739,7 +746,7 @@ func TestLaunchWaitsForVCRToPrepareTheImage(t *testing.T) {
 
 	p, fake, _ = harness(t)
 	p.ready = 30 * time.Millisecond
-	fake.snapshots = nil
+	fake.unprepare()
 	fake.createErrs = make([]int, 1000)
 	for i := range fake.createErrs {
 		fake.createErrs[i] = http.StatusBadRequest
@@ -759,17 +766,17 @@ func TestLaunchDeletesASandboxThatNeverGetsReady(t *testing.T) {
 	if err == nil {
 		t.Fatal("Launch succeeded with an agent that is never ready")
 	}
-	if len(fake.deleted) != 1 || fake.deleted[0] != fake.order[0] {
-		t.Fatalf("deleted = %v, want the launched sandbox %s", fake.deleted, fake.order[0])
+	if len(fake.deleted) != 1 || fake.deleted[0] != fake.order[1] {
+		t.Fatalf("deleted = %v, want the launched sandbox %s", fake.deleted, fake.order[1])
 	}
-	if !strings.Contains(out.String(), `"msg":"Abandoned a sandbox that never got ready","sandbox_id":"`+fake.order[0]+`","error":"vercel launch `+fake.order[0]) {
+	if !strings.Contains(out.String(), `"msg":"Abandoned a sandbox that never got ready","sandbox_id":"`+fake.order[1]+`","error":"vercel launch `+fake.order[1]) {
 		t.Errorf("logs = %s, want the deleted sandbox's id and the launch error", out)
 	}
 
 	p, fake, _ = harness(t)
 	fake.dropCreate = true
 	_, err = p.Launch(context.Background(), theiaOptions(t))
-	if err == nil || len(fake.deleted) != 1 || fake.deleted[0] != fake.order[0] {
+	if err == nil || len(fake.deleted) != 1 || fake.deleted[0] != fake.order[1] {
 		t.Fatalf("Launch whose create answer was lost = %v, deleted %v; want an error and the created sandbox %v deleted", err, fake.deleted, fake.order)
 	}
 
@@ -893,7 +900,7 @@ func TestPublishRefusesAnArchitectureAndAMissingImage(t *testing.T) {
 func TestPublishPreparesOnce(t *testing.T) {
 	p, fake, agent := harness(t)
 	registries(t, p)
-	fake.snapshots = nil
+	fake.unprepare()
 	if err := p.Publish(context.Background(), key, "amd64"); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
@@ -901,7 +908,8 @@ func TestPublishPreparesOnce(t *testing.T) {
 		t.Fatalf("creates = %d, want the prepare sandbox", len(fake.creates))
 	}
 	create := fake.creates[0]
-	if create["name"] != prepared || create["image"] != p.cfg.VCR+":"+string(key)+"-amd64" || create["persistent"] != true {
+	name, _ := create["name"].(string)
+	if !strings.HasPrefix(name, prepared+"-") || len(name) != len(prepared)+9 || create["image"] != p.cfg.VCR+":"+string(key)+"-amd64" || create["persistent"] != true {
 		t.Errorf("prepare create name/image/persistent = %v %v %v", create["name"], create["image"], create["persistent"])
 	}
 	env, _ := create["env"].(map[string]any)
@@ -909,8 +917,8 @@ func TestPublishPreparesOnce(t *testing.T) {
 	if env["SBX_LAUNCH"] != nil || len(token) < 32 || len(env) != 1 {
 		t.Errorf("prepare create env = %v, want only a fresh SBX_AGENT_TOKEN and no launch config", env)
 	}
-	if tags, _ := create["tags"].(map[string]any); len(tags) != 0 {
-		t.Errorf("prepare create tags = %v, want none, so the token is nowhere but the env", tags)
+	if tags, _ := create["tags"].(map[string]any); fmt.Sprint(tags) != "map[sbx-key:"+string(key)+" sbx-repository:theia]" {
+		t.Errorf("prepare create tags = %v, want the repository and key only, so the token is nowhere but the env", tags)
 	}
 	if len(agent.prepAuths) == 0 || slices.ContainsFunc(agent.prepAuths, func(h string) bool { return h != token }) {
 		t.Errorf("prepare healthz tokens = %v, want every poll to carry %q", agent.prepAuths, token)
@@ -924,7 +932,7 @@ func TestPublishPreparesOnce(t *testing.T) {
 	if len(fake.snapshotsTaken) != 1 || fake.snapshotsTaken[0]["expiration"] != float64((30*24*time.Hour).Milliseconds()) {
 		t.Errorf("snapshots taken = %v, want one expiring in 30 days, in ms", fake.snapshotsTaken)
 	}
-	if s := fake.sandboxes[prepared]; s == nil || s.Status != "stopped" {
+	if s := fake.sandboxes[name]; s == nil || s.Status != "stopped" {
 		t.Errorf("prepare sandbox = %+v, want it kept and stopped", s)
 	}
 
@@ -961,14 +969,13 @@ func TestLaunchCreatesFromTheSnapshot(t *testing.T) {
 func TestLaunchPreparesWhenTheSnapshotIsGone(t *testing.T) {
 	p, fake, _ := harness(t)
 	fake.snapshots = nil
-	fake.sandboxes[prepared] = &fakeSandbox{Name: prepared, Status: "stopped"}
 	if _, err := p.Launch(context.Background(), theiaOptions(t)); err != nil {
 		t.Fatalf("Launch: %v", err)
 	}
 	if fmt.Sprint(fake.deleted) != "["+prepared+"]" {
 		t.Errorf("deleted = %v, want the snapshotless prepare sandbox replaced", fake.deleted)
 	}
-	if len(fake.creates) != 2 || fake.creates[0]["name"] != prepared {
+	if len(fake.creates) != 2 || !strings.HasPrefix(fake.creates[0]["name"].(string), prepared+"-") {
 		t.Fatalf("creates = %v, want the prepare sandbox then the launched one", fake.creates)
 	}
 	if fmt.Sprint(fake.creates[1]["source"]) != "map[snapshotId:snap_01 type:snapshot]" {
@@ -976,17 +983,75 @@ func TestLaunchPreparesWhenTheSnapshotIsGone(t *testing.T) {
 	}
 }
 
+func TestPrepareWaitsForAnotherPrepareOfTheKeyAndUsesItsSnapshot(t *testing.T) {
+	p, fake, _ := harness(t)
+	fake.unprepare()
+	running := prepared + "-0a0b0c0d"
+	fake.sandboxes[running] = &fakeSandbox{Name: running, Status: "running", Tags: map[string]string{"sbx-repository": "theia", "sbx-key": string(key)}}
+	fake.order = append(fake.order, running)
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		fake.snapshots = append(fake.snapshots, fakeSnapshot{ID: "snap_other", Sandbox: running, Status: "created"})
+		fake.sandboxes[running].Status = "stopped"
+	}()
+	if _, err := p.Launch(context.Background(), theiaOptions(t)); err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	if len(fake.deleted) != 0 || len(fake.creates) != 1 {
+		t.Fatalf("deleted %v and created %d sandboxes, want the other prepare left alone and only the launch created", fake.deleted, len(fake.creates))
+	}
+	if fmt.Sprint(fake.creates[0]["source"]) != "map[snapshotId:snap_other type:snapshot]" {
+		t.Errorf("launch create source = %v, want the other prepare's snapshot", fake.creates[0]["source"])
+	}
+
+	p, fake, _ = harness(t)
+	registries(t, p)
+	fake.unprepare()
+	fake.sandboxes[running] = &fakeSandbox{Name: running, Status: "running", Tags: map[string]string{"sbx-repository": "theia", "sbx-key": string(key)}}
+	fake.order = append(fake.order, running)
+	p.prepareTimeout, p.ready = 30*time.Millisecond, 20*time.Millisecond
+	err := p.Publish(context.Background(), key, "amd64")
+	if got := providerError(t, err); got.Op != "publish" || !strings.Contains(got.Error(), "still running after 50ms; retry once it finishes") {
+		t.Fatalf("Publish = %v, want a retryable refusal naming the wait", err)
+	}
+	if len(fake.deleted) != 0 || len(fake.creates) != 0 {
+		t.Errorf("deleted %v and created %d sandboxes, want the running prepare left alone", fake.deleted, len(fake.creates))
+	}
+}
+
+func TestPrepareDeletesOnlyStoppedPrepareSandboxesWithoutASnapshot(t *testing.T) {
+	p, fake, _ := harness(t)
+	fake.unprepare()
+	add := func(name, status string, key build.ImageKey) {
+		fake.sandboxes[name] = &fakeSandbox{Name: name, Status: status, Tags: map[string]string{"sbx-repository": "theia", "sbx-key": string(key)}}
+		fake.order = append(fake.order, name)
+	}
+	add("sbx-prepared-fedcba9876543210-expired", "stopped", otherKey)
+	add("sbx-prepared-fedcba9876543210-kept", "stopped", otherKey)
+	add("sbx-prepared-fedcba9876543210-running", "running", otherKey)
+	add("sbx-0123456789abcdef", "stopped", key)
+	fake.snapshots = []fakeSnapshot{{ID: "snap_other", Sandbox: "sbx-prepared-fedcba9876543210-kept", Status: "created"}}
+	if _, err := p.Launch(context.Background(), theiaOptions(t)); err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	if fmt.Sprint(fake.deleted) != "[sbx-prepared-fedcba9876543210-expired]" {
+		t.Errorf("deleted = %v, want only the stopped prepare sandbox without a snapshot", fake.deleted)
+	}
+}
+
 func TestPublishFailsWhenPrepareTimesOut(t *testing.T) {
 	p, fake, agent := harness(t)
 	registries(t, p)
-	fake.snapshots = nil
+	fake.unprepare()
 	agent.unprepared = true
 	p.prepareTimeout = 50 * time.Millisecond
 	err := p.Publish(context.Background(), key, "amd64")
 	if got := providerError(t, err); got.Op != "publish" || !strings.Contains(got.Error(), "not prepared within 50ms") {
 		t.Fatalf("Publish = %v, want the prepare timeout named", err)
 	}
-	if fmt.Sprint(fake.deleted) != "["+prepared+"]" || len(fake.snapshotsTaken) != 0 {
+	if fmt.Sprint(fake.deleted) != fmt.Sprintf("[%s]", fake.creates[0]["name"]) || len(fake.snapshotsTaken) != 0 {
 		t.Errorf("deleted %v and took %d snapshots, want the prepare sandbox deleted and no snapshot", fake.deleted, len(fake.snapshotsTaken))
 	}
 }
@@ -994,7 +1059,7 @@ func TestPublishFailsWhenPrepareTimesOut(t *testing.T) {
 func TestEachPrepareGetsItsOwnToken(t *testing.T) {
 	p, fake, _ := harness(t)
 	registries(t, p)
-	fake.snapshots = nil
+	fake.unprepare()
 	if err := p.Publish(context.Background(), key, "amd64"); err != nil {
 		t.Fatalf("first Publish: %v", err)
 	}
@@ -1019,13 +1084,13 @@ func TestEachPrepareGetsItsOwnToken(t *testing.T) {
 func TestPublishDeletesThePrepareWhenVercelRejectsTheSnapshot(t *testing.T) {
 	p, fake, _ := harness(t)
 	registries(t, p)
-	fake.snapshots = nil
+	fake.unprepare()
 	fake.rejectSnapshot = true
 	err := p.Publish(context.Background(), key, "amd64")
 	if got := providerError(t, err); got.Op != "publish" || got.Code != "snapshot_failed" {
 		t.Fatalf("Publish = %v, want Vercel's snapshot_failed", err)
 	}
-	if fmt.Sprint(fake.deleted) != "["+prepared+"]" || len(fake.snapshots) != 0 {
+	if fmt.Sprint(fake.deleted) != fmt.Sprintf("[%s]", fake.creates[0]["name"]) || len(fake.snapshots) != 0 {
 		t.Errorf("deleted %v and kept snapshots %v, want the prepare sandbox deleted and no snapshot", fake.deleted, fake.snapshots)
 	}
 }
@@ -1033,7 +1098,7 @@ func TestPublishDeletesThePrepareWhenVercelRejectsTheSnapshot(t *testing.T) {
 func TestPublishNamesThePrepareTimeoutWhenItEndsDuringAStatusRequest(t *testing.T) {
 	p, fake, _ := harness(t)
 	registries(t, p)
-	fake.snapshots = nil
+	fake.unprepare()
 	fake.stallPrepared = true
 	p.prepareTimeout = 50 * time.Millisecond
 	err := p.Publish(context.Background(), key, "amd64")

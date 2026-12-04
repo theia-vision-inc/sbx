@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -32,19 +33,20 @@ import (
 )
 
 const (
-	providerName  = "vercel"
-	arch          = "amd64"
-	agentPort     = 19080
-	maxSession    = 24 * time.Hour
-	minSnapshot   = 24 * time.Hour
-	keptPrepared  = 30 * 24 * time.Hour
-	prepareWait   = 40 * time.Minute
-	launchEnv     = "SBX_LAUNCH"
-	tokenEnv      = "SBX_AGENT_TOKEN"
-	tagRepository = "sbx-repository"
-	tagKey        = "sbx-key"
-	tagToken      = "sbx-agent-token"
-	startScript   = `mkdir -p /run/sbx && (umask 077 && printf '%s' "$SBX_LAUNCH" > /run/sbx/launch.json) && unset SBX_LAUNCH && exec "$@"`
+	providerName   = "vercel"
+	arch           = "amd64"
+	agentPort      = 19080
+	maxSession     = 24 * time.Hour
+	minSnapshot    = 24 * time.Hour
+	keptPrepared   = 30 * 24 * time.Hour
+	prepareWait    = 40 * time.Minute
+	launchEnv      = "SBX_LAUNCH"
+	tokenEnv       = "SBX_AGENT_TOKEN"
+	tagRepository  = "sbx-repository"
+	tagKey         = "sbx-key"
+	tagToken       = "sbx-agent-token"
+	preparedPrefix = "sbx-prepared-"
+	startScript    = `mkdir -p /run/sbx && (umask 077 && printf '%s' "$SBX_LAUNCH" > /run/sbx/launch.json) && unset SBX_LAUNCH && exec "$@"`
 )
 
 // Config is the CLI config's [providers.vercel] table; Repo is needed only to publish, Agent defaults to
@@ -322,25 +324,73 @@ func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch st
 }
 
 func preparedName(key build.ImageKey) string {
-	return "sbx-prepared-" + string(key)[:16]
+	suffix := make([]byte, 4)
+	_, _ = rand.Read(suffix)
+	return preparedPrefix + string(key)[:16] + "-" + hex.EncodeToString(suffix)
 }
 
-// prepare returns the latest snapshot of the image key's prepared sandbox. When it has none, prepare boots the VCR
-// image with SBX_AGENT_TOKEN set, which starts the agent prepared, and no launch config, waits for the seed and ready check, and snapshots it.
+// prepare returns the latest snapshot of one of the image key's prepare sandboxes, waiting while another caller's
+// prepare of the key runs. When there is none, prepare deletes every stopped prepare sandbox of the repository left
+// without a snapshot, boots the VCR image under a fresh name with SBX_AGENT_TOKEN set, which starts the agent
+// prepared, and no launch config, waits for the seed and ready check, and snapshots it.
 func (p *Provider) prepare(ctx context.Context, op string, key build.ImageKey) (string, error) {
+	waiting, cancel := context.WithTimeout(ctx, p.prepareTimeout+p.ready)
+	defer cancel()
+	waited := false
+	var prepares []provider.Sandbox
+	for {
+		sandboxes, err := p.list(ctx, op)
+		if err != nil {
+			return "", err
+		}
+		prepares = slices.DeleteFunc(sandboxes, func(s provider.Sandbox) bool { return !strings.HasPrefix(s.ID, preparedPrefix) })
+		running := ""
+		for _, s := range prepares {
+			if s.Image != key {
+				continue
+			}
+			if s.State != provider.StateSuspended {
+				running = s.ID
+				continue
+			}
+			if snapshot, err := p.latestSnapshot(ctx, op, s.ID); err != nil || snapshot != "" {
+				return snapshot, err
+			}
+		}
+		if running == "" {
+			break
+		}
+		if !waited {
+			slog.InfoContext(ctx, "Waiting for another prepare of the image key", "sandbox_id", running)
+			waited = true
+		}
+		if err := sleep(waiting, p.poll); err != nil {
+			if ctx.Err() != nil {
+				return "", fail(op, running, ctx.Err())
+			}
+			return "", refuse(op, running, "another prepare of image key %s is still running after %s; retry once it finishes", key, p.prepareTimeout+p.ready)
+		}
+	}
+	for _, s := range prepares {
+		if s.State != provider.StateSuspended {
+			continue
+		}
+		snapshot, err := p.latestSnapshot(ctx, op, s.ID)
+		if err == nil && snapshot == "" {
+			err = p.remove(ctx, op, s.ID)
+		}
+		if err != nil {
+			return "", err
+		}
+	}
 	name := preparedName(key)
-	if snapshot, err := p.latestSnapshot(ctx, op, name); err != nil || snapshot != "" {
-		return snapshot, err
-	}
-	if err := p.remove(ctx, op, name); err != nil {
-		return "", err
-	}
 	started := time.Now()
 	slog.InfoContext(ctx, "Preparing the image's seeded snapshot", "sandbox_id", name, "image", p.image(key))
 	prepareToken := token()
 	req := p.newRequest(name)
 	req.Image = p.image(key)
 	req.Env = map[string]string{tokenEnv: prepareToken}
+	req.Tags = map[string]string{tagRepository: p.repository(), tagKey: string(key)}
 	req.Timeout = min(p.prepareTimeout+p.ready, maxSession).Milliseconds()
 	req.SnapshotExpiration = keptPrepared.Milliseconds()
 	created, err := p.create(ctx, op, req)
@@ -613,8 +663,12 @@ func (p *Provider) Get(ctx context.Context, id string) (*provider.Sandbox, error
 	return &sandbox, nil
 }
 
-// List returns the sandboxes of the configured VCR repository, running and suspended.
+// List returns the sandboxes of the configured VCR repository, running and suspended, its prepare sandboxes included.
 func (p *Provider) List(ctx context.Context) ([]provider.Sandbox, error) {
+	return p.list(ctx, "list")
+}
+
+func (p *Provider) list(ctx context.Context, op string) ([]provider.Sandbox, error) {
 	sandboxes := []provider.Sandbox{}
 	query := url.Values{"project": {p.project}, "tags": {tagRepository + ":" + p.repository()}}
 	for {
@@ -625,7 +679,7 @@ func (p *Provider) List(ctx context.Context) ([]provider.Sandbox, error) {
 			} `json:"pagination"`
 		}
 		if err := p.call(ctx, http.MethodGet, "/v2/sandboxes", query, nil, &page); err != nil {
-			return nil, fail("list", "", err)
+			return nil, fail(op, "", err)
 		}
 		for _, s := range page.Sandboxes {
 			sandboxes = append(sandboxes, toSandbox(s))
