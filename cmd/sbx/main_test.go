@@ -36,6 +36,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/theia-vision-inc/sbx/agent"
+	"github.com/theia-vision-inc/sbx/provider"
 	"github.com/theia-vision-inc/sbx/spec"
 )
 
@@ -1219,5 +1220,40 @@ func TestProviderEnvRefusedOnRecreateKeepsTheOriginal(t *testing.T) {
 	}
 	if listed := decode[[]sandboxOut](t, w.ok("ls")); len(listed) != 1 || listed[0].ID != created.ID || listed[0].State != "running" {
 		t.Errorf("ls after a refused recreate = %+v; want %s still running", listed, created.ID)
+	}
+}
+
+//----//
+// TESTS FOR resolveAcross (a failed lookup is told apart from an unknown name)
+//----//
+
+func TestResolveAcrossTellsAFailedLookupFromAnUnknownName(t *testing.T) {
+	gone := func(context.Context, string, int) (provider.Route, error) {
+		return provider.Route{}, &provider.NotFoundError{ID: "web-abc.sbx.test"}
+	}
+	denied := &provider.Error{Provider: "lambda-microvm", Op: "route", ID: "abc", Code: "AccessDeniedException", Message: "not authorized"}
+	fails := func(context.Context, string, int) (provider.Route, error) { return provider.Route{}, denied }
+	serves := func(context.Context, string, int) (provider.Route, error) {
+		return provider.Route{Endpoint: "tcp://127.0.0.1:1"}, nil
+	}
+	log := slog.New(slog.DiscardHandler)
+	names := []string{"a", "b"}
+	cases := []struct {
+		test      string
+		resolvers []func(context.Context, string, int) (provider.Route, error)
+		err       error
+		endpoint  string
+	}{
+		{"unknown everywhere", []func(context.Context, string, int) (provider.Route, error){gone, gone}, nil, ""},
+		{"one provider failed", []func(context.Context, string, int) (provider.Route, error){gone, fails}, denied, ""},
+		{"a later provider serves", []func(context.Context, string, int) (provider.Route, error){fails, serves}, nil, "tcp://127.0.0.1:1"},
+	}
+	for _, c := range cases {
+		t.Run(c.test, func(t *testing.T) {
+			route, err := resolveAcross(log, names, c.resolvers)(context.Background(), "web-abc.sbx.test", 443)
+			if err != c.err || route.Endpoint != c.endpoint {
+				t.Errorf("got route %q and error %v; want %q and %v", route.Endpoint, err, c.endpoint, c.err)
+			}
+		})
 	}
 }

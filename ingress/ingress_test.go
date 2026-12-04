@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
@@ -378,6 +379,41 @@ func TestRefusedConnectionsClose(t *testing.T) {
 				t.Fatal("the guest was dialed, want the connection closed before forwarding")
 			}
 		})
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestFailedRouteLookupLogsItsCauseAsAWarning(t *testing.T) {
+	logs := &syncBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	public := newCA(t, "public")
+	table := &routes{err: errors.New("lambda-microvm route mvm-1: AccessDeniedException: not authorized")}
+	in := start(t, ingress.Config{Certs: wildcard(t, public), Resolve: table.resolve})
+	wantClosed(t, in.front, "web-abc."+domain, public.pool)
+	deadline := time.Now().Add(3 * time.Second)
+	for !strings.Contains(logs.String(), "AccessDeniedException") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if out := logs.String(); !strings.Contains(out, "level=WARN") || !strings.Contains(out, "AccessDeniedException") {
+		t.Fatalf("the failed lookup logged %q, want a warning carrying the provider error", out)
 	}
 }
 
