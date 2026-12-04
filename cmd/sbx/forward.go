@@ -2,12 +2,18 @@ package main
 
 import (
 	"context"
+	"io"
 	"net"
 	"strconv"
+	"sync"
+	"time"
 
 	"github.com/theia-vision-inc/sbx/ingress"
 	"github.com/theia-vision-inc/sbx/ingress/bridge"
+	"github.com/theia-vision-inc/sbx/provider"
 )
+
+const forwardGrace = 5 * time.Second
 
 func forwardCommand(ctx context.Context, s *session, args []string) error {
 	s.flagSet()
@@ -42,29 +48,79 @@ func forwardCommand(ctx context.Context, s *session, args []string) error {
 	}{l.Addr().String()}); err != nil {
 		return err
 	}
+	conns, closeConns := context.WithCancel(context.WithoutCancel(ctx))
+	defer closeConns()
+	f := &forward{p: p, id: id, port: port}
+	var open sync.WaitGroup
 	for {
 		conn, err := l.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil
+				break
 			}
-			return err
+			s.log.WarnContext(ctx, "Forward could not accept a connection and retries in a second", "error", err)
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+			}
+			continue
 		}
-		go func() {
+		open.Go(func() {
 			defer conn.Close()
-			route, err := p.Route(ctx, id, port)
-			if err != nil {
-				s.log.WarnContext(ctx, "Forward could not get a route", "id", id, "port", port, "error", err)
-				return
-			}
-			upstream, err := ingress.Dial(ctx, route)
+			upstream, err := f.dial(conns)
 			if err != nil {
 				s.log.WarnContext(ctx, "Forward could not reach the guest port", "id", id, "port", port, "error", err)
 				return
 			}
 			defer upstream.Close()
-			defer context.AfterFunc(ctx, func() { conn.Close(); upstream.Close() })()
+			defer context.AfterFunc(conns, func() { conn.Close(); upstream.Close() })()
 			bridge.Splice(conn, upstream)
-		}()
+		})
 	}
+	grace := time.AfterFunc(forwardGrace, func() {
+		s.log.WarnContext(ctx, "Forward closed the connections still open after its grace", "grace", forwardGrace.String())
+		closeConns()
+	})
+	open.Wait()
+	grace.Stop()
+	return nil
+}
+
+type forward struct {
+	p    provider.Provider
+	id   string
+	port int
+
+	mu    sync.Mutex
+	route provider.Route
+	gen   int
+}
+
+func (f *forward) dial(ctx context.Context) (io.ReadWriteCloser, error) {
+	route, gen, err := f.routeAfter(ctx, 0)
+	if err != nil {
+		return nil, err
+	}
+	if conn, err := ingress.Dial(ctx, route); err == nil {
+		return conn, nil
+	}
+	if route, _, err = f.routeAfter(ctx, gen); err != nil {
+		return nil, err
+	}
+	return ingress.Dial(ctx, route)
+}
+
+func (f *forward) routeAfter(ctx context.Context, stale int) (provider.Route, int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.gen > stale {
+		return f.route, f.gen, nil
+	}
+	route, err := f.p.Route(ctx, f.id, f.port)
+	if err != nil {
+		return provider.Route{}, 0, err
+	}
+	f.route = route
+	f.gen++
+	return route, f.gen, nil
 }
