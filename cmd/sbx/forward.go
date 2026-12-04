@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"io"
 	"net"
 	"strconv"
 	"sync"
 	"time"
 
 	"github.com/theia-vision-inc/sbx/ingress"
+	"github.com/theia-vision-inc/sbx/ingress/bridge"
 	"github.com/theia-vision-inc/sbx/provider"
 )
 
@@ -72,7 +74,7 @@ func forwardCommand(ctx context.Context, s *session, args []string) error {
 			}
 			defer upstream.Close()
 			defer context.AfterFunc(conns, func() { conn.Close(); upstream.Close() })()
-			ingress.Splice(conn, upstream)
+			bridge.Splice(conn, upstream)
 		})
 	}
 	grace := time.AfterFunc(forwardGrace, func() {
@@ -94,7 +96,7 @@ type forward struct {
 	gen   int
 }
 
-func (f *forward) dial(ctx context.Context) (net.Conn, error) {
+func (f *forward) dial(ctx context.Context) (io.ReadWriteCloser, error) {
 	route, gen, err := f.routeAfter(ctx, 0)
 	if err != nil {
 		return nil, err
