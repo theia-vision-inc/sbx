@@ -317,6 +317,16 @@ func TestSeedRunsOnceAndAMarkedStateSkipsIt(t *testing.T) {
 	}
 }
 
+func TestFailedSeedLogsTheOutputTailNamingTheStep(t *testing.T) {
+	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
+	s.Seed = []string{"sh", "-c", "echo step migrate; echo step pulumi up; echo grep found nothing >&2; exit 1"}
+	sb, _ := bootHandle(t, prepareConfig(t, s))
+	eventually(t, "the failed seed logged", func() bool { return strings.Contains(sb.log.String(), "Seed failed") })
+	if !strings.Contains(sb.log.String(), "step pulumi up") {
+		t.Errorf("agent log = %q; want the seed's output tail, not only its last line", sb.log.String())
+	}
+}
+
 func TestFailedSeedLeavesTheSandboxNeitherPreparedNorReady(t *testing.T) {
 	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
 	s.Seed = []string{"sh", "-c", "echo the database is down >&2; exit 2"}
@@ -328,7 +338,7 @@ func TestFailedSeedLeavesTheSandboxNeitherPreparedNorReady(t *testing.T) {
 		t.Error("Prepared after a failed seed")
 	}
 	if !strings.Contains(sb.log.String(), "the database is down") || !strings.Contains(sb.log.String(), "exit_code=2") {
-		t.Errorf("agent log = %q; want the seed's exit code and last output line", sb.log.String())
+		t.Errorf("agent log = %q; want the seed's exit code and output", sb.log.String())
 	}
 	if _, err := os.Stat(filepath.Join(cfg.State, "seeded")); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("the seed marker after a failed seed = %v; want none", err)
