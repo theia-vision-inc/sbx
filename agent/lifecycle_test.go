@@ -319,11 +319,15 @@ func TestSeedRunsOnceAndAMarkedStateSkipsIt(t *testing.T) {
 
 func TestFailedSeedLogsTheOutputTailNamingTheStep(t *testing.T) {
 	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
-	s.Seed = []string{"sh", "-c", "echo step migrate; echo step pulumi up; echo grep found nothing >&2; exit 1"}
+	s.Seed = []string{"sh", "-c", "echo step migrate; head -c 5000 /dev/zero | tr '\\0' x; echo; echo step pulumi up; echo grep found nothing >&2; exit 1"}
 	sb, _ := bootHandle(t, prepareConfig(t, s))
 	eventually(t, "the failed seed logged", func() bool { return strings.Contains(sb.log.String(), "Seed failed") })
-	if !strings.Contains(sb.log.String(), "step pulumi up") {
-		t.Errorf("agent log = %q; want the seed's output tail, not only its last line", sb.log.String())
+	log := sb.log.String()
+	if !strings.Contains(log, "step pulumi up") || !strings.Contains(log, "grep found nothing") {
+		t.Errorf("agent log = %q; want the seed's output tail, not only its last line", log)
+	}
+	if strings.Contains(log, "step migrate") {
+		t.Errorf("agent log = %q; want only the last 4 KiB of the seed's output", log)
 	}
 }
 
@@ -415,6 +419,9 @@ func TestFailedLoadFailsBoot(t *testing.T) {
 	t.Setenv("FAKE_DOCKER_FAIL_LOAD", "1")
 	sb := boot(t, pullingConfig(t))
 	eventually(t, "the failed load logged", func() bool { return strings.Contains(sb.log.String(), "Image load failed") })
+	if log := sb.log.String(); !strings.Contains(log, "no such file") || strings.Contains(log, "Loading layer") {
+		t.Errorf("agent log = %q; want only the last line of docker's stderr", log)
+	}
 	time.Sleep(700 * time.Millisecond)
 	if calls := sb.docker.read(t, "calls"); slices.Contains(calls, "seed") {
 		t.Errorf("calls = %q; want no seed after a failed load", calls)
