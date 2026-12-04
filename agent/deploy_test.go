@@ -625,6 +625,15 @@ func TestDeployRemovesAFileWhoseNameIsNotUTF8(t *testing.T) {
 	if exists(t, filepath.Join(sb.dir, name)) {
 		t.Errorf("%q survived a deploy whose commit deleted it", name)
 	}
+	if err := deployFiles(t, sb, "rev-3", file(filepath.Join(name, "sub", "x.txt"), "x")); err != nil {
+		t.Fatalf("third Deploy = %v", err)
+	}
+	if err := deployFiles(t, sb, "rev-4", file(name, "now a file")); err != nil {
+		t.Fatalf("fourth Deploy, replacing a directory whose name is not UTF-8 = %v", err)
+	}
+	if got := readFile(t, filepath.Join(sb.dir, name)); got != "now a file" {
+		t.Errorf("%q = %q; want the file the commit holds", name, got)
+	}
 }
 
 func TestDeployReplacesADeliveredDirectoryWithAFileAndBack(t *testing.T) {
@@ -808,5 +817,79 @@ func TestDeployTouchesNothingWhenTheArchiveIsTruncated(t *testing.T) {
 	}
 	if !exists(t, filepath.Join(sb.dir, "b.txt")) {
 		t.Errorf("b.txt is gone; the truncated archive removed what rev-1 delivered")
+	}
+}
+
+func TestDeployKeepsAServiceFileUnderASymlinkTheCommitReplaces(t *testing.T) {
+	sb := boot(t, config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})))
+	waitReady(t, sb)
+	if err := deployFiles(t, sb, "rev-1", file("d/f", "delivered")); err != nil {
+		t.Fatalf("first Deploy = %v", err)
+	}
+	if err := os.RemoveAll(filepath.Join(sb.dir, "d")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(sb.dir, "svc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sb.dir, "svc/f"), []byte("service"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("svc", filepath.Join(sb.dir, "d")); err != nil {
+		t.Fatal(err)
+	}
+	if err := deployFiles(t, sb, "rev-2", file("d", "now a file")); err != nil {
+		t.Fatalf("second Deploy = %v", err)
+	}
+	if got := readFile(t, filepath.Join(sb.dir, "svc/f")); got != "service" {
+		t.Errorf("svc/f = %q; want the service's file untouched", got)
+	}
+	if got := readFile(t, filepath.Join(sb.dir, "d")); got != "now a file" {
+		t.Errorf("d = %q; want the file that replaced the symlink", got)
+	}
+}
+
+func TestDeployThatFailsKeepsTheFilesItsCommitDropped(t *testing.T) {
+	cfg := config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}}))
+	if err := os.WriteFile(filepath.Join(cfg.Dir, "plain"), []byte("image"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sb := boot(t, cfg)
+	waitReady(t, sb)
+	if err := deployFiles(t, sb, "rev-1", file("old.txt", "o")); err != nil {
+		t.Fatalf("first Deploy = %v", err)
+	}
+	if err := deployFiles(t, sb, "rev-2", file("plain/x.txt", "x")); err == nil {
+		t.Fatal("Deploy under an image file succeeded")
+	}
+	if !exists(t, filepath.Join(sb.dir, "old.txt")) {
+		t.Errorf("old.txt is gone; a deploy that failed removed what the running revision delivered")
+	}
+}
+
+func TestDeployRecordsAFileThatFollowsADirectoryEntryOfTheSameName(t *testing.T) {
+	sb := boot(t, config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})))
+	waitReady(t, sb)
+	if err := deployFiles(t, sb, "rev-1", &tar.Header{Name: "x/", Typeflag: tar.TypeDir, Mode: 0o755}, file("x", "file")); err != nil {
+		t.Fatalf("first Deploy = %v", err)
+	}
+	if err := deployFiles(t, sb, "rev-2", file("a.txt", "a")); err != nil {
+		t.Fatalf("second Deploy = %v", err)
+	}
+	if exists(t, filepath.Join(sb.dir, "x")) {
+		t.Errorf("x survived a deploy whose commit deleted it")
+	}
+}
+
+func TestDeployRefusesAnArchiveMissingItsGzipTrailer(t *testing.T) {
+	sb := boot(t, config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})))
+	waitReady(t, sb)
+	body := archive(t, file("a.txt", "a"))
+	err := sb.client.Deploy(context.Background(), "rev", bytes.NewReader(body[:len(body)-8]), io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "not a gzip tar") {
+		t.Fatalf("Deploy without the gzip trailer = %v; want the agent's error", err)
+	}
+	if exists(t, filepath.Join(sb.dir, "a.txt")) {
+		t.Errorf("a.txt was written from an archive missing its trailer")
 	}
 }

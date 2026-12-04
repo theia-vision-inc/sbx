@@ -103,9 +103,12 @@ func (a *Agent) unpack(body io.Reader) error {
 	if _, err := io.Copy(spool, body); err != nil {
 		return fmt.Errorf("the agent could not receive the project files: %v", err)
 	}
-	needs := map[string]bool{}
+	needs, delivered := map[string]bool{}, map[string]bool{}
 	err = entries(spool, func(name string, h *tar.Header, _ io.Reader) error {
 		needs[name] = needs[name] || h.Typeflag == tar.TypeDir
+		if h.Typeflag != tar.TypeDir {
+			delivered[name] = true
+		}
 		for p := filepath.Dir(name); p != "."; p = filepath.Dir(p) {
 			needs[p] = true
 		}
@@ -127,7 +130,7 @@ func (a *Agent) unpack(body io.Reader) error {
 	if err != nil {
 		return err
 	}
-	stuck, err := removeStale(root, dir, previous, needs)
+	stuck, err := removeStale(root, dir, previous, needs, inTheWay)
 	if err != nil {
 		return err
 	}
@@ -135,14 +138,12 @@ func (a *Agent) unpack(body io.Reader) error {
 		return extract(root, dir, name, h, r)
 	})
 	if err == nil {
-		var delivered []string
-		for name, isDir := range needs {
-			if !isDir {
-				delivered = append(delivered, name)
-			}
-		}
-		slices.Sort(delivered)
-		err = a.writeDelivered(delivered)
+		var rest []error
+		rest, err = removeStale(root, dir, previous, needs, unreached)
+		stuck = append(stuck, rest...)
+	}
+	if err == nil {
+		err = a.writeDelivered(slices.Sorted(maps.Keys(delivered)))
 	}
 	return errors.Join(append([]error{err}, stuck...)...)
 }
@@ -159,6 +160,9 @@ func entries(spool io.ReadSeeker, each func(name string, h *tar.Header, r io.Rea
 	for {
 		h, err := archive.Next()
 		if errors.Is(err, io.EOF) {
+			if _, err := io.Copy(io.Discard, gz); err != nil {
+				return fmt.Errorf("the project files are not a gzip tar: %v", err)
+			}
 			return nil
 		}
 		if err != nil {
@@ -233,7 +237,7 @@ func missing(err error) bool {
 	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
 }
 
-func removeStale(root *os.Root, dir string, previous []string, needs map[string]bool) ([]error, error) {
+func removeStale(root *os.Root, dir string, previous []string, needs map[string]bool, stale func(root *os.Root, real string, reached map[string]bool) bool) ([]error, error) {
 	var reached map[string]bool
 	var stuck []error
 	for _, name := range previous {
@@ -246,8 +250,18 @@ func removeStale(root *os.Root, dir string, previous []string, needs map[string]
 				return nil, err
 			}
 		}
-		if err := removeDelivered(root, dir, name, reached); err != nil {
-			stuck = append(stuck, err)
+		real, err := resolve(dir, name)
+		if missing(err) {
+			continue
+		}
+		if err == nil && !stale(root, real, reached) {
+			continue
+		}
+		if err == nil {
+			err = root.Remove(real)
+		}
+		if err != nil && !missing(err) {
+			stuck = append(stuck, failed("remove", name, err))
 		}
 	}
 	return stuck, nil
@@ -271,24 +285,22 @@ func resolveAll(dir string, needs map[string]bool) (map[string]bool, error) {
 	return reached, nil
 }
 
-func removeDelivered(root *os.Root, dir, name string, reached map[string]bool) error {
-	real, err := resolve(dir, name)
-	if missing(err) {
-		return nil
-	}
-	if err != nil {
-		return failed("remove", name, err)
-	}
-	if asDir, ok := reached[real]; ok {
-		info, err := root.Stat(real)
-		if !asDir || err == nil && info.IsDir() {
-			return nil
+func inTheWay(root *os.Root, real string, reached map[string]bool) bool {
+	for p := filepath.Dir(real); p != "."; p = filepath.Dir(p) {
+		if asDir, ok := reached[p]; ok && !asDir {
+			return true
 		}
 	}
-	if err := root.Remove(real); err != nil && !missing(err) {
-		return failed("remove", name, err)
+	if asDir := reached[real]; !asDir {
+		return false
 	}
-	return nil
+	info, err := root.Stat(real)
+	return err != nil || !info.IsDir()
+}
+
+func unreached(_ *os.Root, real string, reached map[string]bool) bool {
+	_, ok := reached[real]
+	return !ok
 }
 
 func entryPath(h *tar.Header) (string, error) {
@@ -361,26 +373,41 @@ func removeExisting(root *os.Root, name string) error {
 	if !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, syscall.EEXIST) {
 		return failed("replace", name, err)
 	}
-	var dirs []string
-	err = fs.WalkDir(root.FS(), filepath.ToSlash(name), func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return failed("inspect", p, err)
-		}
-		if !d.IsDir() {
-			return failed("replace", name, fmt.Errorf("it holds %q, which is not a directory", p))
-		}
-		dirs = append(dirs, filepath.FromSlash(p))
-		return nil
-	})
+	dirs, err := onlyDirectories(root, name)
 	if err != nil {
-		return err
+		return fmt.Errorf("the agent could not replace %q: %v", name, err)
 	}
-	for _, d := range slices.Backward(dirs) {
+	for _, d := range dirs {
 		if err := root.Remove(d); err != nil {
 			return failed("remove", d, err)
 		}
 	}
 	return nil
+}
+
+func onlyDirectories(root *os.Root, name string) ([]string, error) {
+	d, err := root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	children, err := d.ReadDir(-1)
+	d.Close()
+	if err != nil {
+		return nil, err
+	}
+	var dirs []string
+	for _, child := range children {
+		p := filepath.Join(name, child.Name())
+		if !child.IsDir() {
+			return nil, fmt.Errorf("it holds %q, which is not a directory", p)
+		}
+		sub, err := onlyDirectories(root, p)
+		if err != nil {
+			return nil, err
+		}
+		dirs = append(dirs, sub...)
+	}
+	return append(dirs, name), nil
 }
 
 func mkdirAll(root *os.Root, name string) error {
