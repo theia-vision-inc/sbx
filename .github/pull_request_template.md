@@ -16,7 +16,7 @@ None
 
 ## Checklist
 
-- [ ] `./bin/verify` green locally and the docs check (`node ../ai/bin/check-docs.mjs`)
+- [ ] `./bin/verify` green locally and the docs check (`node bin/check-docs.mjs`)
 - [ ] Tests written first and seen failing; a regression test for any fix
 - [ ] Docs updated (README / INDEX / ADR) or `docs-exempt`
 - [ ] No secrets; `go.sum` in sync

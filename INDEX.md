@@ -22,5 +22,6 @@
 | GitHub Actions recipe: publish on push, a sandbox and a comment per pull request | [actions/preview/](actions/preview/README.md) |
 | Decisions | [docs/decisions/](docs/decisions/README.md) |
 | The local and CI gate | [bin/verify](bin/verify) |
+| The docs check, copied from `ai` | [bin/check-docs.mjs](bin/check-docs.mjs) |
 | CI, PR template, dependency updates | [.github/](.github/) |
 | Module and pinned tools | [go.mod](go.mod) |

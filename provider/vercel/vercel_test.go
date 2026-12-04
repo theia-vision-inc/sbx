@@ -304,6 +304,8 @@ type fakeAgent struct {
 	mu         sync.Mutex
 	never      bool
 	unprepared bool
+	seedError  string
+	prepFails  int
 	prepares   int
 	prepToken  string
 	prepAuths  []string
@@ -337,7 +339,12 @@ func (a *fakeAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]bool{"ready": false, "prepared": !a.unprepared})
+		if a.prepFails > 0 {
+			a.prepFails--
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ready": false, "prepared": !a.unprepared && a.seedError == "", "seed_error": a.seedError})
 		return
 	}
 	if len(a.launches) == 0 {
@@ -1328,6 +1335,37 @@ func TestPublishFailsWhenPrepareTimesOut(t *testing.T) {
 	}
 	if fmt.Sprint(fake.deleted) != fmt.Sprintf("[%s]", fake.creates[0]["name"]) || len(fake.snapshotsTaken) != 0 {
 		t.Errorf("deleted %v and took %d snapshots, want the prepare sandbox deleted and no snapshot", fake.deleted, len(fake.snapshotsTaken))
+	}
+}
+
+func TestPublishFailsAtOnceWithTheReasonWhenTheSeedFails(t *testing.T) {
+	p, fake, agent := harness(t)
+	registries(t, p)
+	fake.unprepare()
+	agent.seedError = "Seed exited with code 2: the database is down"
+	err := p.Publish(context.Background(), key, "amd64")
+	name := fake.creates[0]["name"]
+	if got := providerError(t, err); got.Op != "publish" || got.Error() != fmt.Sprintf("vercel publish %s: Seed exited with code 2: the database is down", name) {
+		t.Fatalf("Publish = %v, want the seed's exit code and last output line", err)
+	}
+	if len(agent.prepAuths) != 1 {
+		t.Errorf("polled the prepare's /healthz %d times, want it to stop at the first seed error", len(agent.prepAuths))
+	}
+	if fmt.Sprint(fake.deleted) != fmt.Sprintf("[%s]", name) || len(fake.snapshotsTaken) != 0 {
+		t.Errorf("deleted %v and took %d snapshots, want the prepare sandbox deleted and no snapshot", fake.deleted, len(fake.snapshotsTaken))
+	}
+}
+
+func TestPublishSnapshotsAfterATransientPrepareHealthError(t *testing.T) {
+	p, fake, agent := harness(t)
+	registries(t, p)
+	fake.snapshots = nil
+	agent.prepFails = 1
+	if err := p.Publish(context.Background(), key, "amd64"); err != nil {
+		t.Fatalf("Publish = %v, want the prepare to recover from a 502", err)
+	}
+	if len(agent.prepAuths) != 2 || len(fake.snapshotsTaken) != 1 {
+		t.Errorf("polled the prepare's /healthz %d times and took %d snapshots, want 2 polls and one snapshot", len(agent.prepAuths), len(fake.snapshotsTaken))
 	}
 }
 

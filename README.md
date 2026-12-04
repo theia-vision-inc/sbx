@@ -70,6 +70,6 @@ These are defaults, not requirements; each provider declares where it differs.
 
 ## Develop
 
-Go 1.26 or later. `./bin/verify` runs the same gate as CI: `gofmt`, `go vet`, staticcheck, `go mod tidy -diff` and `go test -race`. Run one test with `go test ./spec -run TestLoadTheiaStack`. The docs check runs with `node ../ai/bin/check-docs.mjs` from the repo root, with Theia's `ai` repo cloned beside this one.
+Go 1.26 or later. `./bin/verify` runs the same gate as CI: `gofmt`, `go vet`, staticcheck, `go mod tidy -diff` and `go test -race`. Run one test with `go test ./spec -run TestLoadTheiaStack`. The docs check, which CI also runs, is `node bin/check-docs.mjs` from the repo root; `bin/check-docs.mjs` and `bin/shared-rules.mjs` are copies of Theia's shared docs check from `ai/bin/`, kept here because a public repository's workflow cannot use an action from a private one.
 
 `INDEX.md` maps topics to paths.

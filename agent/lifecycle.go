@@ -2,8 +2,10 @@ package agent
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"time"
@@ -76,6 +78,12 @@ func (a *Agent) seed() bool {
 	return true
 }
 
+func (a *Agent) seedFailed(reason string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.seedError = reason
+}
+
 func (a *Agent) runSeed(marker string) bool {
 	started := time.Now()
 	cmd := command(a.ctx, a.cfg.Dir, a.cfg.Spec.Seed, append(os.Environ(), environ(Launch{}, nil, nil)...))
@@ -83,12 +91,18 @@ func (a *Agent) runSeed(marker string) bool {
 	cmd.Stdout, cmd.Stderr = output, output
 	if err := cmd.Start(); err != nil {
 		a.cfg.Log.Error("Seed failed to start", "program", a.cfg.Spec.Seed[0], "error", err)
+		a.seedFailed(fmt.Sprintf("Seed failed to start: %v", err))
 		return false
 	}
 	if err := wait(cmd); err != nil {
 		if a.ctx.Err() == nil {
 			a.cfg.Log.Error("Seed failed", "exit_code", exitCode(cmd), "output", output.tail())
 		}
+		reason := fmt.Sprintf("Seed exited with code %d: %s", exitCode(cmd), output.lastLine())
+		if !errors.As(err, new(*exec.ExitError)) {
+			reason = fmt.Sprintf("Seed failed: %v", err)
+		}
+		a.seedFailed(reason)
 		return false
 	}
 	a.cfg.Log.Info("Seed finished", "elapsed", time.Since(started))

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ecdsa"
@@ -28,6 +29,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -921,7 +923,7 @@ func (l *lockedBuffer) String() string {
 	return l.b.String()
 }
 
-func startEcho(t *testing.T, addr string) {
+func startEcho(t *testing.T, addr string) net.Listener {
 	t.Helper()
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -937,9 +939,19 @@ func startEcho(t *testing.T, addr string) {
 			go func() { io.Copy(c, c); c.Close() }()
 		}
 	}()
+	return l
 }
 
-func startForward(t *testing.T, w *world, args ...string) string {
+func routeLookups(t *testing.T, routeLog string) int {
+	t.Helper()
+	b, err := os.ReadFile(routeLog)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	return bytes.Count(b, []byte("\n"))
+}
+
+func runForward(t *testing.T, w *world, args ...string) (string, context.CancelFunc, <-chan int) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	stdout := &lockedBuffer{}
@@ -947,6 +959,24 @@ func startForward(t *testing.T, w *world, args ...string) string {
 	go func() {
 		done <- run(ctx, append([]string{"forward", "--config", w.config, "--spec", w.specArg}, args...), system{stdout: stdout, stderr: io.Discard, lookupEnv: w.lookupEnv, build: w.buildCLI})
 	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if line := stdout.String(); strings.HasSuffix(line, "\n") {
+			return decode[struct {
+				Listen string `json:"listen"`
+			}](t, result{stdout: line}).Listen, cancel, done
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatal("sbx forward never printed its listen address")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func startForward(t *testing.T, w *world, args ...string) string {
+	t.Helper()
+	listen, cancel, done := runForward(t, w, args...)
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -958,18 +988,7 @@ func startForward(t *testing.T, w *world, args ...string) string {
 			t.Error("sbx forward did not stop when its context ended")
 		}
 	})
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if line := stdout.String(); strings.HasSuffix(line, "\n") {
-			return decode[struct {
-				Listen string `json:"listen"`
-			}](t, result{stdout: line}).Listen
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("sbx forward never printed its listen address")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	return listen
 }
 
 func echoes(t *testing.T, addr string) bool {
@@ -1103,7 +1122,261 @@ func TestForwardSurvivesAFailedRouteLookup(t *testing.T) {
 	}
 }
 
-func TestForwardClosesBothPeersWhenCancelled(t *testing.T) {
+func TestForwardReusesItsRouteAcrossConnections(t *testing.T) {
+	guest := freeAddress(t)
+	startEcho(t, guest)
+	routeLog := filepath.Join(t.TempDir(), "routes")
+	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\nroute = %q\nroute_log = %q\n", "tcp://"+guest, routeLog))
+	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
+	listen := startForward(t, w, "abc", "9222")
+	var clients sync.WaitGroup
+	for range 20 {
+		clients.Go(func() {
+			if !echoes(t, listen) {
+				t.Error("bytes sent to the forwarded port did not echo back from the guest")
+			}
+		})
+	}
+	clients.Wait()
+	if n := routeLookups(t, routeLog); n != 1 {
+		t.Errorf("20 simultaneous connections made %d route lookups; want 1", n)
+	}
+}
+
+func TestForwardFollowsAChangedRoute(t *testing.T) {
+	first := startEcho(t, freeAddress(t))
+	second := startEcho(t, freeAddress(t))
+	third := freeAddress(t)
+	startEcho(t, third)
+	dir := t.TempDir()
+	routeFile, routeLog := filepath.Join(dir, "route"), filepath.Join(dir, "routes")
+	writeFile(t, routeFile, "tcp://"+first.Addr().String())
+	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\nroute_file = %q\nroute_log = %q\n", routeFile, routeLog))
+	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
+	listen := startForward(t, w, "abc", "9222")
+	step := func(what string, wantEcho bool, wantLookups int) {
+		t.Helper()
+		if got := echoes(t, listen); got != wantEcho {
+			t.Fatalf("%s: echoed = %v; want %v", what, got, wantEcho)
+		}
+		if n := routeLookups(t, routeLog); n != wantLookups {
+			t.Fatalf("%s: %d route lookups in total; want %d", what, n, wantLookups)
+		}
+	}
+	step("the first route", true, 1)
+	first.Close()
+	writeFile(t, routeFile, "tcp://"+second.Addr().String())
+	step("the old route refused and the new one works", true, 2)
+	if err := os.Remove(routeFile); err != nil {
+		t.Fatal(err)
+	}
+	step("the new route kept while lookups fail", true, 2)
+	second.Close()
+	step("the kept route refused and its lookup failed", false, 3)
+	writeFile(t, routeFile, "tcp://"+freeAddress(t))
+	step("the kept route and its replacement both refused", false, 4)
+	writeFile(t, routeFile, "tcp://"+third)
+	step("a working route again", true, 5)
+}
+
+func TestForwardKeepsServingAfterAnAcceptError(t *testing.T) {
+	if raw := os.Getenv("SBX_FORWARD_CHILD"); raw != "" {
+		var args []string
+		if err := json.Unmarshal([]byte(raw), &args); err != nil {
+			t.Fatal(err)
+		}
+		forwardWithNoFreeDescriptors(args)
+		return
+	}
+	guest := freeAddress(t)
+	startEcho(t, guest)
+	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\nroute = %q\n", "tcp://"+guest))
+	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
+	child := exec.Command(os.Args[0], "-test.run=^TestForwardKeepsServingAfterAnAcceptError$")
+	args, err := json.Marshal([]string{"forward", "--config", w.config, "--spec", w.specArg, "abc", "9222"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.Env = append(os.Environ(), "SBX_FORWARD_CHILD="+string(args))
+	stderr := &lockedBuffer{}
+	child.Stderr = stderr
+	out, err := child.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { child.Process.Kill(); child.Wait() })
+	lines := bufio.NewScanner(out)
+	var listen string
+	for lines.Scan() {
+		if addr, ok := strings.CutPrefix(lines.Text(), "exhausted "); ok {
+			listen = addr
+			break
+		}
+	}
+	if listen == "" {
+		t.Fatal("the child forward never ran out of file descriptors")
+	}
+	echoes(t, listen)
+	if !lines.Scan() || lines.Text() != "restored" {
+		t.Fatal("the child forward never restored its file descriptor limit")
+	}
+	if !echoes(t, listen) {
+		t.Error("the forward stopped serving after Accept failed for lack of file descriptors")
+	}
+	retries := strings.Count(stderr.String(), "Forward could not accept a connection")
+	if retries == 0 || retries > 3 {
+		t.Errorf("the forward retried Accept %d times in a second without file descriptors; want 1 to 3", retries)
+	}
+}
+
+func forwardWithNoFreeDescriptors(args []string) {
+	stdout := &lockedBuffer{}
+	go func() {
+		os.Exit(run(context.Background(), args, system{stdout: stdout, stderr: os.Stderr, lookupEnv: os.LookupEnv}))
+	}()
+	for !strings.HasSuffix(stdout.String(), "\n") {
+		time.Sleep(10 * time.Millisecond)
+	}
+	var listen struct {
+		Listen string `json:"listen"`
+	}
+	if err := json.Unmarshal([]byte(stdout.String()), &listen); err != nil {
+		panic(err)
+	}
+	var limit syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
+		panic(err)
+	}
+	free, err := syscall.Dup(0)
+	if err != nil {
+		panic(err)
+	}
+	syscall.Close(free)
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &syscall.Rlimit{Cur: uint64(free), Max: limit.Max}); err != nil {
+		panic(err)
+	}
+	fmt.Println("exhausted", listen.Listen)
+	time.Sleep(time.Second)
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
+		panic(err)
+	}
+	fmt.Println("restored")
+	select {}
+}
+
+func TestForwardFinishesOpenConnectionsWhenCancelled(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	replies := map[string]chan struct{}{"one": make(chan struct{}), "two": make(chan struct{})}
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				name := make([]byte, 3)
+				if _, err := io.ReadFull(c, name); err != nil {
+					return
+				}
+				<-replies[string(name)]
+				io.WriteString(c, "late "+string(name))
+			}()
+		}
+	}()
+	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\nroute = %q\n", "tcp://"+l.Addr().String()))
+	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
+	listen, cancel, done := runForward(t, w, "abc", "9222")
+	clients := map[string]net.Conn{}
+	for name := range replies {
+		client, err := net.Dial("tcp", listen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		if _, err := io.WriteString(client, name); err != nil {
+			t.Fatal(err)
+		}
+		clients[name] = client
+	}
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	time.Sleep(100 * time.Millisecond)
+	if late, err := net.Dial("tcp", listen); err == nil {
+		late.Close()
+		t.Error("the forward accepted a new connection after its context ended")
+	}
+	for _, name := range []string{"one", "two"} {
+		select {
+		case <-done:
+			t.Fatalf("sbx forward stopped before the connection %q finished", name)
+		default:
+		}
+		close(replies[name])
+		clients[name].SetReadDeadline(time.Now().Add(5 * time.Second))
+		if got, err := io.ReadAll(clients[name]); string(got) != "late "+name {
+			t.Errorf("client %q read after cancel = %q, %v; want the guest's reply", name, got, err)
+		}
+	}
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Errorf("sbx forward exited %d after its context ended; want 0", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("sbx forward did not stop once its last connection finished")
+	}
+}
+
+func TestForwardGivesUpAPendingDialAfterTheGraceWhenCancelled(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	upgrading := make(chan net.Conn, 1)
+	go func() {
+		if c, err := l.Accept(); err == nil {
+			upgrading <- c
+		}
+	}()
+	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\nroute = %q\n", "ws://"+l.Addr().String()))
+	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
+	listen, cancel, done := runForward(t, w, "abc", "9222")
+	client, err := net.Dial("tcp", listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	select {
+	case c := <-upgrading:
+		defer c.Close()
+	case <-time.After(5 * time.Second):
+		t.Fatal("the forward never dialled the guest")
+	}
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Errorf("sbx forward exited %d after its context ended; want 0", code)
+		}
+	case <-time.After(forwardGrace + 5*time.Second):
+		t.Fatal("sbx forward did not stop within its grace while a dial was pending")
+	}
+	client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := client.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("client read after the grace = %v; want the connection closed", err)
+	}
+}
+
+func TestForwardClosesBothPeersAfterTheGraceWhenCancelled(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -1121,22 +1394,7 @@ func TestForwardClosesBothPeersWhenCancelled(t *testing.T) {
 	}()
 	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\n[providers.fake.routes]\n9222 = %q\n", "tcp://"+l.Addr().String()))
 	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
-	ctx, cancel := context.WithCancel(context.Background())
-	stdout := &lockedBuffer{}
-	done := make(chan int, 1)
-	go func() {
-		done <- run(ctx, []string{"forward", "--config", w.config, "--spec", w.specArg, "abc", "9222"}, system{stdout: stdout, stderr: io.Discard, lookupEnv: w.lookupEnv, build: w.buildCLI})
-	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for !strings.HasSuffix(stdout.String(), "\n") {
-		if time.Now().After(deadline) {
-			t.Fatal("sbx forward never printed its listen address")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	listen := decode[struct {
-		Listen string `json:"listen"`
-	}](t, result{stdout: stdout.String()}).Listen
+	listen, cancel, done := runForward(t, w, "abc", "9222")
 	client, err := net.Dial("tcp", listen)
 	if err != nil {
 		t.Fatal(err)
@@ -1152,8 +1410,8 @@ func TestForwardClosesBothPeersWhenCancelled(t *testing.T) {
 		if code != 0 {
 			t.Errorf("sbx forward exited %d after its context ended; want 0", code)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("sbx forward did not stop when its context ended")
+	case <-time.After(forwardGrace + 5*time.Second):
+		t.Fatal("sbx forward did not stop within its grace after its context ended")
 	}
 	client.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if _, err := client.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
