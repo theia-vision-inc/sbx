@@ -57,6 +57,7 @@ type fakeSnapshot struct {
 	ID      string
 	Sandbox string
 	Status  string
+	Method  string
 }
 
 // fakeVercel speaks the Sandbox REST shapes @vercel/sandbox calls, keeping sandboxes in memory and recording calls.
@@ -189,7 +190,7 @@ func (f *fakeVercel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.snapshotsTaken = append(f.snapshotsTaken, body)
 		id := fmt.Sprintf("snap_%02d", len(f.snapshotsTaken))
-		f.snapshots = append(f.snapshots, fakeSnapshot{ID: id, Sandbox: s.Name, Status: "created"})
+		f.snapshots = append(f.snapshots, fakeSnapshot{ID: id, Sandbox: s.Name, Status: "created", Method: "manual"})
 		s.Status, s.Reason = "stopped", "snapshot"
 		f.answer(w, http.StatusOK, map[string]any{"snapshot": map[string]any{"id": id, "status": "created"}, "session": map[string]any{"id": s.Session, "status": "snapshotting"}})
 	case r.Method == http.MethodGet && path == "/v2/sandboxes/snapshots":
@@ -201,7 +202,7 @@ func (f *fakeVercel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		listed := []any{}
 		for i := len(f.snapshots) - 1; i >= 0; i-- {
 			if snap := f.snapshots[i]; snap.Sandbox == q.Get("name") {
-				listed = append(listed, map[string]any{"id": snap.ID, "status": snap.Status, "sourceSessionId": "sbx_old"})
+				listed = append(listed, map[string]any{"id": snap.ID, "status": snap.Status, "creationMethod": snap.Method, "sourceSessionId": "sbx_old"})
 			}
 		}
 		f.answer(w, http.StatusOK, map[string]any{"snapshots": listed, "pagination": map[string]any{"count": len(listed), "next": nil}})
@@ -387,7 +388,7 @@ func harness(t *testing.T) (*Provider, *fakeVercel, *fakeAgent) {
 		agentURL:  agentServer.URL,
 		sandboxes: map[string]*fakeSandbox{prepared: {Name: prepared, Status: "stopped", Tags: map[string]string{"sbx-repository": "theia", "sbx-key": string(key)}}},
 		order:     []string{prepared},
-		snapshots: []fakeSnapshot{{ID: "snap_ready", Sandbox: prepared, Status: "created"}},
+		snapshots: []fakeSnapshot{{ID: "snap_ready", Sandbox: prepared, Status: "created", Method: "manual"}},
 	}
 	api := httptest.NewServer(fake)
 	t.Cleanup(api.Close)
@@ -577,6 +578,12 @@ func TestTheiaCasesThroughTheInterface(t *testing.T) {
 	if len(list) != 3 || list[0].ID != prepared || list[0].State != provider.StateSuspended || list[1].ID != id || list[2].ID != second.ID || list[1].Image != key || list[1].State != provider.StateRunning {
 		t.Fatalf("List = %+v, want the prepare sandbox, %s and %s", list, id, second.ID)
 	}
+	if err := sbx.Terminate(ctx, list[0].ID); err != nil {
+		t.Fatalf("Terminate of the prepare sandbox: %v", err)
+	}
+	if list, err := sbx.List(ctx); err != nil || len(list) != 2 || list[0].ID != id {
+		t.Fatalf("List after terminating the prepare sandbox = %+v, %v; want %s and %s", list, err, id, second.ID)
+	}
 
 	if err := sbx.Terminate(ctx, id); err != nil {
 		t.Fatalf("Terminate: %v", err)
@@ -584,8 +591,8 @@ func TestTheiaCasesThroughTheInterface(t *testing.T) {
 	if err := sbx.Terminate(ctx, id); err != nil {
 		t.Fatalf("second Terminate: %v", err)
 	}
-	if len(fake.deleted) != 1 || fake.deleted[0] != id {
-		t.Fatalf("deleted = %v, want %s once", fake.deleted, id)
+	if fmt.Sprint(fake.deleted) != fmt.Sprintf("[%s %s]", prepared, id) {
+		t.Fatalf("deleted = %v, want the prepare sandbox and %s once", fake.deleted, id)
 	}
 	var missing *provider.NotFoundError
 	if _, err := sbx.Get(ctx, id); !errors.As(err, &missing) || missing.ID != id {
@@ -909,7 +916,7 @@ func TestPublishPreparesOnce(t *testing.T) {
 	}
 	create := fake.creates[0]
 	name, _ := create["name"].(string)
-	if !strings.HasPrefix(name, prepared+"-") || len(name) != len(prepared)+9 || create["image"] != p.cfg.VCR+":"+string(key)+"-amd64" || create["persistent"] != true {
+	if !strings.HasPrefix(name, prepared+"-") || len(name) != len(prepared)+17 || create["image"] != p.cfg.VCR+":"+string(key)+"-amd64" || create["persistent"] != true {
 		t.Errorf("prepare create name/image/persistent = %v %v %v", create["name"], create["image"], create["persistent"])
 	}
 	env, _ := create["env"].(map[string]any)
@@ -987,7 +994,7 @@ func TestPrepareRefusesWhileAnotherPrepareOfTheKeyRuns(t *testing.T) {
 	p, fake, _ := harness(t)
 	registries(t, p)
 	fake.unprepare()
-	running := prepared + "-0a0b0c0d"
+	running := prepared + "-0a0b0c0d0e0f0a0b"
 	fake.sandboxes[running] = &fakeSandbox{Name: running, Status: "running", Tags: map[string]string{"sbx-repository": "theia", "sbx-key": string(key)}}
 	fake.order = append(fake.order, running)
 	err := p.Publish(context.Background(), key, "amd64")
@@ -1000,6 +1007,7 @@ func TestPrepareRefusesWhileAnotherPrepareOfTheKeyRuns(t *testing.T) {
 }
 
 func TestPrepareDeletesOnlyStoppedPrepareSandboxesWithoutASnapshot(t *testing.T) {
+	out := logs(t)
 	p, fake, _ := harness(t)
 	fake.unprepare()
 	add := func(name, status string, key build.ImageKey) {
@@ -1016,6 +1024,50 @@ func TestPrepareDeletesOnlyStoppedPrepareSandboxesWithoutASnapshot(t *testing.T)
 	}
 	if fmt.Sprint(fake.deleted) != "[sbx-prepared-fedcba9876543210-expired]" {
 		t.Errorf("deleted = %v, want only the stopped prepare sandbox without a snapshot", fake.deleted)
+	}
+	if !strings.Contains(out.String(), `"msg":"Deleted a prepare sandbox left without a snapshot","sandbox_id":"sbx-prepared-fedcba9876543210-expired"`) {
+		t.Errorf("logs = %s, want the deleted prepare sandbox named", out)
+	}
+}
+
+func TestACacheHitUsesTheKeysSnapshotAndPrunesNothing(t *testing.T) {
+	p, fake, _ := harness(t)
+	expired := "sbx-prepared-fedcba9876543210-expired"
+	running := prepared + "-0a0b0c0d0e0f0a0b"
+	fake.sandboxes[expired] = &fakeSandbox{Name: expired, Status: "stopped", Tags: map[string]string{"sbx-repository": "theia", "sbx-key": string(otherKey)}}
+	fake.sandboxes[running] = &fakeSandbox{Name: running, Status: "running", Tags: map[string]string{"sbx-repository": "theia", "sbx-key": string(key)}}
+	fake.order = []string{expired, running, prepared}
+	if _, err := p.Launch(context.Background(), theiaOptions(t)); err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	if fmt.Sprint(fake.creates[0]["source"]) != "map[snapshotId:snap_ready type:snapshot]" {
+		t.Errorf("create source = %v, want the key's snapshot despite the running prepare", fake.creates[0]["source"])
+	}
+	if lookups := slices.Index(fake.calls, "GET /v2/sandboxes/snapshots"); len(fake.deleted) != 0 || lookups < 0 || slices.Contains(fake.calls[lookups+1:], "GET /v2/sandboxes/snapshots") {
+		t.Errorf("deleted %v with calls %v, want one snapshot lookup and nothing pruned", fake.deleted, fake.calls)
+	}
+}
+
+func TestPrepareReplacesAFailedOrUnseededPrepareOfTheKey(t *testing.T) {
+	for _, tc := range []struct {
+		name, status string
+		snapshots    []fakeSnapshot
+	}{
+		{"failed", "failed", nil},
+		{"aborted", "aborted", nil},
+		{"stopped with only an automatic snapshot", "stopped", []fakeSnapshot{{ID: "snap_auto", Sandbox: prepared, Status: "created", Method: "automatic"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, fake, _ := harness(t)
+			fake.sandboxes[prepared].Status = tc.status
+			fake.snapshots = tc.snapshots
+			if _, err := p.Launch(context.Background(), theiaOptions(t)); err != nil {
+				t.Fatalf("Launch: %v", err)
+			}
+			if fmt.Sprint(fake.deleted) != "["+prepared+"]" || len(fake.creates) != 2 || fmt.Sprint(fake.creates[1]["source"]) != "map[snapshotId:snap_01 type:snapshot]" {
+				t.Errorf("deleted %v, creates %v; want the old prepare deleted and the launch from a new prepare's snapshot", fake.deleted, fake.creates)
+			}
+		})
 	}
 }
 

@@ -323,47 +323,56 @@ func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch st
 }
 
 func preparedName(key build.ImageKey) string {
-	suffix := make([]byte, 4)
+	suffix := make([]byte, 8)
 	_, _ = rand.Read(suffix)
 	return preparedPrefix + string(key)[:16] + "-" + hex.EncodeToString(suffix)
 }
 
-// prepare returns the latest snapshot of one of the image key's prepare sandboxes, and refuses while another
-// caller's prepare of the key runs. Otherwise it deletes every stopped prepare sandbox of the repository left
-// without a snapshot, boots the VCR image under a fresh name with SBX_AGENT_TOKEN set, which starts the agent
-// prepared, and no launch config, waits for the seed and ready check, and snapshots it.
 func (p *Provider) prepare(ctx context.Context, op string, key build.ImageKey) (string, error) {
 	sandboxes, err := p.list(ctx, op)
 	if err != nil {
 		return "", err
 	}
 	running := ""
+	var ended, others []provider.Sandbox
 	for _, s := range sandboxes {
-		if !strings.HasPrefix(s.ID, preparedPrefix) {
-			continue
-		}
-		if s.State != provider.StateSuspended {
+		switch {
+		case !strings.HasPrefix(s.ID, preparedPrefix):
+		case s.State != provider.StateSuspended && s.State != "failed" && s.State != "aborted":
 			if s.Image == key {
 				running = s.ID
 			}
-			continue
+		case s.Image == key:
+			ended = append(ended, s)
+		default:
+			others = append(others, s)
 		}
+	}
+	var unusable []provider.Sandbox
+	for _, s := range ended {
+		snapshot, err := p.latestSnapshot(ctx, op, s.ID)
+		if err != nil || snapshot != "" {
+			return snapshot, err
+		}
+		unusable = append(unusable, s)
+	}
+	if running != "" {
+		return "", refuse(op, running, "another prepare of image key %s is still running; retry once it finishes", key)
+	}
+	for _, s := range others {
 		snapshot, err := p.latestSnapshot(ctx, op, s.ID)
 		if err != nil {
 			return "", err
 		}
-		if snapshot != "" {
-			if s.Image == key {
-				return snapshot, nil
-			}
-			continue
+		if snapshot == "" {
+			unusable = append(unusable, s)
 		}
+	}
+	for _, s := range unusable {
 		if err := p.remove(ctx, op, s.ID); err != nil {
 			return "", err
 		}
-	}
-	if running != "" {
-		return "", refuse(op, running, "another prepare of image key %s is still running; retry once it finishes", key)
+		slog.InfoContext(ctx, "Deleted a prepare sandbox left without a snapshot", "sandbox_id", s.ID, "image", p.image(s.Image))
 	}
 	name := preparedName(key)
 	started := time.Now()
@@ -398,8 +407,9 @@ func (p *Provider) prepare(ctx context.Context, op string, key build.ImageKey) (
 func (p *Provider) latestSnapshot(ctx context.Context, op, name string) (string, error) {
 	var page struct {
 		Snapshots []struct {
-			ID     string `json:"id"`
-			Status string `json:"status"`
+			ID             string `json:"id"`
+			Status         string `json:"status"`
+			CreationMethod string `json:"creationMethod"`
 		} `json:"snapshots"`
 	}
 	query := url.Values{"project": {p.project}, "name": {name}, "sortOrder": {"desc"}}
@@ -407,7 +417,8 @@ func (p *Provider) latestSnapshot(ctx context.Context, op, name string) (string,
 		return "", fail(op, name, err)
 	}
 	for _, snapshot := range page.Snapshots {
-		if snapshot.Status == "created" {
+		// Vercel snapshots a persistent sandbox automatically when its session ends, seeded or not.
+		if snapshot.Status == "created" && snapshot.CreationMethod != "automatic" {
 			return snapshot.ID, nil
 		}
 	}
