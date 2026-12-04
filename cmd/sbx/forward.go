@@ -78,14 +78,9 @@ func forwardCommand(ctx context.Context, s *session, args []string) error {
 			ingress.Splice(conn, upstream)
 		})
 	}
-	finished := make(chan struct{})
-	go func() { open.Wait(); close(finished) }()
-	select {
-	case <-finished:
-	case <-time.After(forwardGrace):
-		closeConns()
-		<-finished
-	}
+	grace := time.AfterFunc(forwardGrace, closeConns)
+	open.Wait()
+	grace.Stop()
 	return nil
 }
 

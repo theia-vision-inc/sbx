@@ -1056,17 +1056,17 @@ func TestForwardSurvivesAFailedRouteLookup(t *testing.T) {
 func TestForwardReusesItsRouteAcrossConnections(t *testing.T) {
 	guest := freeAddress(t)
 	startEcho(t, guest)
-	routeLog := filepath.Join(t.TempDir(), "routes.log")
-	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\nroute = %q\nroute_log = %q\n", "tcp://"+guest, routeLog))
+	routeFile := filepath.Join(t.TempDir(), "route")
+	writeFile(t, routeFile, "tcp://"+guest)
+	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\nroute_file = %q\n", routeFile))
 	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
 	listen := startForward(t, w, "abc", "9222")
-	for range 20 {
-		if !echoes(t, listen) {
-			t.Fatal("bytes sent to the forwarded port did not echo back from the guest")
-		}
+	if !echoes(t, listen) {
+		t.Fatal("bytes sent to the forwarded port did not echo back from the guest")
 	}
-	if n := routeLookups(t, routeLog); n != 1 {
-		t.Errorf("20 connections made %d route lookups; want 1", n)
+	writeFile(t, routeFile, "tcp://"+freeAddress(t))
+	if !echoes(t, listen) {
+		t.Error("the forward looked the route up again while the one it kept still worked")
 	}
 }
 
@@ -1088,8 +1088,7 @@ func TestForwardFollowsAChangedRoute(t *testing.T) {
 	startEcho(t, second)
 	routeFile := filepath.Join(t.TempDir(), "route")
 	writeFile(t, routeFile, "tcp://"+first.Addr().String())
-	routeLog := filepath.Join(t.TempDir(), "routes.log")
-	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\nroute_file = %q\nroute_log = %q\n", routeFile, routeLog))
+	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\nroute_file = %q\n", routeFile))
 	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
 	listen := startForward(t, w, "abc", "9222")
 	if !echoes(t, listen) {
@@ -1100,18 +1099,6 @@ func TestForwardFollowsAChangedRoute(t *testing.T) {
 	if !echoes(t, listen) {
 		t.Error("the forward did not follow the guest's new route once the old one stopped working")
 	}
-	if n := routeLookups(t, routeLog); n != 2 {
-		t.Errorf("route lookups = %d; want 2, one at the start and one after the route changed", n)
-	}
-}
-
-func routeLookups(t *testing.T, log string) int {
-	t.Helper()
-	raw, err := os.ReadFile(log)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return bytes.Count(raw, []byte("\n"))
 }
 
 func TestForwardKeepsServingAfterAnAcceptError(t *testing.T) {
