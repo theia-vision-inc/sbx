@@ -112,6 +112,7 @@ func (s *server) serveFront(ctx context.Context, conn net.Conn) {
 	}
 	s.idle.open()
 	defer s.idle.done()
+	defer context.AfterFunc(ctx, func() { upstream.Close() })()
 	bridge.Splice(session, upstream)
 }
 
@@ -129,6 +130,7 @@ func (s *server) servePassthrough(ctx context.Context, conn net.Conn, port int) 
 	}
 	s.idle.open()
 	defer s.idle.done()
+	defer context.AfterFunc(ctx, func() { upstream.Close() })()
 	if _, err := upstream.Write(hello); err != nil {
 		upstream.Close()
 		slog.InfoContext(ctx, "Ingress route failed", "host", host, "port", port, "error", err)
@@ -170,7 +172,7 @@ func Dial(ctx context.Context, route Route) (io.ReadWriteCloser, error) {
 		var d net.Dialer
 		return d.DialContext(ctx, "tcp", endpoint.Host)
 	case "ws", "wss":
-		ws, _, err := websocket.Dial(ctx, route.Endpoint, &websocket.DialOptions{HTTPHeader: route.Header})
+		ws, _, err := websocket.Dial(ctx, route.Endpoint, &websocket.DialOptions{HTTPHeader: route.Header, Subprotocols: []string{bridge.Subprotocol}})
 		if err != nil {
 			return nil, err
 		}

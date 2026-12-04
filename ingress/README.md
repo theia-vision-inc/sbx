@@ -6,7 +6,7 @@ The shared ingress, one small process for providers that lack public ports. `Run
 | :--- | :--- |
 | `ingress.go` | `Route`, `Config` and `Run`: the HTTPS front, the SNI router that reads the ClientHello through `crypto/tls` without loading a certificate, `Dial`, which opens a route as a stream, and the idle stop. |
 | `certs.go` | `CertSource` and its two implementations: `FileCerts` for PEM files, such as a wildcard from a private CA, and `ACMECerts` for an ACME wildcard obtained by DNS-01 through Route 53; and `CertError`. |
-| `ingress_test.go` | A browser that trusts only the test CA reaches `web-<id>` through a bridge; device mutual TLS on 8883 passes through untouched, by bridge and by direct dial; unknown names, failed lookups, missing server names and bad endpoints close; the 10 s ClientHello deadline; idle stop, which refused connections do not hold off. |
+| `ingress_test.go` | A browser that trusts only the test CA reaches `web-<id>` through a bridge; device mutual TLS on 8883 passes through untouched, by bridge and by direct dial; unknown names, failed lookups, missing server names and bad endpoints close; the 10 s ClientHello deadline; a client's half-close reaching an end-of-stream guest through the front and the passthrough, by bridge and by direct dial; `Run` returning while a guest holds a half-closed connection; idle stop, which refused connections do not hold off. |
 | `certs_test.go` | A missing PEM file is a `CertError`; the ACME source serves a fresh cache without calling the CA, ignores one cached for another domain or CA directory, keeps serving a due one while a renewal fails, renews on the first handshake past two thirds of a certificate's life and then waits before retrying, and fails with the CA's problem type when the cache is missing or expired. |
 
 ## Names and ports
@@ -15,7 +15,7 @@ An `https` spec port named `web` on sandbox `abc` is `web-abc.<domain>`, served 
 
 ## Bridges
 
-A `ws://` or `wss://` route reaches a guest-side bridge, which is [`ingress/bridge`](bridge/README.md): a package of its own, importing only the WebSocket library, so the guest agent links it without this package's ACME and AWS dependencies. Neither side sends WebSocket pings, so an idle connection carries no traffic of its own. Both sides carry the stream through `bridge.NetConn` and join it with `bridge.Splice`, which passes a half-close through: a client that closes its write side still gets the whole response, and both ends close once both directions finish.
+A `ws://` or `wss://` route reaches a guest-side bridge, which is [`ingress/bridge`](bridge/README.md): a package of its own, importing only the WebSocket library, so the guest agent links it without this package's ACME and AWS dependencies. Neither side sends WebSocket pings, so an idle connection carries no traffic of its own. Both sides negotiate `bridge.Subprotocol`, carry the stream through `bridge.NetConn` and join it with `bridge.Splice`, which passes a half-close through: a client that closes its write side still gets the whole response, and both ends close once both directions finish. With a bridge that does not offer the subprotocol, the connection closes at the first end of stream, as it did before.
 
 ## Certificates
 

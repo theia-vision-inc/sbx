@@ -17,6 +17,9 @@ import (
 // TokenHeader carries a bridge's token when the bridge was given one.
 const TokenHeader = "X-Sbx-Bridge-Token"
 
+// Subprotocol is the WebSocket subprotocol under which both ends carry a stream that can half-close.
+const Subprotocol = "sbx-half-close"
+
 // Handler serves TCP over WebSocket at the root of its mount to target, the one address it reaches, requiring token in TokenHeader when token is set.
 func Handler(target, token string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -37,13 +40,13 @@ func Handler(target, token string) http.Handler {
 			http.Error(w, "", http.StatusBadGateway)
 			return
 		}
-		ws, err := websocket.Accept(w, r, nil)
+		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{Subprotocol}})
 		if err != nil {
 			upstream.Close()
 			slog.InfoContext(r.Context(), "Bridge refused a connection", "reason", "WebSocket upgrade failed", "error", err)
 			return
 		}
-		Splice(NetConn(r.Context(), ws), upstream)
+		Splice(upstream, NetConn(r.Context(), ws))
 	})
 }
 
@@ -73,8 +76,12 @@ func closeWrite(c io.ReadWriteCloser) error {
 	return errors.ErrUnsupported
 }
 
-// NetConn carries a byte stream over ws as binary messages, with an empty message as the sender's end of stream.
+// NetConn carries a byte stream over ws as binary messages. Under Subprotocol an empty message is the sender's end of stream;
+// with a peer that did not negotiate it, the stream is coder/websocket's NetConn, which cannot half-close.
 func NetConn(ctx context.Context, ws *websocket.Conn) io.ReadWriteCloser {
+	if ws.Subprotocol() != Subprotocol {
+		return websocket.NetConn(ctx, ws, websocket.MessageBinary)
+	}
 	ws.SetReadLimit(-1)
 	return &conn{ctx: ctx, ws: ws}
 }
@@ -95,10 +102,6 @@ func (c *conn) Read(p []byte) (int, error) {
 		if c.r == nil {
 			typ, r, err := c.ws.Reader(c.ctx)
 			if err != nil {
-				if s := websocket.CloseStatus(err); s == websocket.StatusNormalClosure || s == websocket.StatusGoingAway {
-					c.eof = true
-					break
-				}
 				return 0, err
 			}
 			if typ != websocket.MessageBinary {
