@@ -16,7 +16,7 @@ The `sbx` command: build a project's sandbox image, publish it under a pin, and 
 
 ## Setup
 
-Setup is one provider login and one config file. The login is the provider's own (for `lambda-microvm`, an AWS profile from `aws sso login` or any other source the AWS SDK's default chain reads); registry pushes and pulls use Docker's credential config, which for ECR is the `docker-credential-ecr-login` helper on the same AWS login. The config file is `--config`, else `$SBX_CONFIG`, else `$XDG_CONFIG_HOME/sbx/config.toml`, else `~/.config/sbx/config.toml`:
+Setup is one provider login and one config file. The login is the provider's own (for `lambda-microvm`, an AWS profile from `aws sso login` or any other source the AWS SDK's default chain reads); registry pushes and pulls use Docker's credential config, `~/.docker/config.json` or else `$DOCKER_CONFIG/config.json` (so a process with no `HOME` sets `DOCKER_CONFIG`), which for ECR is the `docker-credential-ecr-login` helper on the same AWS login; with neither, they use Podman's `auth.json` from `$REGISTRY_AUTH_FILE`, `$XDG_RUNTIME_DIR/containers/` or `$XDG_CONFIG_HOME/containers/` (default `~/.config/containers/`). A registry is reached over HTTPS unless its host is `localhost`, a loopback address or an RFC 1918 address, so a registry elsewhere, a `.local` name included, serves HTTPS; a blob redirect from a registry to a private or link-local IP address on another host is refused. The config file is `--config`, else `$SBX_CONFIG`, else `$XDG_CONFIG_HOME/sbx/config.toml`, else `~/.config/sbx/config.toml`:
 
 ```toml
 provider = "lambda-microvm"              # the default provider; --provider picks another
