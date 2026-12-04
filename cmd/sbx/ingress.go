@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"net"
 	"slices"
@@ -89,19 +90,27 @@ func ingressCommand(ctx context.Context, s *session, args []string) error {
 	}
 	s.log.Info("Ingress serving", "providers", names, "domain", c.Domain, "front", front.Addr().String(), "passthrough_ports", len(passthrough), "idle", idle)
 	return ingress.Run(ctx, ingress.Config{
-		Certs: certs,
-		Resolve: func(ctx context.Context, host string, port int) (ingress.Route, error) {
-			for i, resolve := range resolvers {
-				route, err := resolve(ctx, host, port)
-				if err == nil {
-					return ingress.Route(route), nil
-				}
-				s.log.Debug("A provider does not route the name", "provider", names[i], "host", host, "port", port, "error", err)
-			}
-			return ingress.Route{}, &provider.NotFoundError{ID: host}
-		},
-		Idle: idle,
+		Certs:   certs,
+		Resolve: resolveAcross(resolvers),
+		Idle:    idle,
 	}, front, passthrough)
+}
+
+func resolveAcross(resolvers []func(context.Context, string, int) (provider.Route, error)) func(context.Context, string, int) (ingress.Route, error) {
+	return func(ctx context.Context, host string, port int) (ingress.Route, error) {
+		var failure error
+		for _, resolve := range resolvers {
+			route, err := resolve(ctx, host, port)
+			var missing *provider.NotFoundError
+			if err == nil {
+				return ingress.Route(route), nil
+			}
+			if failure == nil && !errors.As(err, &missing) {
+				failure = err
+			}
+		}
+		return ingress.Route{}, failure
+	}
 }
 
 // routing resolves through the chosen provider, then every other provider the config has a table for, in name order.

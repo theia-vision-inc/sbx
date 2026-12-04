@@ -143,7 +143,7 @@ func (s *server) open(ctx context.Context, host string, port int) net.Conn {
 	}
 	route, err := s.cfg.Resolve(ctx, host, port)
 	if err != nil {
-		slog.InfoContext(ctx, "Ingress refused a connection", "host", host, "port", port, "reason", "route lookup failed", "error", err)
+		slog.WarnContext(ctx, "Ingress refused a connection", "host", host, "port", port, "reason", "route lookup failed", "error", err)
 		return nil
 	}
 	if route.Endpoint == "" {
