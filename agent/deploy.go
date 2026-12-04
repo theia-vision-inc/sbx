@@ -306,14 +306,11 @@ func removeExisting(root *os.Root, name string, previous []string) error {
 	if info, statErr := root.Lstat(name); statErr != nil || !info.IsDir() {
 		return failed("replace", name, err)
 	}
-	var files []string
-	for _, p := range previous {
-		if strings.HasPrefix(p, name+string(filepath.Separator)) {
-			files = append(files, p)
-		}
-	}
 	var dirs []string
-	for _, p := range files {
+	for _, p := range previous {
+		if !strings.HasPrefix(p, name+string(filepath.Separator)) {
+			continue
+		}
 		if err := root.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return failed("remove", p, err)
 		}
@@ -339,11 +336,11 @@ func mkdirAll(root *os.Root, name string, previous []string) error {
 		return err
 	}
 	err := root.Mkdir(name, 0o755)
-	if !errors.Is(err, fs.ErrExist) {
-		if err != nil {
-			return failed("create the directory", name, err)
-		}
+	if err == nil {
 		return nil
+	}
+	if !errors.Is(err, fs.ErrExist) {
+		return failed("create the directory", name, err)
 	}
 	info, err := root.Stat(name)
 	if err != nil {
