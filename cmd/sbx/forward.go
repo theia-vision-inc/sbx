@@ -6,6 +6,7 @@ import (
 	"strconv"
 
 	"github.com/theia-vision-inc/sbx/ingress"
+	"github.com/theia-vision-inc/sbx/ingress/bridge"
 )
 
 func forwardCommand(ctx context.Context, s *session, args []string) error {
@@ -63,7 +64,7 @@ func forwardCommand(ctx context.Context, s *session, args []string) error {
 			}
 			defer upstream.Close()
 			defer context.AfterFunc(ctx, func() { conn.Close(); upstream.Close() })()
-			ingress.Splice(conn, upstream)
+			bridge.Splice(conn, upstream)
 		}()
 	}
 }

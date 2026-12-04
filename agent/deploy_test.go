@@ -374,6 +374,33 @@ func TestDeployNeverLetsAReadyCheckFromBeforeItMarkTheNewCodeReady(t *testing.T)
 	waitReady(t, sb)
 }
 
+func TestReadyCheckFromBeforeADeployLogsNoFailure(t *testing.T) {
+	gate := t.TempDir()
+	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
+	s.Ready = []string{"sh", "-c", `[ -f a.txt ] && exit 0; touch "$GATE/started"; while [ ! -f "$GATE/fail" ]; do sleep 0.05; done; echo stale probe; touch "$GATE/failed"; exit 1`}
+	cfg := config(t, s)
+	cfg.Launch.Env = map[string]string{"GATE": gate}
+	sb := boot(t, cfg)
+	eventually(t, "the boot ready check to start", func() bool {
+		_, err := os.Stat(filepath.Join(gate, "started"))
+		return err == nil
+	})
+	if err := deployFiles(t, sb, "rev-s", file("a.txt", "a")); err != nil {
+		t.Fatalf("Deploy = %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(gate, "fail"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the boot ready check to fail", func() bool {
+		_, err := os.Stat(filepath.Join(gate, "failed"))
+		return err == nil
+	})
+	time.Sleep(200 * time.Millisecond)
+	if strings.Contains(sb.log.String(), "stale probe") {
+		t.Errorf("the superseded check logged its failure:\n%s", sb.log.String())
+	}
+}
+
 func TestReadyCheckOutlivesADeployWhoseClientLeft(t *testing.T) {
 	gate := t.TempDir()
 	up := filepath.Join(gate, "up")

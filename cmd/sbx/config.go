@@ -182,6 +182,8 @@ func (c *config) launchEnv(name string, secrets []string) (map[string]string, er
 			problems = append(problems, problem{Field: prefix + "." + key, Message: "is one of the spec's secrets, which come from the environment"})
 		case !isString:
 			problems = append(problems, problem{Field: prefix + "." + key, Message: "must be a string"})
+		case strings.ContainsRune(value, 0):
+			problems = append(problems, problem{Field: prefix + "." + key, Message: "must not contain a NUL byte, which no process can receive in its environment"})
 		default:
 			env[key] = value
 		}
