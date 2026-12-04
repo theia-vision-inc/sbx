@@ -10,7 +10,8 @@ Every sandbox gets a public HTTPS name, `<port>-<id>.<domain>`, that a browser o
 
 - **The front terminates TLS with the wildcard and splices bytes.** After the handshake it resolves the TLS server name with port 443 and splices the decrypted stream to the route, so HTTP keep-alive, WebSocket upgrades and streamed responses pass with no proxy logic. It offers no ALPN, so a browser speaks HTTP/1.1 and keeps one connection per name: the server name it resolved is the only route that connection reaches.
 - **The SNI router never terminates TLS.** It parses the ClientHello with `crypto/tls`, through a `GetConfigForClient` hook over a connection that records what it reads and drops what the parser would write, so no certificate or key is loaded; it then writes the recorded bytes to the route and splices the rest. A route lookup gets the listener's public port, so one process serves 8443 and 8883 for every sandbox.
-- **A route is a bridge or a direct dial.** `ws://` and `wss://` endpoints are opened with `github.com/coder/websocket` and the route's headers, and carried as binary messages through its `NetConn`; `tcp://` dials the address. The provider decides which, from its capabilities.
+- **A route is a bridge or a direct dial.** `ws://` and `wss://` endpoints are opened with `github.com/coder/websocket` and the route's headers, and carried as binary messages through `bridge.NetConn`; `tcp://` dials the address. The provider decides which, from its capabilities.
+- **A half-close passes through.** `bridge.Splice` joins every stream, at the front, the router, the bridge and `sbx forward`: when one direction reaches end of stream it half-closes the other side's write end and keeps copying the other way, and closes both once both directions end, so a client that sends its request, closes its write side and waits gets the whole response. A TCP or TLS connection half-closes with `CloseWrite`; the bridge marks its end of stream with an empty binary message, which a peer built on `coder/websocket`'s `NetConn` skips, so an older bridge or ingress on either end still works and only loses the half-close. A copy that fails, or a side that cannot half-close, closes both at once.
 - **Refusal closes.** A missing server name, a zero route, a lookup error, an unsupported endpoint and a ClientHello or front handshake not complete within 10 s close only that connection, logged with the host, port and reason and never with a header value.
 - **The bridge is bound to one target.** `Handler(target, token)` in [`ingress/bridge`](../../ingress/bridge/README.md) answers only the root of its mount with no query, judged on the request's path after any `http.StripPrefix` so it can be mounted at a route's `/tcp/<port>`, checks `X-Sbx-Bridge-Token` in constant time when it has a token, dials its fixed target before accepting the upgrade and has no other handler, so no request chooses where it connects. A provider whose own ingress authenticates and strips its credentials runs it with no token. The bridge is its own package, importing only the WebSocket library, because the guest agent mounts it and must not link the ingress's ACME client and AWS SDK.
 - **No WebSocket pings.** Neither side sends them, so an idle connection carries only the application's own keepalives and an idle sandbox can suspend.
@@ -36,9 +37,18 @@ Every sandbox gets a public HTTPS name, `<port>-<id>.<domain>`, that a browser o
 - **`autocert`.** It obtains certificates by TLS-ALPN-01 or HTTP-01 only, which cannot issue a wildcard.
 - **`certmagic`.** It caches and renews on its own, but its DNS-01 needs a libdns provider beside it, and when lego was chosen the Route 53 one that matches certmagic's libdns version needed Go 1.25, above the module's Go 1.24.
 - **lego's whole provider registry (`providers/dns`).** It selects any of lego's DNS hosts by name, but grows the binary from about 11 MB to over 80 MB and go.mod by some 180 modules.
+- **`coder/websocket`'s `NetConn` for the bridge stream.** It carries bytes as binary messages but has no half-close: it skips an empty message and ends both directions on a close frame, so a client's end of stream could only close the whole connection.
 - **`gorilla/websocket` or `nhooyr.io/websocket`.** Gorilla has no `net.Conn` adapter, and `nhooyr.io/websocket` moved to `coder/websocket`.
 
 ## History
+
+### 2026-12-04 — a half-close passes through the splice and the bridge (THE-1438)
+
+**Was.** `ingress.Splice` and the bridge's own copy of it closed both connections as soon as either direction ended, and the bridge stream was `coder/websocket`'s `NetConn`.
+
+**Why then.** The front, the router and `sbx forward` carried browsers, devices and DevTools, which keep both directions open until they are done.
+
+**Why changed.** A client that sends a request, closes its write side and waits for the reply got nothing, because its end of stream closed the guest's side before the guest answered; `NetConn` has no way to send a half-close over the WebSocket, so the bridge needed its own end-of-stream message, and one `bridge.Splice` replaced the two copies.
 
 ### 2026-12-01 — the bridge moved to its own package, `ingress/bridge` (THE-1372)
 

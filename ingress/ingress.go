@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/theia-vision-inc/sbx/ingress/bridge"
 )
 
 const (
@@ -111,7 +112,7 @@ func (s *server) serveFront(ctx context.Context, conn net.Conn) {
 	}
 	s.idle.open()
 	defer s.idle.done()
-	Splice(session, upstream)
+	bridge.Splice(session, upstream)
 }
 
 func (s *server) servePassthrough(ctx context.Context, conn net.Conn, port int) {
@@ -133,10 +134,10 @@ func (s *server) servePassthrough(ctx context.Context, conn net.Conn, port int) 
 		slog.InfoContext(ctx, "Ingress route failed", "host", host, "port", port, "error", err)
 		return
 	}
-	Splice(conn, upstream)
+	bridge.Splice(conn, upstream)
 }
 
-func (s *server) open(ctx context.Context, host string, port int) net.Conn {
+func (s *server) open(ctx context.Context, host string, port int) io.ReadWriteCloser {
 	if host == "" {
 		slog.InfoContext(ctx, "Ingress refused a connection", "port", port, "reason", "no server name")
 		return nil
@@ -158,8 +159,8 @@ func (s *server) open(ctx context.Context, host string, port int) net.Conn {
 	return upstream
 }
 
-// Dial opens a byte stream to route: a WebSocket bridge carried as binary messages, or a direct TCP dial.
-func Dial(ctx context.Context, route Route) (net.Conn, error) {
+// Dial opens a byte stream to route: a WebSocket bridge, or a direct TCP dial.
+func Dial(ctx context.Context, route Route) (io.ReadWriteCloser, error) {
 	endpoint, err := url.Parse(route.Endpoint)
 	if err != nil {
 		return nil, err
@@ -173,20 +174,9 @@ func Dial(ctx context.Context, route Route) (net.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		return websocket.NetConn(ctx, ws, websocket.MessageBinary), nil
+		return bridge.NetConn(ctx, ws), nil
 	}
 	return nil, fmt.Errorf("endpoint scheme %q is not tcp, ws or wss", endpoint.Scheme)
-}
-
-// Splice copies both ways between a and b until either side ends, then closes both.
-func Splice(a, b net.Conn) {
-	done := make(chan struct{}, 2)
-	go func() { io.Copy(a, b); done <- struct{}{} }()
-	go func() { io.Copy(b, a); done <- struct{}{} }()
-	<-done
-	a.Close()
-	b.Close()
-	<-done
 }
 
 var errHelloRead = errors.New("ClientHello read")

@@ -1013,6 +1013,64 @@ func TestForwardReachesAnUnpublishedPortThroughTheAgentBridge(t *testing.T) {
 	}
 }
 
+func startEchoAfterEOF(t *testing.T, addr string) {
+	t.Helper()
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				request, _ := io.ReadAll(c)
+				c.Write(request)
+			}()
+		}
+	}()
+}
+
+func TestForwardDeliversTheResponseAfterTheClientHalfCloses(t *testing.T) {
+	for _, bridged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bridged=%v", bridged), func(t *testing.T) {
+			guest := freeAddress(t)
+			startEchoAfterEOF(t, guest)
+			_, port, _ := net.SplitHostPort(guest)
+			config := fmt.Sprintf("archs = [\"arm64\"]\n[providers.fake.routes]\n%s = %q\n", port, "tcp://"+guest)
+			if bridged {
+				guestSpec := filepath.Join(t.TempDir(), "sbx.toml")
+				writeFile(t, guestSpec, sbxToml)
+				agentAddr := startAgent(t, guestSpec, t.TempDir(), "tok-fwd")
+				config = fmt.Sprintf("archs = [\"arm64\"]\nagent_token = \"tok-fwd\"\n[providers.fake.routes]\n%s = %q\n", port, "ws://"+agentAddr+"/tcp/"+port)
+			}
+			w := newWorld(t, config)
+			writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
+			listen := startForward(t, w, "abc", port)
+			conn, err := net.Dial("tcp", listen)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			conn.SetDeadline(time.Now().Add(5 * time.Second))
+			if _, err := io.WriteString(conn, "request"); err != nil {
+				t.Fatal(err)
+			}
+			if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(conn)
+			if err != nil || string(got) != "request" {
+				t.Errorf("response after half-close = %q, %v; want %q and EOF", got, err, "request")
+			}
+		})
+	}
+}
+
 func TestForwardSurvivesARefusedConnection(t *testing.T) {
 	guest := freeAddress(t)
 	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\n[providers.fake.routes]\n9222 = %q\n", "tcp://"+guest))

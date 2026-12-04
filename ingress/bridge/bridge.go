@@ -1,9 +1,11 @@
-// Package bridge is the guest side of the ingress: a TCP-over-WebSocket handler bound to one target, with no
-// dependency beyond the WebSocket library so the guest agent can mount it.
+// Package bridge is the ingress's TCP-over-WebSocket bridge: the guest-side handler bound to one target and the
+// half-closable stream both ends carry, with no dependency beyond the WebSocket library so the guest agent can mount it.
 package bridge
 
 import (
+	"context"
 	"crypto/subtle"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -41,17 +43,97 @@ func Handler(target, token string) http.Handler {
 			slog.InfoContext(r.Context(), "Bridge refused a connection", "reason", "WebSocket upgrade failed", "error", err)
 			return
 		}
-		splice(websocket.NetConn(r.Context(), ws, websocket.MessageBinary), upstream)
+		Splice(NetConn(r.Context(), ws), upstream)
 	})
 }
 
-// splice copies both ways until either side ends, then closes both.
-func splice(a, b net.Conn) {
+// Splice copies both ways between a and b, passing each side's end of stream on as a half-close, and closes both once both directions end.
+func Splice(a, b io.ReadWriteCloser) {
 	done := make(chan struct{}, 2)
-	go func() { io.Copy(a, b); done <- struct{}{} }()
-	go func() { io.Copy(b, a); done <- struct{}{} }()
+	pipe := func(dst, src io.ReadWriteCloser) {
+		_, err := io.Copy(dst, src)
+		if err != nil || closeWrite(dst) != nil {
+			a.Close()
+			b.Close()
+		}
+		done <- struct{}{}
+	}
+	go pipe(a, b)
+	go pipe(b, a)
+	<-done
 	<-done
 	a.Close()
 	b.Close()
-	<-done
+}
+
+func closeWrite(c io.ReadWriteCloser) error {
+	if hc, ok := c.(interface{ CloseWrite() error }); ok {
+		return hc.CloseWrite()
+	}
+	return errors.ErrUnsupported
+}
+
+// NetConn carries a byte stream over ws as binary messages, with an empty message as the sender's end of stream.
+func NetConn(ctx context.Context, ws *websocket.Conn) io.ReadWriteCloser {
+	ws.SetReadLimit(-1)
+	return &conn{ctx: ctx, ws: ws}
+}
+
+type conn struct {
+	ctx   context.Context
+	ws    *websocket.Conn
+	r     io.Reader
+	empty bool
+	eof   bool
+}
+
+func (c *conn) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for !c.eof {
+		if c.r == nil {
+			typ, r, err := c.ws.Reader(c.ctx)
+			if err != nil {
+				if s := websocket.CloseStatus(err); s == websocket.StatusNormalClosure || s == websocket.StatusGoingAway {
+					c.eof = true
+					break
+				}
+				return 0, err
+			}
+			if typ != websocket.MessageBinary {
+				return 0, errors.New("the bridge stream received a text message")
+			}
+			c.r, c.empty = r, true
+		}
+		n, err := c.r.Read(p)
+		if n > 0 {
+			c.empty = false
+		}
+		if err == io.EOF {
+			c.r, c.eof, err = nil, c.empty, nil
+		}
+		if n > 0 || err != nil {
+			return n, err
+		}
+	}
+	return 0, io.EOF
+}
+
+func (c *conn) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if err := c.ws.Write(c.ctx, websocket.MessageBinary, p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (c *conn) CloseWrite() error {
+	return c.ws.Write(c.ctx, websocket.MessageBinary, nil)
+}
+
+func (c *conn) Close() error {
+	return c.ws.Close(websocket.StatusNormalClosure, "")
 }
