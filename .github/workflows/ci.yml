@@ -17,7 +17,7 @@ jobs:
       - name: Docs (links · INDEX · ADRs · prose)
         run: node bin/check-docs.mjs
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
