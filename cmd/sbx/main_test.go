@@ -1233,6 +1233,9 @@ func TestResolveAcrossTellsAFailedLookupFromAnUnknownName(t *testing.T) {
 	}
 	denied := &provider.Error{Provider: "lambda-microvm", Op: "route", ID: "abc", Code: "AccessDeniedException", Message: "not authorized"}
 	fails := func(context.Context, string, int) (provider.Route, error) { return provider.Route{}, denied }
+	throttled := func(context.Context, string, int) (provider.Route, error) {
+		return provider.Route{}, &provider.Error{Provider: "modal", Op: "route", ID: "abc", Code: "TooManyRequests"}
+	}
 	serves := func(context.Context, string, int) (provider.Route, error) {
 		return provider.Route{Endpoint: "tcp://127.0.0.1:1"}, nil
 	}
@@ -1244,6 +1247,7 @@ func TestResolveAcrossTellsAFailedLookupFromAnUnknownName(t *testing.T) {
 	}{
 		{"unknown everywhere", []func(context.Context, string, int) (provider.Route, error){gone, gone}, nil, ""},
 		{"one provider failed", []func(context.Context, string, int) (provider.Route, error){gone, fails}, denied, ""},
+		{"two providers failed", []func(context.Context, string, int) (provider.Route, error){gone, fails, throttled}, denied, ""},
 		{"a later provider serves", []func(context.Context, string, int) (provider.Route, error){fails, serves}, nil, "tcp://127.0.0.1:1"},
 	}
 	for _, c := range cases {

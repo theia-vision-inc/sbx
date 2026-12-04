@@ -598,6 +598,9 @@ func (p *Provider) ingress(ctx context.Context, op, id, endpoint string) (*url.U
 		ExpirationInMinutes: aws.Int32(60),
 		AllowedPorts:        []types.PortSpecification{&types.PortSpecificationMemberPort{Value: agentPort}},
 	})
+	if missing(err) {
+		return nil, nil, &provider.NotFoundError{ID: id}
+	}
 	if err != nil {
 		return nil, nil, fail(op, id, err)
 	}

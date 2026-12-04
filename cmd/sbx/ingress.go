@@ -96,7 +96,6 @@ func ingressCommand(ctx context.Context, s *session, args []string) error {
 	}, front, passthrough)
 }
 
-// resolveAcross asks each provider in turn; a name none of them has is no route, and a lookup that failed is the first failure.
 func resolveAcross(resolvers []func(context.Context, string, int) (provider.Route, error)) func(context.Context, string, int) (ingress.Route, error) {
 	return func(ctx context.Context, host string, port int) (ingress.Route, error) {
 		var failure error
