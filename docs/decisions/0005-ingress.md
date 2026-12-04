@@ -11,7 +11,7 @@ Every sandbox gets a public HTTPS name, `<port>-<id>.<domain>`, that a browser o
 - **The front terminates TLS with the wildcard and splices bytes.** After the handshake it resolves the TLS server name with port 443 and splices the decrypted stream to the route, so HTTP keep-alive, WebSocket upgrades and streamed responses pass with no proxy logic. It offers no ALPN, so a browser speaks HTTP/1.1 and keeps one connection per name: the server name it resolved is the only route that connection reaches.
 - **The SNI router never terminates TLS.** It parses the ClientHello with `crypto/tls`, through a `GetConfigForClient` hook over a connection that records what it reads and drops what the parser would write, so no certificate or key is loaded; it then writes the recorded bytes to the route and splices the rest. A route lookup gets the listener's public port, so one process serves 8443 and 8883 for every sandbox.
 - **A route is a bridge or a direct dial.** `ws://` and `wss://` endpoints are opened with `github.com/coder/websocket` and the route's headers, and carried as binary messages through its `NetConn`; `tcp://` dials the address. The provider decides which, from its capabilities.
-- **Refusal closes.** A missing server name, a zero route, a lookup error, an unsupported endpoint and a ClientHello or front handshake not complete within 10 s close only that connection, logged with the host, port and reason and never with a header value.
+- **Refusal closes.** A missing server name, a zero route, a lookup error (an unknown name is a zero route; a provider failure such as a denied or throttled AWS call is a lookup error, logged at warning with the provider's operation and error code), an unsupported endpoint and a ClientHello or front handshake not complete within 10 s close only that connection, logged with the host, port and reason and never with a header value.
 - **The bridge is bound to one target.** `Handler(target, token)` in [`ingress/bridge`](../../ingress/bridge/README.md) answers only the root of its mount with no query, judged on the request's path after any `http.StripPrefix` so it can be mounted at a route's `/tcp/<port>`, checks `X-Sbx-Bridge-Token` in constant time when it has a token, dials its fixed target before accepting the upgrade and has no other handler, so no request chooses where it connects. A provider whose own ingress authenticates and strips its credentials runs it with no token. The bridge is its own package, importing only the WebSocket library, because the guest agent mounts it and must not link the ingress's ACME client and AWS SDK.
 - **No WebSocket pings.** Neither side sends them, so an idle connection carries only the application's own keepalives and an idle sandbox can suspend.
 - **Idle stop.** `Run` returns once `Idle` has passed with no routed connection open, counting from its start and from each last close, so the process starts and stops with demand. A connection counts only once its route is dialed, so the scanners every public address receives, refused for no server name, an unknown host or a silent client, never hold the process up.
@@ -39,6 +39,14 @@ Every sandbox gets a public HTTPS name, `<port>-<id>.<domain>`, that a browser o
 - **`gorilla/websocket` or `nhooyr.io/websocket`.** Gorilla has no `net.Conn` adapter, and `nhooyr.io/websocket` moved to `coder/websocket`.
 
 ## History
+
+### 2026-12-04 — a provider failure is told apart from an unknown name (THE-1477)
+
+**Was.** `sbx ingress` logged every provider error at debug and answered the front with a not-found error, so a denied or throttled `GetMicrovm` or `CreateMicrovmAuthToken` read like a mistyped name.
+
+**Why then.** The resolver asked each provider in turn and treated any error as "this provider does not have the sandbox".
+
+**Why changed.** An operator reading the host's log could not tell an authorization or throttling incident from a scanner. A name no provider has is now a zero route, and the first provider failure is the lookup error, which the front logs at warning.
 
 ### 2026-12-01 — the bridge moved to its own package, `ingress/bridge` (THE-1372)
 

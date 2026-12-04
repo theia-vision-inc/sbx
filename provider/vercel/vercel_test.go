@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"reflect"
@@ -24,8 +25,12 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/crane"
+	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/random"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/theia-vision-inc/sbx/build"
 	"github.com/theia-vision-inc/sbx/provider"
 	"github.com/theia-vision-inc/sbx/spec"
@@ -407,6 +412,8 @@ func harness(t *testing.T) (*Provider, *fakeVercel, *fakeAgent) {
 		poll:           time.Millisecond,
 		ready:          2 * time.Second,
 		prepareTimeout: 2 * time.Second,
+		chunk:          uploadChunk,
+		chunkRetry:     time.Millisecond,
 	}
 	return p, fake, agent
 }
@@ -810,10 +817,33 @@ func TestLaunchDeletesASandboxThatNeverGetsReady(t *testing.T) {
 
 // recordingRegistry is an in-memory OCI registry behind a Basic challenge, as VCR is, recording the credentials each request carried.
 type recordingRegistry struct {
-	mu    sync.Mutex
-	next  http.Handler
-	auths []string
-	puts  int
+	mu        sync.Mutex
+	next      http.Handler
+	auths     []string
+	puts      int
+	patches   []string
+	uploads   []string
+	failPatch int
+	failures  int
+	redirect  int
+	rotation  int
+	issued    string
+	stale     []string
+}
+
+type rotatingLocation struct {
+	http.ResponseWriter
+	session string
+}
+
+func (w rotatingLocation) WriteHeader(code int) {
+	if location, err := url.Parse(w.Header().Get("Location")); err == nil && location.Path != "" {
+		query := location.Query()
+		query.Set("session", w.session)
+		location.RawQuery = query.Encode()
+		w.Header().Set("Location", location.String())
+	}
+	w.ResponseWriter.WriteHeader(code)
 }
 
 func (r *recordingRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -828,6 +858,38 @@ func (r *recordingRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) 
 	}
 	if req.Method == http.MethodPut && strings.Contains(req.URL.Path, "/manifests/") {
 		r.puts++
+	}
+	if strings.Contains(req.URL.Path, "/blobs/uploads/") && (req.Method == http.MethodPost || req.Method == http.MethodPut) {
+		r.uploads = append(r.uploads, req.Method)
+	}
+	if req.Method == http.MethodPost {
+		r.issued = ""
+	}
+	if (req.Method == http.MethodPatch || req.Method == http.MethodPut) && strings.Contains(req.URL.Path, "/blobs/uploads/") && req.URL.Query().Get("session") != r.issued {
+		r.stale = append(r.stale, req.Method+" "+req.URL.String())
+	}
+	if req.Method == http.MethodPatch {
+		r.patches = append(r.patches, fmt.Sprintf("%s %d", req.Header.Get("Content-Range"), req.ContentLength))
+		if len(r.patches) == r.redirect && req.URL.Query().Get("redirected") == "" {
+			target := *req.URL
+			query := target.Query()
+			query.Set("redirected", "1")
+			target.RawQuery = query.Encode()
+			r.mu.Unlock()
+			http.Redirect(w, req, target.String(), http.StatusTemporaryRedirect)
+			return
+		}
+		if r.failures > 0 {
+			r.failures--
+			r.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(r.failPatch)
+			fmt.Fprint(w, `{"errors":[{"code":"BLOB_UPLOAD_UNKNOWN","message":"the upload was refused"}]}`)
+			return
+		}
+		r.rotation++
+		r.issued = strconv.Itoa(r.rotation)
+		w = rotatingLocation{ResponseWriter: w, session: r.issued}
 	}
 	r.mu.Unlock()
 	r.next.ServeHTTP(w, req)
@@ -885,6 +947,189 @@ func TestPublishCopiesTheBuiltImageIntoVCROnce(t *testing.T) {
 	if vcr.puts != 1 || len(fake.creates) != 0 {
 		t.Fatalf("second Publish put %d manifests and created %d sandboxes, want a cache hit", vcr.puts, len(fake.creates))
 	}
+}
+
+func TestPublishUploadsEachMissingLayerInChunksOneAtATime(t *testing.T) {
+	p, _, _ := harness(t)
+	src, vcr := registries(t, p)
+	p.chunk = 100
+	img, err := crane.Pull(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layers, err := img.Layers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.WriteLayer(mustRepository(t, p.cfg.VCR), layers[0], remote.WithAuth(&authn.Basic{Username: team, Password: apiToken})); err != nil {
+		t.Fatalf("preload a layer: %v", err)
+	}
+	vcr.patches, vcr.uploads, vcr.rotation = nil, nil, 0
+	if err := p.Publish(context.Background(), key, "amd64"); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	assertCopied(t, p, src)
+	config, err := img.RawConfigFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks := (len(config) + 99) / 100
+	for _, layer := range layers[1:] {
+		size, err := layer.Size()
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunks += int((size + 99) / 100)
+	}
+	if len(vcr.patches) != chunks {
+		t.Fatalf("VCR PATCH requests = %v, want %d chunks of at most 100 bytes of the missing layers and the config", vcr.patches, chunks)
+	}
+	for _, patch := range vcr.patches {
+		var start, end, length int
+		if _, err := fmt.Sscanf(patch, "%d-%d %d", &start, &end, &length); err != nil || end-start+1 != length || length > 100 {
+			t.Errorf("PATCH %q, want a Content-Range matching its length of at most 100 bytes", patch)
+		}
+	}
+	if want := slices.Repeat([]string{http.MethodPost, http.MethodPut}, len(layers)); !slices.Equal(vcr.uploads, want) {
+		t.Fatalf("VCR upload sessions = %v, want %v: each missing layer, then the config, finished before the next starts", vcr.uploads, want)
+	}
+	if vcr.rotation != chunks || len(vcr.stale) != 0 {
+		t.Fatalf("VCR rotated the upload Location %d times and got %v, want every PATCH and PUT at the latest Location", vcr.rotation, vcr.stale)
+	}
+}
+
+func TestPublishRetriesAChunkTheRegistryTimedOut(t *testing.T) {
+	p, _, _ := harness(t)
+	src, vcr := registries(t, p)
+	vcr.failPatch, vcr.failures = http.StatusRequestTimeout, 1
+	if err := p.Publish(context.Background(), key, "amd64"); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	assertCopied(t, p, src)
+	if want := slices.Repeat([]string{http.MethodPost, http.MethodPut}, 3); len(vcr.patches) != 4 || vcr.patches[0] != vcr.patches[1] || !slices.Equal(vcr.uploads, want) {
+		t.Fatalf("VCR PATCH requests = %v, upload sessions = %v, want the timed-out chunk sent again in the same session", vcr.patches, vcr.uploads)
+	}
+}
+
+func TestPublishFollowsARedirectedChunkWithinIt(t *testing.T) {
+	p, _, _ := harness(t)
+	src, vcr := registries(t, p)
+	p.chunk = 100
+	vcr.redirect = 2
+	if err := p.Publish(context.Background(), key, "amd64"); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	assertCopied(t, p, src)
+	if len(vcr.patches) < 3 || vcr.patches[1] != vcr.patches[2] || !strings.HasPrefix(vcr.patches[1], "100-") {
+		t.Fatalf("VCR PATCH requests = %v, want the redirected second chunk sent again with its own range", vcr.patches)
+	}
+}
+
+func TestPublishErrorsLeaveOutTheRequestURL(t *testing.T) {
+	err := failPublish(&url.Error{Op: "Get", URL: "https://storage.example/blob?X-Amz-Signature=secret", Err: errors.New("connection refused")}, "reading %s", "src")
+	if got := err.Error(); strings.Contains(got, "secret") || !strings.Contains(got, "reading src: connection refused") {
+		t.Fatalf("failPublish = %q, want the network error without the signed URL", got)
+	}
+}
+
+func TestPublishNamesTheLayerAndStatusOfAFailedUpload(t *testing.T) {
+	p, _, _ := harness(t)
+	src, vcr := registries(t, p)
+	vcr.failPatch, vcr.failures = http.StatusRequestedRangeNotSatisfiable, 1000
+	err := p.Publish(context.Background(), key, "amd64")
+	img, perr := crane.Pull(src)
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	layers, perr := img.Layers()
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	first, perr := layers[0].Digest()
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	got := providerError(t, err)
+	if got.Code != "BLOB_UPLOAD_UNKNOWN" || !strings.Contains(got.Error(), "layer "+first.String()) || !strings.Contains(got.Error(), "HTTP 416") {
+		t.Fatalf("Publish = %v (code %q), want the first layer's digest, the registry's code and its 416", err, got.Code)
+	}
+}
+
+func TestPublishSkipsANondistributableLayer(t *testing.T) {
+	p, _, _ := harness(t)
+	src, vcr := registries(t, p)
+	base, err := crane.Pull(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign, err := random.Layer(64, types.DockerForeignLayer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := mutate.Append(base, mutate.Addendum{Layer: foreign, URLs: []string{"https://foreign.invalid/blob"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := crane.Push(img, src); err != nil {
+		t.Fatalf("push source: %v", err)
+	}
+	if err := p.Publish(context.Background(), key, "amd64"); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	assertCopied(t, p, src)
+	if want := slices.Repeat([]string{http.MethodPost, http.MethodPut}, 3); !slices.Equal(vcr.uploads, want) {
+		t.Fatalf("VCR upload sessions = %v, want %v: the two distributable layers and the config only", vcr.uploads, want)
+	}
+}
+
+func TestChunkedUploadsRefusesASourceBlobThatEndsShort(t *testing.T) {
+	var sent int
+	body := &closeRecorder{}
+	uploads := chunkedUploads{inner: roundTripper(func(*http.Request) (*http.Response, error) {
+		sent++
+		return &http.Response{StatusCode: http.StatusAccepted, Body: body}, nil
+	}), size: 4, wait: time.Millisecond}
+	req, err := http.NewRequest(http.MethodPatch, "https://vcr.example/v2/r/blobs/uploads/1", io.NopCloser(strings.NewReader("123456")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = 10
+	if _, err := uploads.RoundTrip(req); !errors.Is(err, io.ErrUnexpectedEOF) || sent != 1 || !body.closed {
+		t.Fatalf("RoundTrip = %v after %d chunks (first response closed: %v), want io.ErrUnexpectedEOF before the short final chunk is sent", err, sent, body.closed)
+	}
+}
+
+type closeRecorder struct{ closed bool }
+
+func (c *closeRecorder) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (c *closeRecorder) Close() error {
+	c.closed = true
+	return nil
+}
+
+type roundTripper func(*http.Request) (*http.Response, error)
+
+func (f roundTripper) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func assertCopied(t *testing.T, p *Provider, src string) {
+	t.Helper()
+	want, err := crane.Digest(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := crane.Digest(p.cfg.VCR+":"+string(key)+"-amd64", crane.WithAuth(&authn.Basic{Username: team, Password: apiToken})); err != nil || got != want {
+		t.Fatalf("VCR digest = %s, %v; want %s", got, err, want)
+	}
+}
+
+func mustRepository(t *testing.T, repo string) name.Repository {
+	t.Helper()
+	r, err := name.NewRepository(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
 }
 
 func TestPublishRefusesAnArchitectureAndAMissingImage(t *testing.T) {
