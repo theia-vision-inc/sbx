@@ -31,7 +31,6 @@ import (
 	"github.com/theia-vision-inc/sbx/agent"
 	"github.com/theia-vision-inc/sbx/build"
 	"github.com/theia-vision-inc/sbx/provider"
-	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -43,7 +42,6 @@ const (
 	keptPrepared  = 30 * 24 * time.Hour
 	prepareWait   = 40 * time.Minute
 	uploadChunk   = 16 << 20
-	uploadJobs    = 4
 	launchEnv     = "SBX_LAUNCH"
 	tokenEnv      = "SBX_AGENT_TOKEN"
 	tagRepository = "sbx-repository"
@@ -308,8 +306,7 @@ func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch st
 		return refuse("publish", "", "needs the builder's image repository")
 	}
 	vcr, _ := name.NewRepository(p.cfg.VCR, name.StrictValidation)
-	keychain := vcrKeychain{registry: vcr.RegistryStr(), team: p.team, token: p.token}
-	opts := []crane.Option{crane.WithContext(ctx), crane.WithAuthFromKeychain(keychain)}
+	opts := []crane.Option{crane.WithContext(ctx), crane.WithAuthFromKeychain(vcrKeychain{registry: vcr.RegistryStr(), team: p.team, token: p.token})}
 	src, dst := fmt.Sprintf("%s:%s-%s", p.cfg.Repo, key, arch), p.image(key)
 	want, err := crane.Digest(src, opts...)
 	if err != nil {
@@ -318,7 +315,7 @@ func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch st
 		return e
 	}
 	if have, err := crane.Digest(dst, opts...); err != nil || have != want {
-		if err := p.uploadLayers(ctx, src, vcr, keychain); err != nil {
+		if err := p.uploadLayers(ctx, src, vcr, opts); err != nil {
 			return err
 		}
 		if err := crane.Copy(src, dst, opts...); err != nil {
@@ -333,17 +330,13 @@ func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch st
 
 // uploadLayers puts each of src's layers that VCR lacks into vcr in chunks of p.chunk bytes, so no request outlasts the
 // registry's request timeout on a slow link; crane's copy then finds them and sends only the config and manifest.
-func (p *Provider) uploadLayers(ctx context.Context, src string, vcr name.Repository, keychain authn.Keychain) error {
+func (p *Provider) uploadLayers(ctx context.Context, src string, vcr name.Repository, opts []crane.Option) error {
 	failed := func(err error) error {
 		e := fail("publish", "", err)
-		e.Message = fmt.Sprintf("reading %s: %s", src, e.Message)
+		e.Message = fmt.Sprintf("uploading the layers of %s to %s: %s", src, vcr, e.Message)
 		return e
 	}
-	ref, err := name.ParseReference(src)
-	if err != nil {
-		return failed(err)
-	}
-	img, err := remote.Image(ref, remote.WithContext(ctx), remote.WithAuthFromKeychain(keychain))
+	img, err := crane.Pull(src, opts...)
 	if err != nil {
 		return failed(err)
 	}
@@ -353,17 +346,15 @@ func (p *Provider) uploadLayers(ctx context.Context, src string, vcr name.Reposi
 	}
 	rt, err := transport.NewWithContext(ctx, vcr.Registry, &authn.Basic{Username: p.team, Password: p.token}, transport.NewRetry(remote.DefaultTransport), []string{vcr.Scope(transport.PushScope)})
 	if err != nil {
-		e := fail("publish", "", err)
-		e.Message = fmt.Sprintf("signing in to %s: %s", vcr, e.Message)
-		return e
+		return failed(err)
 	}
 	client := &http.Client{Transport: rt}
-	var uploads errgroup.Group
-	uploads.SetLimit(uploadJobs)
 	for _, layer := range layers {
-		uploads.Go(func() error { return p.uploadLayer(ctx, client, src, vcr, layer) })
+		if err := p.uploadLayer(ctx, client, src, vcr, layer); err != nil {
+			return err
+		}
 	}
-	return uploads.Wait()
+	return nil
 }
 
 func (p *Provider) uploadLayer(ctx context.Context, client *http.Client, src string, vcr name.Repository, layer v1.Layer) error {
@@ -382,7 +373,6 @@ func (p *Provider) uploadLayer(ctx context.Context, client *http.Client, src str
 		if err != nil {
 			return nil, err
 		}
-		req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
 		for k, v := range header {
 			req.Header[k] = v
 		}
