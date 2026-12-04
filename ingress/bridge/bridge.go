@@ -50,12 +50,16 @@ func Handler(target, token string) http.Handler {
 	})
 }
 
-// Splice copies both ways between a and b, passing each side's end of stream on as a half-close, and closes both once both directions end.
+// Splice copies both ways between a and b, passing each side's end of stream on as a half-close when both sides can
+// half-close, and closes both once both directions end; when either side cannot, the first end of stream closes both.
 func Splice(a, b io.ReadWriteCloser) {
+	_, okA := a.(halfCloser)
+	_, okB := b.(halfCloser)
+	half := okA && okB
 	done := make(chan struct{}, 2)
 	pipe := func(dst, src io.ReadWriteCloser) {
 		_, err := io.Copy(dst, src)
-		if err != nil || closeWrite(dst) != nil {
+		if err != nil || !half || dst.(halfCloser).CloseWrite() != nil {
 			a.Close()
 			b.Close()
 		}
@@ -69,11 +73,8 @@ func Splice(a, b io.ReadWriteCloser) {
 	b.Close()
 }
 
-func closeWrite(c io.ReadWriteCloser) error {
-	if hc, ok := c.(interface{ CloseWrite() error }); ok {
-		return hc.CloseWrite()
-	}
-	return errors.ErrUnsupported
+type halfCloser interface {
+	CloseWrite() error
 }
 
 // NetConn carries a byte stream over ws as binary messages. Under Subprotocol an empty message is the sender's end of stream;

@@ -2,6 +2,7 @@ package bridge_test
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -278,6 +279,12 @@ func TestBridgeStreamCarriesWritesAfterTheTargetHalfCloses(t *testing.T) {
 }
 
 func TestBridgeClosesTheTargetWhenThePeerCloses(t *testing.T) {
+	for _, negotiated := range []bool{true, false} {
+		t.Run(fmt.Sprintf("negotiated=%v", negotiated), func(t *testing.T) { testBridgeClosesTheTargetWhenThePeerCloses(t, negotiated) })
+	}
+}
+
+func testBridgeClosesTheTargetWhenThePeerCloses(t *testing.T, negotiated bool) {
 	hold := make(chan struct{})
 	t.Cleanup(func() { close(hold) })
 	accepted := make(chan struct{})
@@ -292,7 +299,17 @@ func TestBridgeClosesTheTargetWhenThePeerCloses(t *testing.T) {
 		close(returned)
 	}))
 	t.Cleanup(server.Close)
-	conn := dialStream(t, "ws"+strings.TrimPrefix(server.URL, "http")+"/")
+	endpoint := "ws" + strings.TrimPrefix(server.URL, "http") + "/"
+	var conn io.Closer
+	if negotiated {
+		conn = dialStream(t, endpoint)
+	} else {
+		legacy, _, err := dialBridge(t, endpoint, nil)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		conn = legacy
+	}
 	<-accepted
 	conn.Close()
 	select {
