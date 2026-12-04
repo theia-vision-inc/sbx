@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"reflect"
@@ -810,6 +811,25 @@ type recordingRegistry struct {
 	uploads   []string
 	failPatch int
 	failures  int
+	redirect  int
+	rotation  int
+	issued    string
+	stale     []string
+}
+
+type rotatingLocation struct {
+	http.ResponseWriter
+	session string
+}
+
+func (w rotatingLocation) WriteHeader(code int) {
+	if location, err := url.Parse(w.Header().Get("Location")); err == nil && location.Path != "" {
+		query := location.Query()
+		query.Set("session", w.session)
+		location.RawQuery = query.Encode()
+		w.Header().Set("Location", location.String())
+	}
+	w.ResponseWriter.WriteHeader(code)
 }
 
 func (r *recordingRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -828,8 +848,23 @@ func (r *recordingRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) 
 	if strings.Contains(req.URL.Path, "/blobs/uploads/") && (req.Method == http.MethodPost || req.Method == http.MethodPut) {
 		r.uploads = append(r.uploads, req.Method)
 	}
+	if req.Method == http.MethodPost {
+		r.issued = ""
+	}
+	if (req.Method == http.MethodPatch || req.Method == http.MethodPut) && strings.Contains(req.URL.Path, "/blobs/uploads/") && req.URL.Query().Get("session") != r.issued {
+		r.stale = append(r.stale, req.Method+" "+req.URL.String())
+	}
 	if req.Method == http.MethodPatch {
 		r.patches = append(r.patches, fmt.Sprintf("%s %d", req.Header.Get("Content-Range"), req.ContentLength))
+		if len(r.patches) == r.redirect && req.URL.Query().Get("redirected") == "" {
+			target := *req.URL
+			query := target.Query()
+			query.Set("redirected", "1")
+			target.RawQuery = query.Encode()
+			r.mu.Unlock()
+			http.Redirect(w, req, target.String(), http.StatusTemporaryRedirect)
+			return
+		}
 		if r.failures > 0 {
 			r.failures--
 			r.mu.Unlock()
@@ -838,6 +873,9 @@ func (r *recordingRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) 
 			fmt.Fprint(w, `{"errors":[{"code":"BLOB_UPLOAD_UNKNOWN","message":"the upload was refused"}]}`)
 			return
 		}
+		r.rotation++
+		r.issued = strconv.Itoa(r.rotation)
+		w = rotatingLocation{ResponseWriter: w, session: r.issued}
 	}
 	r.mu.Unlock()
 	r.next.ServeHTTP(w, req)
@@ -912,7 +950,7 @@ func TestPublishUploadsEachMissingLayerInChunksOneAtATime(t *testing.T) {
 	if err := remote.WriteLayer(mustRepository(t, p.cfg.VCR), layers[0], remote.WithAuth(&authn.Basic{Username: team, Password: apiToken})); err != nil {
 		t.Fatalf("preload a layer: %v", err)
 	}
-	vcr.patches, vcr.uploads = nil, nil
+	vcr.patches, vcr.uploads, vcr.rotation = nil, nil, 0
 	if err := p.Publish(context.Background(), key, "amd64"); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
@@ -941,6 +979,9 @@ func TestPublishUploadsEachMissingLayerInChunksOneAtATime(t *testing.T) {
 	if want := slices.Repeat([]string{http.MethodPost, http.MethodPut}, len(layers)); !slices.Equal(vcr.uploads, want) {
 		t.Fatalf("VCR upload sessions = %v, want %v: each missing layer, then the config, finished before the next starts", vcr.uploads, want)
 	}
+	if vcr.rotation != chunks || len(vcr.stale) != 0 {
+		t.Fatalf("VCR rotated the upload Location %d times and got %v, want every PATCH and PUT at the latest Location", vcr.rotation, vcr.stale)
+	}
 }
 
 func TestPublishRetriesAChunkTheRegistryTimedOut(t *testing.T) {
@@ -953,6 +994,27 @@ func TestPublishRetriesAChunkTheRegistryTimedOut(t *testing.T) {
 	assertCopied(t, p, src)
 	if want := slices.Repeat([]string{http.MethodPost, http.MethodPut}, 3); len(vcr.patches) != 4 || vcr.patches[0] != vcr.patches[1] || !slices.Equal(vcr.uploads, want) {
 		t.Fatalf("VCR PATCH requests = %v, upload sessions = %v, want the timed-out chunk sent again in the same session", vcr.patches, vcr.uploads)
+	}
+}
+
+func TestPublishFollowsARedirectedChunkWithinIt(t *testing.T) {
+	p, _, _ := harness(t)
+	src, vcr := registries(t, p)
+	p.chunk = 100
+	vcr.redirect = 2
+	if err := p.Publish(context.Background(), key, "amd64"); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	assertCopied(t, p, src)
+	if len(vcr.patches) < 3 || vcr.patches[1] != vcr.patches[2] || !strings.HasPrefix(vcr.patches[1], "100-") {
+		t.Fatalf("VCR PATCH requests = %v, want the redirected second chunk sent again with its own range", vcr.patches)
+	}
+}
+
+func TestPublishErrorsLeaveOutTheRequestURL(t *testing.T) {
+	err := failPublish(&url.Error{Op: "Get", URL: "https://storage.example/blob?X-Amz-Signature=secret", Err: errors.New("connection refused")}, "reading %s", "src")
+	if got := err.Error(); strings.Contains(got, "secret") || !strings.Contains(got, "reading src: connection refused") {
+		t.Fatalf("failPublish = %q, want the network error without the signed URL", got)
 	}
 }
 
@@ -1008,18 +1070,28 @@ func TestPublishSkipsANondistributableLayer(t *testing.T) {
 
 func TestChunkedUploadsRefusesASourceBlobThatEndsShort(t *testing.T) {
 	var sent int
+	body := &closeRecorder{}
 	uploads := chunkedUploads{inner: roundTripper(func(*http.Request) (*http.Response, error) {
 		sent++
-		return &http.Response{StatusCode: http.StatusAccepted, Body: http.NoBody}, nil
+		return &http.Response{StatusCode: http.StatusAccepted, Body: body}, nil
 	}), size: 4, wait: time.Millisecond}
 	req, err := http.NewRequest(http.MethodPatch, "https://vcr.example/v2/r/blobs/uploads/1", io.NopCloser(strings.NewReader("123456")))
 	if err != nil {
 		t.Fatal(err)
 	}
 	req.ContentLength = 10
-	if _, err := uploads.RoundTrip(req); !errors.Is(err, io.ErrUnexpectedEOF) || sent != 1 {
-		t.Fatalf("RoundTrip = %v after %d chunks, want io.ErrUnexpectedEOF before the short final chunk is sent", err, sent)
+	if _, err := uploads.RoundTrip(req); !errors.Is(err, io.ErrUnexpectedEOF) || sent != 1 || !body.closed {
+		t.Fatalf("RoundTrip = %v after %d chunks (first response closed: %v), want io.ErrUnexpectedEOF before the short final chunk is sent", err, sent, body.closed)
 	}
+}
+
+type closeRecorder struct{ closed bool }
+
+func (c *closeRecorder) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (c *closeRecorder) Close() error {
+	c.closed = true
+	return nil
 }
 
 type roundTripper func(*http.Request) (*http.Response, error)

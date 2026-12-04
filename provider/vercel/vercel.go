@@ -5,7 +5,6 @@ package vercel
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -319,7 +318,7 @@ func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch st
 		return failPublish(err, "reading %s", src)
 	}
 	if have, err := crane.Digest(dst, opts...); err != nil || have != want {
-		if err := uploadLayers(src, vcr, opts); err != nil {
+		if err := uploadLayers(ctx, src, vcr, opts); err != nil {
 			return err
 		}
 		if err := crane.Copy(src, dst, opts...); err != nil {
@@ -330,7 +329,7 @@ func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch st
 	return err
 }
 
-func uploadLayers(src string, vcr name.Repository, opts []crane.Option) error {
+func uploadLayers(ctx context.Context, src string, vcr name.Repository, opts []crane.Option) error {
 	img, err := crane.Pull(src, opts...)
 	if err != nil {
 		return failPublish(err, "reading %s", src)
@@ -339,12 +338,16 @@ func uploadLayers(src string, vcr name.Repository, opts []crane.Option) error {
 	if err != nil {
 		return failPublish(err, "reading the layers of %s", src)
 	}
+	pusher, err := remote.NewPusher(crane.GetOptions(opts...).Remote...)
+	if err != nil {
+		return failPublish(err, "writing to %s", vcr)
+	}
 	for _, layer := range layers {
 		digest, err := layer.Digest()
 		if err != nil {
 			return failPublish(err, "reading the layers of %s", src)
 		}
-		if err := remote.WriteLayer(vcr, layer, crane.GetOptions(opts...).Remote...); err != nil {
+		if err := pusher.Upload(ctx, vcr, layer); err != nil {
 			return failPublish(err, "copying layer %s of %s to %s", digest, src, vcr)
 		}
 	}
@@ -353,7 +356,15 @@ func uploadLayers(src string, vcr name.Repository, opts []crane.Option) error {
 
 func failPublish(err error, format string, args ...any) error {
 	e := fail("publish", "", err)
-	detail := cmp.Or(e.Message, err.Error())
+	detail := e.Message
+	var request *url.Error
+	switch {
+	case detail != "":
+	case errors.As(err, &request):
+		detail = request.Err.Error()
+	default:
+		detail = err.Error()
+	}
 	var registry *transport.Error
 	if errors.As(err, &registry) && len(registry.Errors) > 0 {
 		detail = fmt.Sprintf("%s (HTTP %d)", detail, registry.StatusCode)
@@ -379,20 +390,23 @@ func (t chunkedUploads) RoundTrip(req *http.Request) (*http.Response, error) {
 	for offset := int64(0); ; {
 		n, err := io.ReadFull(req.Body, chunk)
 		end := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
-		if err != nil && !end {
-			return nil, err
-		}
-		if end && req.ContentLength > 0 && offset+int64(n) != req.ContentLength {
-			return nil, fmt.Errorf("the blob ended after %d of its %d bytes: %w", offset+int64(n), req.ContentLength, io.ErrUnexpectedEOF)
-		}
-		if n == 0 && resp != nil {
+		switch {
+		case err != nil && !end:
+		case end && req.ContentLength > 0 && offset+int64(n) != req.ContentLength:
+			err = fmt.Errorf("the blob ended after %d of its %d bytes: %w", offset+int64(n), req.ContentLength, io.ErrUnexpectedEOF)
+		case n == 0 && resp != nil:
 			return resp, nil
+		default:
+			err = nil
 		}
 		if resp != nil {
 			resp.Body.Close()
-			if location, err = location.Parse(resp.Header.Get("Location")); err != nil {
-				return nil, err
+			if err == nil {
+				location, err = resp.Request.URL.Parse(resp.Header.Get("Location"))
 			}
+		}
+		if err != nil {
+			return nil, err
 		}
 		if resp, err = t.send(req, location, offset, chunk[:n]); err != nil || end || resp.StatusCode/100 != 2 {
 			return resp, err
@@ -402,18 +416,21 @@ func (t chunkedUploads) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (t chunkedUploads) send(req *http.Request, location *url.URL, offset int64, body []byte) (*http.Response, error) {
+	client := &http.Client{Transport: t.inner}
 	wait := t.wait
 	for attempt := 1; ; attempt++ {
 		chunk := req.Clone(req.Context())
 		chunk.URL, chunk.Host = location, ""
-		chunk.Body, chunk.GetBody, chunk.ContentLength = io.NopCloser(bytes.NewReader(body)), nil, int64(len(body))
+		chunk.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
+		chunk.Body, _ = chunk.GetBody()
+		chunk.ContentLength = int64(len(body))
 		if len(body) > 0 {
 			chunk.Header.Set("Content-Range", fmt.Sprintf("%d-%d", offset, offset+int64(len(body))-1))
 		}
 		if location.Host != req.URL.Host {
 			chunk.Header.Del("Authorization")
 		}
-		resp, err := t.inner.RoundTrip(chunk)
+		resp, err := client.Do(chunk)
 		if err != nil || attempt == chunkAttempts || (resp.StatusCode != http.StatusRequestTimeout && resp.StatusCode < 500) {
 			return resp, err
 		}
