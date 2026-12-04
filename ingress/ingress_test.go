@@ -527,3 +527,127 @@ func TestIdleStopIgnoresRefusedConnections(t *testing.T) {
 		t.Fatal("refused connections kept the ingress up past its idle time")
 	}
 }
+
+// echoAfterEOF is a guest that reads each connection to end of stream, then writes back what it read and closes; with config it speaks TLS.
+func echoAfterEOF(t *testing.T, config *tls.Config) string {
+	t.Helper()
+	l := listen(t)
+	t.Cleanup(func() { l.Close() })
+	accept := l
+	if config != nil {
+		accept = tls.NewListener(l, config)
+	}
+	go func() {
+		for {
+			conn, err := accept.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				request, _ := io.ReadAll(conn)
+				conn.Write(request)
+			}()
+		}
+	}()
+	return l.Addr().String()
+}
+
+func TestHalfCloseReachesTheGuest(t *testing.T) {
+	public := newCA(t, "public")
+	deviceCA := newCA(t, "device")
+	for _, listener := range []string{"front", "passthrough"} {
+		for _, via := range []string{"bridge", "direct"} {
+			t.Run(listener+"/"+via, func(t *testing.T) {
+				name, port, roots := "web-abc."+domain, 443, public.pool
+				var guestTLS *tls.Config
+				if listener == "passthrough" {
+					name, port, roots = "mqtt-abc."+domain, 8883, deviceCA.pool
+					guestTLS = &tls.Config{Certificates: []tls.Certificate{deviceCA.server(t, name)}}
+				}
+				guest := echoAfterEOF(t, guestTLS)
+				endpoint := "tcp://" + guest
+				if via == "bridge" {
+					endpoint = serveBridge(t, guest, "")
+				}
+				table := &routes{table: map[lookup]ingress.Route{{name, port}: {Endpoint: endpoint}}}
+				in := start(t, ingress.Config{Certs: wildcard(t, public), Resolve: table.resolve}, 8883)
+				addr := in.front
+				if listener == "passthrough" {
+					addr = in.passthrough[8883]
+				}
+				raw, err := net.Dial("tcp", addr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer raw.Close()
+				raw.SetDeadline(time.Now().Add(5 * time.Second))
+				conn := tls.Client(raw, &tls.Config{ServerName: name, RootCAs: roots})
+				if _, err := io.WriteString(conn, "request"); err != nil {
+					t.Fatal(err)
+				}
+				if err := conn.CloseWrite(); err != nil {
+					t.Fatal(err)
+				}
+				if err := raw.(*net.TCPConn).CloseWrite(); err != nil {
+					t.Fatal(err)
+				}
+				got, err := io.ReadAll(conn)
+				if err != nil || string(got) != "request" {
+					t.Fatalf("response after half-close = %q, %v; want %q and end of stream", got, err, "request")
+				}
+			})
+		}
+	}
+}
+
+func TestRunStopsWithAHalfClosedConnection(t *testing.T) {
+	deviceCA := newCA(t, "device")
+	name := "mqtt-abc." + domain
+	guest := listen(t)
+	t.Cleanup(func() { guest.Close() })
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	sawEOF := make(chan struct{})
+	go func() {
+		conn, err := tls.NewListener(guest, &tls.Config{Certificates: []tls.Certificate{deviceCA.server(t, name)}}).Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		io.ReadAll(conn)
+		close(sawEOF)
+		<-hold
+	}()
+	table := &routes{table: map[lookup]ingress.Route{{name, 8883}: {Endpoint: "tcp://" + guest.Addr().String()}}}
+	passthrough := listen(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- ingress.Run(ctx, ingress.Config{Certs: wildcard(t, newCA(t, "public")), Resolve: table.resolve}, listen(t), map[int]net.Listener{8883: passthrough})
+	}()
+
+	raw, err := net.Dial("tcp", passthrough.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if err := tls.Client(raw, &tls.Config{ServerName: name, RootCAs: deviceCA.pool}).Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-sawEOF:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the guest never saw the client's end of stream")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after its context ended while the guest held a half-closed connection")
+	}
+}

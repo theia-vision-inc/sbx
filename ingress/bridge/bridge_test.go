@@ -2,6 +2,7 @@ package bridge_test
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -169,5 +170,165 @@ func TestBridgeUnderStripPrefix(t *testing.T) {
 		if _, resp, err := dialBridge(t, endpoint+path, nil); err == nil || resp == nil || resp.StatusCode != http.StatusNotFound {
 			t.Fatalf("dial %s = %v, %v; want status 404", path, resp, err)
 		}
+	}
+}
+
+func dialStream(t *testing.T, endpoint string) io.ReadWriteCloser {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{Subprotocols: []string{bridge.Subprotocol}})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	conn := bridge.NetConn(context.Background(), ws)
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+func closeWrite(t *testing.T, conn io.ReadWriteCloser) {
+	t.Helper()
+	hc, ok := conn.(interface{ CloseWrite() error })
+	if !ok {
+		t.Fatalf("%T cannot half-close, want the negotiated bridge stream", conn)
+	}
+	if err := hc.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+}
+
+// readAll reads r to end of stream, failing the test after 5 s.
+func readAll(t *testing.T, r io.Reader) string {
+	t.Helper()
+	got := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(r)
+		got <- string(b)
+	}()
+	select {
+	case s := <-got:
+		return s
+	case <-time.After(5 * time.Second):
+		t.Fatal("no end of stream within 5s")
+		return ""
+	}
+}
+
+// target accepts TCP connections and hands each to handle.
+func target(t *testing.T, handle func(*net.TCPConn)) string {
+	t.Helper()
+	l := listen(t)
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go handle(conn.(*net.TCPConn))
+		}
+	}()
+	return l.Addr().String()
+}
+
+func TestBridgeStreamDeliversTheResponseAfterTheClientHalfCloses(t *testing.T) {
+	endpoint := serve(t, target(t, func(c *net.TCPConn) {
+		defer c.Close()
+		request, _ := io.ReadAll(c)
+		c.Write(request)
+	}), "")
+	conn := dialStream(t, endpoint)
+	if n, err := conn.Write(nil); n != 0 || err != nil {
+		t.Fatalf("Write(nil) = %d, %v; want 0, nil", n, err)
+	}
+	request := strings.Repeat("x", 200_000)
+	if _, err := io.WriteString(conn, request); err != nil {
+		t.Fatal(err)
+	}
+	closeWrite(t, conn)
+	if got := readAll(t, conn); got != request {
+		t.Fatalf("response after half-close is %d bytes, want the %d sent", len(got), len(request))
+	}
+}
+
+func TestBridgeStreamCarriesWritesAfterTheTargetHalfCloses(t *testing.T) {
+	received := make(chan string, 1)
+	endpoint := serve(t, target(t, func(c *net.TCPConn) {
+		defer c.Close()
+		io.WriteString(c, "hello")
+		c.CloseWrite()
+		b, _ := io.ReadAll(c)
+		received <- string(b)
+	}), "")
+	conn := dialStream(t, endpoint)
+	if got := readAll(t, conn); got != "hello" {
+		t.Fatalf("read %q before the target's end of stream, want %q", got, "hello")
+	}
+	if _, err := io.WriteString(conn, "later"); err != nil {
+		t.Fatal(err)
+	}
+	closeWrite(t, conn)
+	select {
+	case got := <-received:
+		if got != "later" {
+			t.Fatalf("target received %q after its half-close, want %q", got, "later")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("target never reached end of stream")
+	}
+}
+
+func TestBridgeClosesTheTargetWhenThePeerCloses(t *testing.T) {
+	for _, negotiated := range []bool{true, false} {
+		t.Run(fmt.Sprintf("negotiated=%v", negotiated), func(t *testing.T) { testBridgeClosesTheTargetWhenThePeerCloses(t, negotiated) })
+	}
+}
+
+func testBridgeClosesTheTargetWhenThePeerCloses(t *testing.T, negotiated bool) {
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	accepted := make(chan struct{})
+	handler := bridge.Handler(target(t, func(c *net.TCPConn) {
+		defer c.Close()
+		close(accepted)
+		<-hold
+	}), "")
+	returned := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler.ServeHTTP(w, r)
+		close(returned)
+	}))
+	t.Cleanup(server.Close)
+	endpoint := "ws" + strings.TrimPrefix(server.URL, "http") + "/"
+	var conn io.Closer
+	if negotiated {
+		conn = dialStream(t, endpoint)
+	} else {
+		legacy, _, err := dialBridge(t, endpoint, nil)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		conn = legacy
+	}
+	<-accepted
+	conn.Close()
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the bridge kept its target connection after the peer closed the WebSocket")
+	}
+}
+
+func TestBridgeClosesForAPeerWithoutHalfClose(t *testing.T) {
+	endpoint := serve(t, target(t, func(c *net.TCPConn) {
+		io.WriteString(c, "bye")
+		c.Close()
+	}), "")
+	conn, _, err := dialBridge(t, endpoint, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	if got := readAll(t, conn); got != "bye" {
+		t.Fatalf("read %q, want %q and end of stream once the target closes", got, "bye")
 	}
 }
