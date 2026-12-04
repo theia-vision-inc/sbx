@@ -24,8 +24,12 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/crane"
+	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/random"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/theia-vision-inc/sbx/build"
 	"github.com/theia-vision-inc/sbx/provider"
 	"github.com/theia-vision-inc/sbx/spec"
@@ -400,6 +404,7 @@ func harness(t *testing.T) (*Provider, *fakeVercel, *fakeAgent) {
 		ready:          2 * time.Second,
 		prepareTimeout: 2 * time.Second,
 		chunk:          uploadChunk,
+		chunkRetry:     time.Millisecond,
 	}
 	return p, fake, agent
 }
@@ -802,7 +807,9 @@ type recordingRegistry struct {
 	auths     []string
 	puts      int
 	patches   []string
+	uploads   []string
 	failPatch int
+	failures  int
 }
 
 func (r *recordingRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -818,11 +825,17 @@ func (r *recordingRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) 
 	if req.Method == http.MethodPut && strings.Contains(req.URL.Path, "/manifests/") {
 		r.puts++
 	}
+	if strings.Contains(req.URL.Path, "/blobs/uploads/") && (req.Method == http.MethodPost || req.Method == http.MethodPut) {
+		r.uploads = append(r.uploads, req.Method)
+	}
 	if req.Method == http.MethodPatch {
 		r.patches = append(r.patches, fmt.Sprintf("%s %d", req.Header.Get("Content-Range"), req.ContentLength))
-		if r.failPatch != 0 {
+		if r.failures > 0 {
+			r.failures--
 			r.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(r.failPatch)
+			fmt.Fprint(w, `{"errors":[{"code":"BLOB_UPLOAD_UNKNOWN","message":"the upload was refused"}]}`)
 			return
 		}
 	}
@@ -884,52 +897,153 @@ func TestPublishCopiesTheBuiltImageIntoVCROnce(t *testing.T) {
 	}
 }
 
-func TestPublishUploadsEachLayerInChunks(t *testing.T) {
+func TestPublishUploadsEachMissingLayerInChunksOneAtATime(t *testing.T) {
 	p, _, _ := harness(t)
 	src, vcr := registries(t, p)
 	p.chunk = 100
+	img, err := crane.Pull(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layers, err := img.Layers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.WriteLayer(mustRepository(t, p.cfg.VCR), layers[0], remote.WithAuth(&authn.Basic{Username: team, Password: apiToken})); err != nil {
+		t.Fatalf("preload a layer: %v", err)
+	}
+	vcr.patches, vcr.uploads = nil, nil
 	if err := p.Publish(context.Background(), key, "amd64"); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
-	want, _ := crane.Digest(src)
-	if got, err := crane.Digest(p.cfg.VCR+":"+string(key)+"-amd64", crane.WithAuth(&authn.Basic{Username: team, Password: apiToken})); err != nil || got != want {
-		t.Fatalf("VCR digest = %s, %v; want %s", got, err, want)
+	assertCopied(t, p, src)
+	config, err := img.RawConfigFile()
+	if err != nil {
+		t.Fatal(err)
 	}
-	img, _ := crane.Pull(src)
-	layers, _ := img.Layers()
-	var chunks int
-	for _, layer := range layers {
-		size, _ := layer.Size()
+	chunks := (len(config) + 99) / 100
+	for _, layer := range layers[1:] {
+		size, err := layer.Size()
+		if err != nil {
+			t.Fatal(err)
+		}
 		chunks += int((size + 99) / 100)
 	}
-	ranged := slices.DeleteFunc(slices.Clone(vcr.patches), func(patch string) bool { return strings.HasPrefix(patch, " ") })
-	if len(ranged) != chunks || len(vcr.patches) != chunks+1 {
-		t.Fatalf("VCR PATCH requests = %v, want %d layer chunks of at most 100 bytes, each with its Content-Range, and crane's one config upload", vcr.patches, chunks)
+	if len(vcr.patches) != chunks {
+		t.Fatalf("VCR PATCH requests = %v, want %d chunks of at most 100 bytes of the missing layers and the config", vcr.patches, chunks)
 	}
-	for _, patch := range ranged {
+	for _, patch := range vcr.patches {
 		var start, end, length int
 		if _, err := fmt.Sscanf(patch, "%d-%d %d", &start, &end, &length); err != nil || end-start+1 != length || length > 100 {
 			t.Errorf("PATCH %q, want a Content-Range matching its length of at most 100 bytes", patch)
 		}
+	}
+	if want := slices.Repeat([]string{http.MethodPost, http.MethodPut}, len(layers)); !slices.Equal(vcr.uploads, want) {
+		t.Fatalf("VCR upload sessions = %v, want %v: each missing layer, then the config, finished before the next starts", vcr.uploads, want)
+	}
+}
+
+func TestPublishRetriesAChunkTheRegistryTimedOut(t *testing.T) {
+	p, _, _ := harness(t)
+	src, vcr := registries(t, p)
+	vcr.failPatch, vcr.failures = http.StatusRequestTimeout, 1
+	if err := p.Publish(context.Background(), key, "amd64"); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	assertCopied(t, p, src)
+	if want := slices.Repeat([]string{http.MethodPost, http.MethodPut}, 3); len(vcr.patches) != 4 || vcr.patches[0] != vcr.patches[1] || !slices.Equal(vcr.uploads, want) {
+		t.Fatalf("VCR PATCH requests = %v, upload sessions = %v, want the timed-out chunk sent again in the same session", vcr.patches, vcr.uploads)
 	}
 }
 
 func TestPublishNamesTheLayerAndStatusOfAFailedUpload(t *testing.T) {
 	p, _, _ := harness(t)
 	src, vcr := registries(t, p)
-	vcr.failPatch = http.StatusRequestEntityTooLarge
+	vcr.failPatch, vcr.failures = http.StatusRequestedRangeNotSatisfiable, 1000
 	err := p.Publish(context.Background(), key, "amd64")
-	img, _ := crane.Pull(src)
-	layers, _ := img.Layers()
-	var digests []string
-	for _, layer := range layers {
-		digest, _ := layer.Digest()
-		digests = append(digests, digest.String())
+	img, perr := crane.Pull(src)
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	layers, perr := img.Layers()
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	first, perr := layers[0].Digest()
+	if perr != nil {
+		t.Fatal(perr)
 	}
 	got := providerError(t, err)
-	if got.Code != "413" || !slices.ContainsFunc(digests, func(d string) bool { return strings.Contains(got.Error(), "layer "+d) }) {
-		t.Fatalf("Publish = %v (code %q), want the failed layer's digest and the registry's 413", err, got.Code)
+	if got.Code != "BLOB_UPLOAD_UNKNOWN" || !strings.Contains(got.Error(), "layer "+first.String()) || !strings.Contains(got.Error(), "HTTP 416") {
+		t.Fatalf("Publish = %v (code %q), want the first layer's digest, the registry's code and its 416", err, got.Code)
 	}
+}
+
+func TestPublishSkipsANondistributableLayer(t *testing.T) {
+	p, _, _ := harness(t)
+	src, vcr := registries(t, p)
+	base, err := crane.Pull(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign, err := random.Layer(64, types.DockerForeignLayer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := mutate.Append(base, mutate.Addendum{Layer: foreign, URLs: []string{"https://foreign.invalid/blob"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := crane.Push(img, src); err != nil {
+		t.Fatalf("push source: %v", err)
+	}
+	if err := p.Publish(context.Background(), key, "amd64"); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	assertCopied(t, p, src)
+	if want := slices.Repeat([]string{http.MethodPost, http.MethodPut}, 3); !slices.Equal(vcr.uploads, want) {
+		t.Fatalf("VCR upload sessions = %v, want %v: the two distributable layers and the config only", vcr.uploads, want)
+	}
+}
+
+func TestChunkedUploadsRefusesASourceBlobThatEndsShort(t *testing.T) {
+	var sent int
+	uploads := chunkedUploads{inner: roundTripper(func(*http.Request) (*http.Response, error) {
+		sent++
+		return &http.Response{StatusCode: http.StatusAccepted, Body: http.NoBody}, nil
+	}), size: 4, wait: time.Millisecond}
+	req, err := http.NewRequest(http.MethodPatch, "https://vcr.example/v2/r/blobs/uploads/1", io.NopCloser(strings.NewReader("123456")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = 10
+	if _, err := uploads.RoundTrip(req); !errors.Is(err, io.ErrUnexpectedEOF) || sent != 1 {
+		t.Fatalf("RoundTrip = %v after %d chunks, want io.ErrUnexpectedEOF before the short final chunk is sent", err, sent)
+	}
+}
+
+type roundTripper func(*http.Request) (*http.Response, error)
+
+func (f roundTripper) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func assertCopied(t *testing.T, p *Provider, src string) {
+	t.Helper()
+	want, err := crane.Digest(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := crane.Digest(p.cfg.VCR+":"+string(key)+"-amd64", crane.WithAuth(&authn.Basic{Username: team, Password: apiToken})); err != nil || got != want {
+		t.Fatalf("VCR digest = %s, %v; want %s", got, err, want)
+	}
+}
+
+func mustRepository(t *testing.T, repo string) name.Repository {
+	t.Helper()
+	r, err := name.NewRepository(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
 }
 
 func TestPublishRefusesAnArchitectureAndAMissingImage(t *testing.T) {
