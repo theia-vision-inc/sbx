@@ -50,22 +50,19 @@ func forwardCommand(ctx context.Context, s *session, args []string) error {
 	defer closeConns()
 	f := &forward{p: p, id: id, port: port}
 	var open sync.WaitGroup
-	var backoff time.Duration
 	for {
 		conn, err := l.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				break
 			}
-			backoff = min(max(2*backoff, 5*time.Millisecond), time.Second)
-			s.log.WarnContext(ctx, "Forward could not accept a connection", "error", err, "retry_in", backoff.String())
+			s.log.WarnContext(ctx, "Forward could not accept a connection and retries in a second", "error", err)
 			select {
 			case <-ctx.Done():
-			case <-time.After(backoff):
+			case <-time.After(time.Second):
 			}
 			continue
 		}
-		backoff = 0
 		open.Go(func() {
 			defer conn.Close()
 			upstream, err := f.dial(conns)
@@ -78,7 +75,10 @@ func forwardCommand(ctx context.Context, s *session, args []string) error {
 			ingress.Splice(conn, upstream)
 		})
 	}
-	grace := time.AfterFunc(forwardGrace, closeConns)
+	grace := time.AfterFunc(forwardGrace, func() {
+		s.log.WarnContext(ctx, "Forward closed the connections still open after its grace", "grace", forwardGrace.String())
+		closeConns()
+	})
 	open.Wait()
 	grace.Stop()
 	return nil
