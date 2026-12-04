@@ -399,6 +399,7 @@ func harness(t *testing.T) (*Provider, *fakeVercel, *fakeAgent) {
 		poll:           time.Millisecond,
 		ready:          2 * time.Second,
 		prepareTimeout: 2 * time.Second,
+		chunk:          uploadChunk,
 	}
 	return p, fake, agent
 }
@@ -796,10 +797,12 @@ func TestLaunchDeletesASandboxThatNeverGetsReady(t *testing.T) {
 
 // recordingRegistry is an in-memory OCI registry behind a Basic challenge, as VCR is, recording the credentials each request carried.
 type recordingRegistry struct {
-	mu    sync.Mutex
-	next  http.Handler
-	auths []string
-	puts  int
+	mu        sync.Mutex
+	next      http.Handler
+	auths     []string
+	puts      int
+	patches   []string
+	failPatch int
 }
 
 func (r *recordingRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -814,6 +817,14 @@ func (r *recordingRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) 
 	}
 	if req.Method == http.MethodPut && strings.Contains(req.URL.Path, "/manifests/") {
 		r.puts++
+	}
+	if req.Method == http.MethodPatch {
+		r.patches = append(r.patches, fmt.Sprintf("%s %d", req.Header.Get("Content-Range"), req.ContentLength))
+		if r.failPatch != 0 {
+			r.mu.Unlock()
+			w.WriteHeader(r.failPatch)
+			return
+		}
 	}
 	r.mu.Unlock()
 	r.next.ServeHTTP(w, req)
@@ -870,6 +881,54 @@ func TestPublishCopiesTheBuiltImageIntoVCROnce(t *testing.T) {
 	}
 	if vcr.puts != 1 || len(fake.creates) != 0 {
 		t.Fatalf("second Publish put %d manifests and created %d sandboxes, want a cache hit", vcr.puts, len(fake.creates))
+	}
+}
+
+func TestPublishUploadsEachLayerInChunks(t *testing.T) {
+	p, _, _ := harness(t)
+	src, vcr := registries(t, p)
+	p.chunk = 100
+	if err := p.Publish(context.Background(), key, "amd64"); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	want, _ := crane.Digest(src)
+	if got, err := crane.Digest(p.cfg.VCR+":"+string(key)+"-amd64", crane.WithAuth(&authn.Basic{Username: team, Password: apiToken})); err != nil || got != want {
+		t.Fatalf("VCR digest = %s, %v; want %s", got, err, want)
+	}
+	img, _ := crane.Pull(src)
+	layers, _ := img.Layers()
+	var chunks int
+	for _, layer := range layers {
+		size, _ := layer.Size()
+		chunks += int((size + 99) / 100)
+	}
+	ranged := slices.DeleteFunc(slices.Clone(vcr.patches), func(patch string) bool { return strings.HasPrefix(patch, " ") })
+	if len(ranged) != chunks || len(vcr.patches) != chunks+1 {
+		t.Fatalf("VCR PATCH requests = %v, want %d layer chunks of at most 100 bytes, each with its Content-Range, and crane's one config upload", vcr.patches, chunks)
+	}
+	for _, patch := range ranged {
+		var start, end, length int
+		if _, err := fmt.Sscanf(patch, "%d-%d %d", &start, &end, &length); err != nil || end-start+1 != length || length > 100 {
+			t.Errorf("PATCH %q, want a Content-Range matching its length of at most 100 bytes", patch)
+		}
+	}
+}
+
+func TestPublishNamesTheLayerAndStatusOfAFailedUpload(t *testing.T) {
+	p, _, _ := harness(t)
+	src, vcr := registries(t, p)
+	vcr.failPatch = http.StatusRequestEntityTooLarge
+	err := p.Publish(context.Background(), key, "amd64")
+	img, _ := crane.Pull(src)
+	layers, _ := img.Layers()
+	var digests []string
+	for _, layer := range layers {
+		digest, _ := layer.Digest()
+		digests = append(digests, digest.String())
+	}
+	got := providerError(t, err)
+	if got.Code != "413" || !slices.ContainsFunc(digests, func(d string) bool { return strings.Contains(got.Error(), "layer "+d) }) {
+		t.Fatalf("Publish = %v (code %q), want the failed layer's digest and the registry's 413", err, got.Code)
 	}
 }
 

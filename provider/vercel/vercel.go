@@ -25,10 +25,13 @@ import (
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/crane"
 	"github.com/google/go-containerregistry/pkg/name"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/theia-vision-inc/sbx/agent"
 	"github.com/theia-vision-inc/sbx/build"
 	"github.com/theia-vision-inc/sbx/provider"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -39,6 +42,8 @@ const (
 	minSnapshot   = 24 * time.Hour
 	keptPrepared  = 30 * 24 * time.Hour
 	prepareWait   = 40 * time.Minute
+	uploadChunk   = 16 << 20
+	uploadJobs    = 4
 	launchEnv     = "SBX_LAUNCH"
 	tokenEnv      = "SBX_AGENT_TOKEN"
 	tagRepository = "sbx-repository"
@@ -68,6 +73,7 @@ type Provider struct {
 	poll           time.Duration
 	ready          time.Duration
 	prepareTimeout time.Duration
+	chunk          int
 }
 
 var _ provider.Provider = (*Provider)(nil)
@@ -83,7 +89,7 @@ func New(cfg Config) (*Provider, error) {
 	if _, err := name.NewRepository(cfg.VCR, name.StrictValidation); err != nil {
 		return nil, refuse("config", "", "VCR %q must be a Vercel Container Registry repository such as vcr.vercel.com/<team>/<project>/<repository>: %v", cfg.VCR, err)
 	}
-	p := &Provider{cfg: cfg, api: "https://api.vercel.com", poll: time.Second, ready: 5 * time.Minute, prepareTimeout: prepareWait}
+	p := &Provider{cfg: cfg, api: "https://api.vercel.com", poll: time.Second, ready: 5 * time.Minute, prepareTimeout: prepareWait, chunk: uploadChunk}
 	if cfg.PrepareTimeout != "" {
 		d, err := time.ParseDuration(cfg.PrepareTimeout)
 		if err != nil || d <= 0 {
@@ -302,7 +308,8 @@ func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch st
 		return refuse("publish", "", "needs the builder's image repository")
 	}
 	vcr, _ := name.NewRepository(p.cfg.VCR, name.StrictValidation)
-	opts := []crane.Option{crane.WithContext(ctx), crane.WithAuthFromKeychain(vcrKeychain{registry: vcr.RegistryStr(), team: p.team, token: p.token})}
+	keychain := vcrKeychain{registry: vcr.RegistryStr(), team: p.team, token: p.token}
+	opts := []crane.Option{crane.WithContext(ctx), crane.WithAuthFromKeychain(keychain)}
 	src, dst := fmt.Sprintf("%s:%s-%s", p.cfg.Repo, key, arch), p.image(key)
 	want, err := crane.Digest(src, opts...)
 	if err != nil {
@@ -311,6 +318,9 @@ func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch st
 		return e
 	}
 	if have, err := crane.Digest(dst, opts...); err != nil || have != want {
+		if err := p.uploadLayers(ctx, src, vcr, keychain); err != nil {
+			return err
+		}
 		if err := crane.Copy(src, dst, opts...); err != nil {
 			e := fail("publish", "", err)
 			e.Message = fmt.Sprintf("copying %s to %s: %s", src, dst, e.Message)
@@ -319,6 +329,108 @@ func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch st
 	}
 	_, err = p.prepare(ctx, "publish", key)
 	return err
+}
+
+// uploadLayers puts each of src's layers that VCR lacks into vcr in chunks of p.chunk bytes, so no request outlasts the
+// registry's request timeout on a slow link; crane's copy then finds them and sends only the config and manifest.
+func (p *Provider) uploadLayers(ctx context.Context, src string, vcr name.Repository, keychain authn.Keychain) error {
+	failed := func(err error) error {
+		e := fail("publish", "", err)
+		e.Message = fmt.Sprintf("reading %s: %s", src, e.Message)
+		return e
+	}
+	ref, err := name.ParseReference(src)
+	if err != nil {
+		return failed(err)
+	}
+	img, err := remote.Image(ref, remote.WithContext(ctx), remote.WithAuthFromKeychain(keychain))
+	if err != nil {
+		return failed(err)
+	}
+	layers, err := img.Layers()
+	if err != nil {
+		return failed(err)
+	}
+	rt, err := transport.NewWithContext(ctx, vcr.Registry, &authn.Basic{Username: p.team, Password: p.token}, transport.NewRetry(remote.DefaultTransport), []string{vcr.Scope(transport.PushScope)})
+	if err != nil {
+		e := fail("publish", "", err)
+		e.Message = fmt.Sprintf("signing in to %s: %s", vcr, e.Message)
+		return e
+	}
+	client := &http.Client{Transport: rt}
+	var uploads errgroup.Group
+	uploads.SetLimit(uploadJobs)
+	for _, layer := range layers {
+		uploads.Go(func() error { return p.uploadLayer(ctx, client, src, vcr, layer) })
+	}
+	return uploads.Wait()
+}
+
+func (p *Provider) uploadLayer(ctx context.Context, client *http.Client, src string, vcr name.Repository, layer v1.Layer) error {
+	digest, err := layer.Digest()
+	if err != nil {
+		return fail("publish", "", err)
+	}
+	failed := func(err error) error {
+		e := fail("publish", "", err)
+		e.Message = fmt.Sprintf("copying layer %s of %s to %s: %s", digest, src, vcr, e.Message)
+		return e
+	}
+	blobs := &url.URL{Scheme: vcr.Scheme(), Host: vcr.RegistryStr(), Path: "/v2/" + vcr.RepositoryStr() + "/blobs/"}
+	send := func(method string, target *url.URL, body []byte, header http.Header, want ...int) (*url.URL, error) {
+		req, err := http.NewRequestWithContext(ctx, method, target.String(), bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
+		for k, v := range header {
+			req.Header[k] = v
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		if err := transport.CheckError(resp, want...); err != nil {
+			return nil, err
+		}
+		return resp.Request.URL.Parse(resp.Header.Get("Location"))
+	}
+	if _, err := send(http.MethodHead, blobs.JoinPath(digest.String()), nil, nil, http.StatusOK); err == nil {
+		return nil
+	}
+	location, err := send(http.MethodPost, blobs.JoinPath("uploads/"), nil, nil, http.StatusAccepted)
+	if err != nil {
+		return failed(err)
+	}
+	blob, err := layer.Compressed()
+	if err != nil {
+		return failed(err)
+	}
+	defer blob.Close()
+	chunk := make([]byte, p.chunk)
+	for offset, last := 0, false; !last; {
+		n, err := io.ReadFull(blob, chunk)
+		last = errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+		if err != nil && !last {
+			return failed(err)
+		}
+		if n == 0 {
+			break
+		}
+		header := http.Header{"Content-Type": {"application/octet-stream"}, "Content-Range": {fmt.Sprintf("%d-%d", offset, offset+n-1)}}
+		if location, err = send(http.MethodPatch, location, chunk[:n], header, http.StatusAccepted, http.StatusNoContent); err != nil {
+			return failed(err)
+		}
+		offset += n
+	}
+	query := location.Query()
+	query.Set("digest", digest.String())
+	location.RawQuery = query.Encode()
+	if _, err := send(http.MethodPut, location, nil, nil, http.StatusCreated); err != nil {
+		return failed(err)
+	}
+	return nil
 }
 
 func preparedName(key build.ImageKey) string {
