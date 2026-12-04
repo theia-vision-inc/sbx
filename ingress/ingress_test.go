@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
@@ -334,7 +335,9 @@ func wantClosed(t *testing.T, addr, serverName string, roots *x509.CertPool) {
 	raw.SetDeadline(time.Now().Add(5 * time.Second))
 	conn := tls.Client(raw, &tls.Config{ServerName: serverName, RootCAs: roots, InsecureSkipVerify: serverName == ""})
 	if err := conn.Handshake(); err == nil {
-		if _, err := conn.Read(make([]byte, 1)); err == nil {
+		_, err := conn.Read(make([]byte, 1))
+		var netErr net.Error
+		if err == nil || errors.As(err, &netErr) && netErr.Timeout() {
 			t.Fatal("connection stayed open, want it closed")
 		}
 		return
@@ -377,6 +380,62 @@ func TestRefusedConnectionsClose(t *testing.T) {
 			if accepted.Load() != before {
 				t.Fatal("the guest was dialed, want the connection closed before forwarding")
 			}
+		})
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestRefusedLookupLogsAFailureAsAWarningAndAnUnknownNameAsInfo(t *testing.T) {
+	public := newCA(t, "public")
+	cases := []struct {
+		test  string
+		err   error
+		want  []string
+		avoid string
+	}{
+		{"provider failure", errors.New("lambda-microvm route mvm-1: AccessDeniedException: not authorized"), []string{"level=WARN", "route lookup failed", "AccessDeniedException"}, ""},
+		{"unknown name", nil, []string{"level=INFO", "reason=\"no route\""}, "level=WARN"},
+	}
+	for _, c := range cases {
+		t.Run(c.test, func(t *testing.T) {
+			logs := &syncBuffer{}
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(prev) })
+			in := start(t, ingress.Config{Certs: wildcard(t, public), Resolve: (&routes{err: c.err}).resolve})
+			wantClosed(t, in.front, "web-abc."+domain, public.pool)
+			out := logs.String()
+			if c.avoid != "" && strings.Contains(out, c.avoid) {
+				t.Errorf("the refusal logged %q, want no %s", out, c.avoid)
+			}
+			for _, line := range strings.Split(out, "\n") {
+				if !strings.Contains(line, "Ingress refused a connection") {
+					continue
+				}
+				for _, want := range c.want {
+					if !strings.Contains(line, want) {
+						t.Errorf("the refusal logged %q, want %s on the same record", line, want)
+					}
+				}
+				return
+			}
+			t.Errorf("no refusal was logged in %q", out)
 		})
 	}
 }
