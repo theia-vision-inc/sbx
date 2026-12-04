@@ -18,7 +18,6 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -329,59 +328,42 @@ func preparedName(key build.ImageKey) string {
 	return preparedPrefix + string(key)[:16] + "-" + hex.EncodeToString(suffix)
 }
 
-// prepare returns the latest snapshot of one of the image key's prepare sandboxes, waiting while another caller's
-// prepare of the key runs. When there is none, prepare deletes every stopped prepare sandbox of the repository left
+// prepare returns the latest snapshot of one of the image key's prepare sandboxes, and refuses while another
+// caller's prepare of the key runs. Otherwise it deletes every stopped prepare sandbox of the repository left
 // without a snapshot, boots the VCR image under a fresh name with SBX_AGENT_TOKEN set, which starts the agent
 // prepared, and no launch config, waits for the seed and ready check, and snapshots it.
 func (p *Provider) prepare(ctx context.Context, op string, key build.ImageKey) (string, error) {
-	waiting, cancel := context.WithTimeout(ctx, p.prepareTimeout+p.ready)
-	defer cancel()
-	waited := false
-	var prepares []provider.Sandbox
-	for {
-		sandboxes, err := p.list(ctx, op)
-		if err != nil {
-			return "", err
-		}
-		prepares = slices.DeleteFunc(sandboxes, func(s provider.Sandbox) bool { return !strings.HasPrefix(s.ID, preparedPrefix) })
-		running := ""
-		for _, s := range prepares {
-			if s.Image != key {
-				continue
-			}
-			if s.State != provider.StateSuspended {
-				running = s.ID
-				continue
-			}
-			if snapshot, err := p.latestSnapshot(ctx, op, s.ID); err != nil || snapshot != "" {
-				return snapshot, err
-			}
-		}
-		if running == "" {
-			break
-		}
-		if !waited {
-			slog.InfoContext(ctx, "Waiting for another prepare of the image key", "sandbox_id", running)
-			waited = true
-		}
-		if err := sleep(waiting, p.poll); err != nil {
-			if ctx.Err() != nil {
-				return "", fail(op, running, ctx.Err())
-			}
-			return "", refuse(op, running, "another prepare of image key %s is still running after %s; retry once it finishes", key, p.prepareTimeout+p.ready)
-		}
+	sandboxes, err := p.list(ctx, op)
+	if err != nil {
+		return "", err
 	}
-	for _, s := range prepares {
+	running := ""
+	for _, s := range sandboxes {
+		if !strings.HasPrefix(s.ID, preparedPrefix) {
+			continue
+		}
 		if s.State != provider.StateSuspended {
+			if s.Image == key {
+				running = s.ID
+			}
 			continue
 		}
 		snapshot, err := p.latestSnapshot(ctx, op, s.ID)
-		if err == nil && snapshot == "" {
-			err = p.remove(ctx, op, s.ID)
-		}
 		if err != nil {
 			return "", err
 		}
+		if snapshot != "" {
+			if s.Image == key {
+				return snapshot, nil
+			}
+			continue
+		}
+		if err := p.remove(ctx, op, s.ID); err != nil {
+			return "", err
+		}
+	}
+	if running != "" {
+		return "", refuse(op, running, "another prepare of image key %s is still running; retry once it finishes", key)
 	}
 	name := preparedName(key)
 	started := time.Now()

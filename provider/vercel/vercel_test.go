@@ -983,38 +983,16 @@ func TestLaunchPreparesWhenTheSnapshotIsGone(t *testing.T) {
 	}
 }
 
-func TestPrepareWaitsForAnotherPrepareOfTheKeyAndUsesItsSnapshot(t *testing.T) {
+func TestPrepareRefusesWhileAnotherPrepareOfTheKeyRuns(t *testing.T) {
 	p, fake, _ := harness(t)
+	registries(t, p)
 	fake.unprepare()
 	running := prepared + "-0a0b0c0d"
 	fake.sandboxes[running] = &fakeSandbox{Name: running, Status: "running", Tags: map[string]string{"sbx-repository": "theia", "sbx-key": string(key)}}
 	fake.order = append(fake.order, running)
-	go func() {
-		time.Sleep(20 * time.Millisecond)
-		fake.mu.Lock()
-		defer fake.mu.Unlock()
-		fake.snapshots = append(fake.snapshots, fakeSnapshot{ID: "snap_other", Sandbox: running, Status: "created"})
-		fake.sandboxes[running].Status = "stopped"
-	}()
-	if _, err := p.Launch(context.Background(), theiaOptions(t)); err != nil {
-		t.Fatalf("Launch: %v", err)
-	}
-	if len(fake.deleted) != 0 || len(fake.creates) != 1 {
-		t.Fatalf("deleted %v and created %d sandboxes, want the other prepare left alone and only the launch created", fake.deleted, len(fake.creates))
-	}
-	if fmt.Sprint(fake.creates[0]["source"]) != "map[snapshotId:snap_other type:snapshot]" {
-		t.Errorf("launch create source = %v, want the other prepare's snapshot", fake.creates[0]["source"])
-	}
-
-	p, fake, _ = harness(t)
-	registries(t, p)
-	fake.unprepare()
-	fake.sandboxes[running] = &fakeSandbox{Name: running, Status: "running", Tags: map[string]string{"sbx-repository": "theia", "sbx-key": string(key)}}
-	fake.order = append(fake.order, running)
-	p.prepareTimeout, p.ready = 30*time.Millisecond, 20*time.Millisecond
 	err := p.Publish(context.Background(), key, "amd64")
-	if got := providerError(t, err); got.Op != "publish" || !strings.Contains(got.Error(), "still running after 50ms; retry once it finishes") {
-		t.Fatalf("Publish = %v, want a retryable refusal naming the wait", err)
+	if got := providerError(t, err); got.Op != "publish" || !strings.Contains(got.Error(), "is still running; retry once it finishes") {
+		t.Fatalf("Publish = %v, want a retryable refusal", err)
 	}
 	if len(fake.deleted) != 0 || len(fake.creates) != 0 {
 		t.Errorf("deleted %v and created %d sandboxes, want the running prepare left alone", fake.deleted, len(fake.creates))
