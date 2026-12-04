@@ -23,7 +23,7 @@ Every sandbox gets a public HTTPS name, `<port>-<id>.<domain>`, that a browser o
 - One certificate covers every sandbox, so launching one needs no issuance and no per-name rate limit applies; the wildcard covers one label, which the `<port>-<id>` scheme keeps.
 - The front does not add `X-Forwarded-*` headers or check a request's `Host` against the server name; the guest sees the browser's own request.
 - ACME DNS-01 works with Route 53 only. Another DNS host is one more lego provider import, or a wildcard issued by any ACME client and served through `FileCerts`.
-- lego is pinned at v4.33.0; later releases declare Go 1.25, which the module meets, so moving to one needs no Go version change.
+- lego is pinned at v4.35.2, which declares Go 1.25, below the module's Go 1.26.
 - Renewal is driven by handshakes, with no timer: a run that serves no browser handshake past the two-thirds mark renews on the next one, which still has the rest of the certificate's life to succeed.
 - A connection in its handshake or route lookup when the idle time passes is closed with the process, and its client retries against the next start.
 - With one issuance every two thirds of a certificate's life, a new ACME account each time costs nothing, so no account key is kept. A failing renewal retried every 30 minutes creates at most 6 accounts in 3 hours, under Let's Encrypt's limit of 10 per IP address.
