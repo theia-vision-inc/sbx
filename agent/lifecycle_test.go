@@ -139,6 +139,21 @@ func TestPreparedGuestIsReadyWithinTwentySecondsOfItsLaunchConfig(t *testing.T) 
 	}
 }
 
+func TestPreparedReportsAFailedSeedWithItsExitCodeAndLastLine(t *testing.T) {
+	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
+	s.Seed = []string{"sh", "-c", "echo loading; echo the database is down >&2; exit 2"}
+	sb, _ := bootHandle(t, prepareConfig(t, s))
+	var err error
+	eventually(t, "the failed seed reported", func() bool {
+		_, err = sb.client.Prepared(context.Background())
+		return err != nil
+	})
+	var seed *agent.SeedError
+	if !errors.As(err, &seed) || seed.Error() != "Seed exited with code 2: the database is down" {
+		t.Errorf("Client.Prepared error = %v (%T); want an *agent.SeedError with the exit code and last output line", err, err)
+	}
+}
+
 func TestHealthzReportsPrepared(t *testing.T) {
 	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
 	s.Seed = []string{"true"}

@@ -29,6 +29,7 @@ Vercel ships SDKs for JavaScript (`@vercel/sandbox`) and Python, and no Go SDK. 
 - The prepare's token lives in the prepare sandbox's environment on Vercel, readable through Vercel's API by anyone with a team token, who can already run commands in that sandbox through the same API.
 - Two prepares of one image key at once, two launches after its snapshot expired say, delete each other's sandbox; one fails and is retried by running it again.
 - The restored disk holds what the prepare left in `/run`, `/var/run` and `/tmp`, such as stale pid files; the agent clears the one that blocks `dockerd` ([ADR 0006](0006-guest-agent.md)).
+- A seed that fails during a prepare ends the prepare's wait at once: the agent's `/healthz` carries the seed's exit code and last output line ([ADR 0012](0012-guest-lifecycle.md)), the publish fails with them, and the prepare sandbox is deleted.
 - `tls` ports and HTTPS services reach the guest only through the shared ingress's bridges over the agent's route, so Vercel's per-port URLs are not used for services.
 - A sandbox costs one exposed port, leaving 14 of Vercel's 15 unused.
 - The image needs `/bin/sh`, `sbx-agent` and the agent command in `Config.Agent`, `provider.AgentCommand` when unset; Vercel never runs its entrypoint. A spec with container services also needs `dockerd` (Docker Engine) in the image, which the agent starts and supervises when no Docker daemon answers ([ADR 0006](0006-guest-agent.md)).

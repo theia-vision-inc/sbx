@@ -40,6 +40,13 @@ func (e *Error) Error() string {
 
 func (e *Error) Unwrap() error { return e.Err }
 
+// SeedError is the agent's report that its seed failed, with the exit code and last output line; no later poll changes it.
+type SeedError struct {
+	Message string
+}
+
+func (e *SeedError) Error() string { return e.Message }
+
 // NewClient returns a Client for the agent at baseURL.
 func NewClient(baseURL string, headers http.Header) *Client {
 	return NewClientWith(baseURL, headers, &http.Client{})
@@ -163,9 +170,13 @@ func (c *Client) health(ctx context.Context, op string) (health, error) {
 	return h, nil
 }
 
-// Prepared reports whether the agent has seeded and passed its ready check since boot, with or without a launch config.
+// Prepared reports whether the agent has seeded and passed its ready check since boot, with or without a launch config,
+// and returns a *SeedError once its seed has failed.
 func (c *Client) Prepared(ctx context.Context) (bool, error) {
 	h, err := c.health(ctx, "prepared")
+	if err == nil && h.SeedError != "" {
+		return false, &SeedError{Message: h.SeedError}
+	}
 	return h.Prepared, err
 }
 

@@ -510,6 +510,10 @@ func (p *Provider) boot(ctx context.Context, op, id string, got *sandboxResponse
 			sandbox := toSandbox(current.Sandbox)
 			return &sandbox, nil
 		}
+		var seed *agent.SeedError
+		if errors.As(err, &seed) {
+			return nil, fail(op, id, err)
+		}
 		if err != nil {
 			last = err
 		}

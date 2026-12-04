@@ -292,6 +292,7 @@ type fakeAgent struct {
 	mu         sync.Mutex
 	never      bool
 	unprepared bool
+	seedError  string
 	prepares   int
 	prepToken  string
 	prepAuths  []string
@@ -325,7 +326,7 @@ func (a *fakeAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]bool{"ready": false, "prepared": !a.unprepared})
+		_ = json.NewEncoder(w).Encode(map[string]any{"ready": false, "prepared": !a.unprepared && a.seedError == "", "seed_error": a.seedError})
 		return
 	}
 	if len(a.launches) == 0 {
@@ -985,6 +986,25 @@ func TestPublishFailsWhenPrepareTimesOut(t *testing.T) {
 	err := p.Publish(context.Background(), key, "amd64")
 	if got := providerError(t, err); got.Op != "publish" || !strings.Contains(got.Error(), "not prepared within 50ms") {
 		t.Fatalf("Publish = %v, want the prepare timeout named", err)
+	}
+	if fmt.Sprint(fake.deleted) != "["+prepared+"]" || len(fake.snapshotsTaken) != 0 {
+		t.Errorf("deleted %v and took %d snapshots, want the prepare sandbox deleted and no snapshot", fake.deleted, len(fake.snapshotsTaken))
+	}
+}
+
+func TestPublishFailsAtOnceWithTheReasonWhenTheSeedFails(t *testing.T) {
+	p, fake, agent := harness(t)
+	registries(t, p)
+	fake.snapshots = nil
+	agent.seedError = "Seed exited with code 2: the database is down"
+	p.prepareTimeout = 10 * time.Second
+	started := time.Now()
+	err := p.Publish(context.Background(), key, "amd64")
+	if got := providerError(t, err); got.Op != "publish" || got.Error() != "vercel publish "+prepared+": Seed exited with code 2: the database is down" {
+		t.Fatalf("Publish = %v, want the seed's exit code and last output line", err)
+	}
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Errorf("Publish took %s, want it to fail without waiting out the prepare timeout", elapsed)
 	}
 	if fmt.Sprint(fake.deleted) != "["+prepared+"]" || len(fake.snapshotsTaken) != 0 {
 		t.Errorf("deleted %v and took %d snapshots, want the prepare sandbox deleted and no snapshot", fake.deleted, len(fake.snapshotsTaken))
