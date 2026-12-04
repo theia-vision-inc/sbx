@@ -1,4 +1,4 @@
-# The gate set: the shared docs check, then bin/verify (format, vet, staticcheck, tidy, tests).
+# The gate set: the docs check, then bin/verify (format, vet, staticcheck, tidy, tests).
 name: ci
 
 on:
@@ -14,7 +14,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: theia-vision-inc/ai/.github/actions/check-docs@main
+      - name: Docs (links · INDEX · ADRs · prose)
+        run: node bin/check-docs.mjs
 
       - uses: actions/setup-go@v5
         with:
