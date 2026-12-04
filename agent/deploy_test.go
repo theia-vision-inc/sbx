@@ -671,18 +671,20 @@ func TestDeployNamesTheFileAndActionWhenADirectoryHoldsWhatNoDeployDelivered(t *
 		t.Errorf("Deploy over a directory holding image files = %v; want an error naming data and the replace", err)
 	}
 	err = deployFiles(t, sb, "rev-2", file("plain/x.txt", "x"))
-	if err == nil || !strings.Contains(err.Error(), `"plain"`) {
-		t.Errorf("Deploy under an image file = %v; want an error naming plain", err)
+	if err == nil || !strings.Contains(err.Error(), `needs "plain" to be a directory`) {
+		t.Errorf("Deploy under an image file = %v; want an error naming plain and the directory it needs", err)
 	}
-	if got := readFile(t, filepath.Join(sb.dir, "data/image.txt")); got != "image" {
-		t.Errorf("data/image.txt = %q; want the image's file untouched", got)
+	for _, name := range []string{"data/image.txt", "plain"} {
+		if got := readFile(t, filepath.Join(sb.dir, name)); got != "image" {
+			t.Errorf("%s = %q; want the image's file untouched", name, got)
+		}
 	}
 }
 
 func TestDeployDoesNotRetryAStaleRemovalThatFailed(t *testing.T) {
 	sb := boot(t, config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})))
 	waitReady(t, sb)
-	if err := deployFiles(t, sb, "rev-1", file("locked/a.txt", "a"), file("keep.txt", "k")); err != nil {
+	if err := deployFiles(t, sb, "rev-1", file("locked/a.txt", "a"), file("old.txt", "o"), file("keep.txt", "k")); err != nil {
 		t.Fatalf("first Deploy = %v", err)
 	}
 	locked := filepath.Join(sb.dir, "locked")
@@ -697,7 +699,114 @@ func TestDeployDoesNotRetryAStaleRemovalThatFailed(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), `could not remove "locked/a.txt"`) {
 		t.Fatalf("second Deploy = %v; want an error naming locked/a.txt and the removal", err)
 	}
+	if exists(t, filepath.Join(sb.dir, "old.txt")) {
+		t.Errorf("old.txt survived; one failed removal stopped the others")
+	}
+	if err := os.Chmod(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := deployFiles(t, sb, "rev-3", file("keep.txt", "k3")); err != nil {
-		t.Errorf("third Deploy = %v; want the failed removal not to be retried", err)
+		t.Errorf("third Deploy = %v", err)
+	}
+	if !exists(t, filepath.Join(sb.dir, "locked/a.txt")) {
+		t.Errorf("locked/a.txt is gone; the third deploy retried the removal the second one failed")
+	}
+}
+
+func TestDeployKeepsASymlinkNoDeployDeliveredInADirectoryItReplaces(t *testing.T) {
+	cfg := config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}}))
+	if err := os.MkdirAll(filepath.Join(cfg.Dir, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(cfg.Dir, "real"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../real", filepath.Join(cfg.Dir, "pkg/link")); err != nil {
+		t.Fatal(err)
+	}
+	sb := boot(t, cfg)
+	waitReady(t, sb)
+	if err := deployFiles(t, sb, "rev-1", file("pkg/link/old.txt", "o")); err != nil {
+		t.Fatalf("first Deploy = %v", err)
+	}
+	err := deployFiles(t, sb, "rev-2", file("pkg", "now a file"))
+	if err == nil || !strings.Contains(err.Error(), `could not replace "pkg"`) || !strings.Contains(err.Error(), "pkg/link") {
+		t.Errorf("Deploy over a directory holding the image's symlink = %v; want an error naming pkg and pkg/link", err)
+	}
+	if _, err := os.Readlink(filepath.Join(sb.dir, "pkg/link")); err != nil {
+		t.Errorf("pkg/link, the image's symlink, is gone: %v", err)
+	}
+}
+
+func TestDeployReplacesADirectoryWithAFileThroughAnInProjectSymlink(t *testing.T) {
+	cfg := config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}}))
+	if err := os.Mkdir(filepath.Join(cfg.Dir, "real"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(cfg.Dir, "lib")); err != nil {
+		t.Fatal(err)
+	}
+	sb := boot(t, cfg)
+	waitReady(t, sb)
+	if err := deployFiles(t, sb, "rev-1", file("lib/cache/x", "x")); err != nil {
+		t.Fatalf("first Deploy = %v", err)
+	}
+	if err := deployFiles(t, sb, "rev-2", file("real/cache", "now a file")); err != nil {
+		t.Fatalf("second Deploy = %v", err)
+	}
+	if got := readFile(t, filepath.Join(sb.dir, "real/cache")); got != "now a file" {
+		t.Errorf("real/cache = %q; want the file the commit holds", got)
+	}
+}
+
+func TestDeployReplacesADeliveredDanglingSymlinkWithADirectory(t *testing.T) {
+	sb := boot(t, config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})))
+	waitReady(t, sb)
+	if err := deployFiles(t, sb, "rev-1", &tar.Header{Name: "assets", Typeflag: tar.TypeSymlink, Linkname: "absent"}); err != nil {
+		t.Fatalf("first Deploy = %v", err)
+	}
+	if err := deployFiles(t, sb, "rev-2", file("assets/index.html", "i")); err != nil {
+		t.Fatalf("second Deploy = %v", err)
+	}
+	if got := readFile(t, filepath.Join(sb.dir, "assets/index.html")); got != "i" {
+		t.Errorf("assets/index.html = %q; want the file under the directory that replaced the symlink", got)
+	}
+}
+
+func TestDeployReportsTheNestedDirectoryThatBlocksAReplacement(t *testing.T) {
+	sb := boot(t, config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})))
+	waitReady(t, sb)
+	if err := deployFiles(t, sb, "rev-1", file("pkg/a/b/x", "x")); err != nil {
+		t.Fatalf("first Deploy = %v", err)
+	}
+	if err := os.Chmod(filepath.Join(sb.dir, "pkg/a"), 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(filepath.Join(sb.dir, "pkg/a"), 0o755) })
+	if os.Geteuid() == 0 {
+		t.Skip("root removes directories from a read-only directory")
+	}
+	err := deployFiles(t, sb, "rev-2", file("pkg", "now a file"))
+	if err == nil || !strings.Contains(err.Error(), `could not remove "pkg/a/b"`) {
+		t.Errorf("Deploy = %v; want an error naming the nested pkg/a/b it could not remove", err)
+	}
+}
+
+func TestDeployTouchesNothingWhenTheArchiveIsTruncated(t *testing.T) {
+	sb := boot(t, config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})))
+	waitReady(t, sb)
+	if err := deployFiles(t, sb, "rev-1", file("a.txt", "a"), file("b.txt", "b")); err != nil {
+		t.Fatalf("first Deploy = %v", err)
+	}
+	body := archive(t, file("a.txt", "a2"), file("c.txt", strings.Repeat("c", 4096)))
+	err := sb.client.Deploy(context.Background(), "rev-2", bytes.NewReader(body[:len(body)-20]), io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "not a gzip tar") {
+		t.Fatalf("Deploy of a truncated archive = %v; want the agent's error", err)
+	}
+	if got := readFile(t, filepath.Join(sb.dir, "a.txt")); got != "a" {
+		t.Errorf("a.txt = %q; want the truncated archive to have written nothing", got)
+	}
+	if !exists(t, filepath.Join(sb.dir, "b.txt")) {
+		t.Errorf("b.txt is gone; the truncated archive removed what rev-1 delivered")
 	}
 }

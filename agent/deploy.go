@@ -91,6 +91,29 @@ func (a *Agent) apply(ctx context.Context, revision string, body io.Reader, prog
 }
 
 func (a *Agent) unpack(body io.Reader) error {
+	if err := os.MkdirAll(a.cfg.State, 0o755); err != nil {
+		return err
+	}
+	spool, err := os.CreateTemp(a.cfg.State, ".archive-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(spool.Name())
+	defer spool.Close()
+	if _, err := io.Copy(spool, body); err != nil {
+		return fmt.Errorf("the agent could not receive the project files: %v", err)
+	}
+	needs := map[string]bool{}
+	err = entries(spool, func(name string, h *tar.Header, _ io.Reader) error {
+		needs[name] = needs[name] || h.Typeflag == tar.TypeDir
+		for p := filepath.Dir(name); p != "."; p = filepath.Dir(p) {
+			needs[p] = true
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
 	root, err := os.OpenRoot(a.cfg.Dir)
 	if err != nil {
 		return err
@@ -104,16 +127,39 @@ func (a *Agent) unpack(body io.Reader) error {
 	if err != nil {
 		return err
 	}
-	gz, err := gzip.NewReader(body)
+	stuck, err := removeStale(root, dir, previous, needs)
+	if err != nil {
+		return err
+	}
+	err = entries(spool, func(name string, h *tar.Header, r io.Reader) error {
+		return extract(root, dir, name, h, r)
+	})
+	if err == nil {
+		var delivered []string
+		for name, isDir := range needs {
+			if !isDir {
+				delivered = append(delivered, name)
+			}
+		}
+		slices.Sort(delivered)
+		err = a.writeDelivered(delivered)
+	}
+	return errors.Join(append([]error{err}, stuck...)...)
+}
+
+func entries(spool io.ReadSeeker, each func(name string, h *tar.Header, r io.Reader) error) error {
+	if _, err := spool.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	gz, err := gzip.NewReader(spool)
 	if err != nil {
 		return fmt.Errorf("the project files are not a gzip tar: %v", err)
 	}
 	archive := tar.NewReader(gz)
-	present, delivered := map[string]bool{}, map[string]bool{}
 	for {
 		h, err := archive.Next()
 		if errors.Is(err, io.EOF) {
-			break
+			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("the project files are not a gzip tar: %v", err)
@@ -125,35 +171,10 @@ func (a *Agent) unpack(body io.Reader) error {
 		if err != nil {
 			return err
 		}
-		if err := extract(root, dir, name, h, archive, previous); err != nil {
+		if err := each(name, h, archive); err != nil {
 			return err
 		}
-		if h.Typeflag != tar.TypeDir {
-			delivered[name] = true
-		}
-		for p := name; p != "."; p = filepath.Dir(p) {
-			present[p] = true
-		}
 	}
-	var kept map[string]bool
-	var stuck []error
-	for _, name := range previous {
-		if present[name] {
-			continue
-		}
-		if kept == nil {
-			if kept, err = resolveAll(dir, present); err != nil {
-				return err
-			}
-		}
-		if err := removeDelivered(root, dir, name, kept); err != nil {
-			stuck = append(stuck, err)
-		}
-	}
-	if err := a.writeDelivered(slices.Sorted(maps.Keys(delivered))); err != nil {
-		return err
-	}
-	return errors.Join(stuck...)
 }
 
 func failed(action, name string, err error) error {
@@ -178,9 +199,6 @@ func (a *Agent) readDelivered() ([]string, error) {
 }
 
 func (a *Agent) writeDelivered(names []string) error {
-	if err := os.MkdirAll(a.cfg.State, 0o755); err != nil {
-		return err
-	}
 	temp, err := os.CreateTemp(a.cfg.State, ".delivered-*")
 	if err != nil {
 		return err
@@ -211,32 +229,63 @@ func resolve(dir, name string) (string, error) {
 	return filepath.Join(rel, filepath.Base(name)), nil
 }
 
-func resolveAll(dir string, names map[string]bool) (map[string]bool, error) {
-	resolved := map[string]bool{}
-	for name := range names {
-		real, err := resolve(dir, name)
-		if err != nil {
-			return nil, err
-		}
-		for p := real; p != "."; p = filepath.Dir(p) {
-			resolved[p] = true
-		}
-	}
-	return resolved, nil
+func missing(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
 }
 
-func removeDelivered(root *os.Root, dir, name string, kept map[string]bool) error {
+func removeStale(root *os.Root, dir string, previous []string, needs map[string]bool) ([]error, error) {
+	var reached map[string]bool
+	var stuck []error
+	for _, name := range previous {
+		if isDir, ok := needs[name]; ok && !isDir {
+			continue
+		}
+		if reached == nil {
+			var err error
+			if reached, err = resolveAll(dir, needs); err != nil {
+				return nil, err
+			}
+		}
+		if err := removeDelivered(root, dir, name, reached); err != nil {
+			stuck = append(stuck, err)
+		}
+	}
+	return stuck, nil
+}
+
+func resolveAll(dir string, needs map[string]bool) (map[string]bool, error) {
+	reached := map[string]bool{}
+	for name, isDir := range needs {
+		real, err := resolve(dir, name)
+		if missing(err) {
+			continue
+		}
+		if err != nil {
+			return nil, failed("inspect", name, err)
+		}
+		reached[real] = reached[real] || isDir
+		for p := filepath.Dir(real); p != "."; p = filepath.Dir(p) {
+			reached[p] = true
+		}
+	}
+	return reached, nil
+}
+
+func removeDelivered(root *os.Root, dir, name string, reached map[string]bool) error {
 	real, err := resolve(dir, name)
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+	if missing(err) {
 		return nil
 	}
 	if err != nil {
-		return err
+		return failed("remove", name, err)
 	}
-	if kept[real] {
-		return nil
+	if asDir, ok := reached[real]; ok {
+		info, err := root.Stat(real)
+		if !asDir || err == nil && info.IsDir() {
+			return nil
+		}
 	}
-	if err := root.Remove(real); err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+	if err := root.Remove(real); err != nil && !missing(err) {
 		return failed("remove", name, err)
 	}
 	return nil
@@ -259,14 +308,14 @@ func entryPath(h *tar.Header) (string, error) {
 	return name, nil
 }
 
-func extract(root *os.Root, dir, name string, h *tar.Header, r io.Reader, previous []string) error {
+func extract(root *os.Root, dir, name string, h *tar.Header, r io.Reader) error {
 	if h.Typeflag == tar.TypeDir {
-		return mkdirAll(root, name, previous)
+		return mkdirAll(root, name)
 	}
-	if err := mkdirAll(root, filepath.Dir(name), previous); err != nil {
+	if err := mkdirAll(root, filepath.Dir(name)); err != nil {
 		return err
 	}
-	if err := removeExisting(root, name, previous); err != nil {
+	if err := removeExisting(root, name); err != nil {
 		return err
 	}
 	if h.Typeflag == tar.TypeSymlink {
@@ -274,7 +323,10 @@ func extract(root *os.Root, dir, name string, h *tar.Header, r io.Reader, previo
 		if err != nil {
 			return err
 		}
-		return os.Symlink(h.Linkname, filepath.Join(parent, filepath.Base(name)))
+		if err := os.Symlink(h.Linkname, filepath.Join(parent, filepath.Base(name))); err != nil {
+			return failed("create the symlink", name, err)
+		}
+		return nil
 	}
 	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -286,7 +338,7 @@ func extract(root *os.Root, dir, name string, h *tar.Header, r io.Reader, previo
 	}
 	if err := f.Chmod(fs.FileMode(h.Mode)&0o755 | 0o600); err != nil {
 		f.Close()
-		return failed("write", name, err)
+		return failed("set the mode of", name, err)
 	}
 	if err := f.Close(); err != nil {
 		return failed("write", name, err)
@@ -295,44 +347,47 @@ func extract(root *os.Root, dir, name string, h *tar.Header, r io.Reader, previo
 	if err != nil {
 		return err
 	}
-	return os.Chtimes(filepath.Join(parent, filepath.Base(name)), time.Time{}, h.ModTime)
-}
-
-func removeExisting(root *os.Root, name string, previous []string) error {
-	err := root.Remove(name)
-	if err == nil || errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if info, statErr := root.Lstat(name); statErr != nil || !info.IsDir() {
-		return failed("replace", name, err)
-	}
-	var dirs []string
-	for _, p := range previous {
-		if !strings.HasPrefix(p, name+string(filepath.Separator)) {
-			continue
-		}
-		if err := root.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return failed("remove", p, err)
-		}
-		for d := filepath.Dir(p); d != name; d = filepath.Dir(d) {
-			dirs = append(dirs, d)
-		}
-	}
-	slices.SortFunc(dirs, func(a, b string) int { return len(b) - len(a) })
-	for _, d := range dirs {
-		root.Remove(d)
-	}
-	if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return failed("replace", name, err)
+	if err := os.Chtimes(filepath.Join(parent, filepath.Base(name)), time.Time{}, h.ModTime); err != nil {
+		return failed("set the modification time of", name, err)
 	}
 	return nil
 }
 
-func mkdirAll(root *os.Root, name string, previous []string) error {
+func removeExisting(root *os.Root, name string) error {
+	err := root.Remove(name)
+	if err == nil || errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, syscall.EEXIST) {
+		return failed("replace", name, err)
+	}
+	var dirs []string
+	err = fs.WalkDir(root.FS(), filepath.ToSlash(name), func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return failed("inspect", p, err)
+		}
+		if !d.IsDir() {
+			return failed("replace", name, fmt.Errorf("it holds %q, which is not a directory", p))
+		}
+		dirs = append(dirs, filepath.FromSlash(p))
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, d := range slices.Backward(dirs) {
+		if err := root.Remove(d); err != nil {
+			return failed("remove", d, err)
+		}
+	}
+	return nil
+}
+
+func mkdirAll(root *os.Root, name string) error {
 	if name == "." {
 		return nil
 	}
-	if err := mkdirAll(root, filepath.Dir(name), previous); err != nil {
+	if err := mkdirAll(root, filepath.Dir(name)); err != nil {
 		return err
 	}
 	err := root.Mkdir(name, 0o755)
@@ -346,17 +401,8 @@ func mkdirAll(root *os.Root, name string, previous []string) error {
 	if err != nil {
 		return failed("inspect", name, err)
 	}
-	if info.IsDir() {
-		return nil
-	}
-	if !slices.Contains(previous, name) {
-		return fmt.Errorf("the archive needs %q to be a directory, but the project holds a file there that no deploy delivered", name)
-	}
-	if err := root.Remove(name); err != nil {
-		return failed("replace", name, err)
-	}
-	if err := root.Mkdir(name, 0o755); err != nil {
-		return failed("create the directory", name, err)
+	if !info.IsDir() {
+		return fmt.Errorf("the archive needs %q to be a directory, but the project holds a file there", name)
 	}
 	return nil
 }
