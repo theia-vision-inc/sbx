@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"time"
@@ -97,7 +98,11 @@ func (a *Agent) runSeed(marker string) bool {
 		if a.ctx.Err() == nil {
 			a.cfg.Log.Error("Seed failed", "exit_code", exitCode(cmd), "output", output.lastLine())
 		}
-		a.seedFailed(fmt.Sprintf("Seed exited with code %d: %s", exitCode(cmd), output.lastLine()))
+		reason := fmt.Sprintf("Seed exited with code %d: %s", exitCode(cmd), output.lastLine())
+		if !errors.As(err, new(*exec.ExitError)) {
+			reason = fmt.Sprintf("Seed failed: %v", err)
+		}
+		a.seedFailed(reason)
 		return false
 	}
 	a.cfg.Log.Info("Seed finished", "elapsed", time.Since(started))

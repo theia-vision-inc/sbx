@@ -293,6 +293,7 @@ type fakeAgent struct {
 	never      bool
 	unprepared bool
 	seedError  string
+	prepFails  int
 	prepares   int
 	prepToken  string
 	prepAuths  []string
@@ -324,6 +325,11 @@ func (a *fakeAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.prepAuths = append(a.prepAuths, r.Header.Get("X-Sbx-Agent-Token"))
 		if a.prepToken == "" || r.Header.Get("X-Sbx-Agent-Token") != a.prepToken {
 			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if a.prepFails > 0 {
+			a.prepFails--
+			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"ready": false, "prepared": !a.unprepared && a.seedError == "", "seed_error": a.seedError})
@@ -997,17 +1003,28 @@ func TestPublishFailsAtOnceWithTheReasonWhenTheSeedFails(t *testing.T) {
 	registries(t, p)
 	fake.snapshots = nil
 	agent.seedError = "Seed exited with code 2: the database is down"
-	p.prepareTimeout = 10 * time.Second
-	started := time.Now()
 	err := p.Publish(context.Background(), key, "amd64")
 	if got := providerError(t, err); got.Op != "publish" || got.Error() != "vercel publish "+prepared+": Seed exited with code 2: the database is down" {
 		t.Fatalf("Publish = %v, want the seed's exit code and last output line", err)
 	}
-	if elapsed := time.Since(started); elapsed > 5*time.Second {
-		t.Errorf("Publish took %s, want it to fail without waiting out the prepare timeout", elapsed)
+	if len(agent.prepAuths) != 1 {
+		t.Errorf("polled the prepare's /healthz %d times, want it to stop at the first seed error", len(agent.prepAuths))
 	}
 	if fmt.Sprint(fake.deleted) != "["+prepared+"]" || len(fake.snapshotsTaken) != 0 {
 		t.Errorf("deleted %v and took %d snapshots, want the prepare sandbox deleted and no snapshot", fake.deleted, len(fake.snapshotsTaken))
+	}
+}
+
+func TestPublishSnapshotsAfterATransientPrepareHealthError(t *testing.T) {
+	p, fake, agent := harness(t)
+	registries(t, p)
+	fake.snapshots = nil
+	agent.prepFails = 1
+	if err := p.Publish(context.Background(), key, "amd64"); err != nil {
+		t.Fatalf("Publish = %v, want the prepare to recover from a 502", err)
+	}
+	if len(agent.prepAuths) != 2 || len(fake.snapshotsTaken) != 1 {
+		t.Errorf("polled the prepare's /healthz %d times and took %d snapshots, want 2 polls and one snapshot", len(agent.prepAuths), len(fake.snapshotsTaken))
 	}
 }
 
