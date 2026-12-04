@@ -29,7 +29,7 @@ func init() {
 	providers["fake-other"] = entry(newFake)
 }
 
-// fakeConfig is the [providers.fake] table: capabilities, where its state lives, the route every guest port gets (or its own in routes, keyed by guest port), carrying the agent token when set, and the guest agent every sandbox shares.
+// fakeConfig is the [providers.fake] table: capabilities, where its state lives, the route every guest port gets (or its own in routes, keyed by guest port, or read from route_file on each call), carrying the agent token when set, a file each route lookup appends a line to, and the guest agent every sandbox shares.
 type fakeConfig struct {
 	State          string            `toml:"state"`
 	Archs          []string          `toml:"archs"`
@@ -37,6 +37,8 @@ type fakeConfig struct {
 	RawTCP         bool              `toml:"raw_tcp"`
 	Route          string            `toml:"route"`
 	Routes         map[string]string `toml:"routes"`
+	RouteFile      string            `toml:"route_file"`
+	RouteLog       string            `toml:"route_log"`
 	Agent          string            `toml:"agent"`
 	AgentToken     string            `toml:"agent_token"`
 	TerminateError string            `toml:"terminate_error"`
@@ -229,9 +231,26 @@ func (f *fake) Route(_ context.Context, id string, guest int) (provider.Route, e
 	if _, _, err := f.find(id); err != nil {
 		return provider.Route{}, err
 	}
+	if f.cfg.RouteLog != "" {
+		log, err := os.OpenFile(f.cfg.RouteLog, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			return provider.Route{}, err
+		}
+		defer log.Close()
+		if _, err := fmt.Fprintln(log, id, guest); err != nil {
+			return provider.Route{}, err
+		}
+	}
 	route := provider.Route{Endpoint: f.cfg.Route}
 	if endpoint, ok := f.cfg.Routes[strconv.Itoa(guest)]; ok {
 		route.Endpoint = endpoint
+	}
+	if f.cfg.RouteFile != "" {
+		endpoint, err := os.ReadFile(f.cfg.RouteFile)
+		if err != nil {
+			return provider.Route{}, err
+		}
+		route.Endpoint = string(endpoint)
 	}
 	if f.cfg.AgentToken != "" {
 		route.Header = http.Header{agent.TokenHeader: {f.cfg.AgentToken}}
