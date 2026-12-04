@@ -408,10 +408,6 @@ func TestFailedRouteLookupLogsItsCauseAsAWarning(t *testing.T) {
 	table := &routes{err: errors.New("lambda-microvm route mvm-1: AccessDeniedException: not authorized")}
 	in := start(t, ingress.Config{Certs: wildcard(t, public), Resolve: table.resolve})
 	wantClosed(t, in.front, "web-abc."+domain, public.pool)
-	deadline := time.Now().Add(3 * time.Second)
-	for !strings.Contains(logs.String(), "AccessDeniedException") && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
 	if out := logs.String(); !strings.Contains(out, "level=WARN") || !strings.Contains(out, "AccessDeniedException") {
 		t.Fatalf("the failed lookup logged %q, want a warning carrying the provider error", out)
 	}

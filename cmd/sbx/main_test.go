@@ -1236,8 +1236,6 @@ func TestResolveAcrossTellsAFailedLookupFromAnUnknownName(t *testing.T) {
 	serves := func(context.Context, string, int) (provider.Route, error) {
 		return provider.Route{Endpoint: "tcp://127.0.0.1:1"}, nil
 	}
-	log := slog.New(slog.DiscardHandler)
-	names := []string{"a", "b"}
 	cases := []struct {
 		test      string
 		resolvers []func(context.Context, string, int) (provider.Route, error)
@@ -1250,7 +1248,7 @@ func TestResolveAcrossTellsAFailedLookupFromAnUnknownName(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.test, func(t *testing.T) {
-			route, err := resolveAcross(log, names, c.resolvers)(context.Background(), "web-abc.sbx.test", 443)
+			route, err := resolveAcross(c.resolvers)(context.Background(), "web-abc.sbx.test", 443)
 			if err != c.err || route.Endpoint != c.endpoint {
 				t.Errorf("got route %q and error %v; want %q and %v", route.Endpoint, err, c.endpoint, c.err)
 			}
