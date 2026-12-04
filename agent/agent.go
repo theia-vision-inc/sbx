@@ -75,12 +75,13 @@ type Agent struct {
 	booted     chan struct{}
 	tasks      sync.WaitGroup
 
-	mu       sync.Mutex
-	launch   *Launch
-	seeded   bool
-	prepared bool
-	ready    bool
-	gen      uint64
+	mu        sync.Mutex
+	launch    *Launch
+	seeded    bool
+	seedError string
+	prepared  bool
+	ready     bool
+	gen       uint64
 }
 
 // Serve starts the spec's services, seeds once, runs the ready check and serves the agent API on l until ctx ends.
@@ -391,12 +392,16 @@ func httpError(w http.ResponseWriter, status int, message string) {
 
 func (a *Agent) healthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(health{Ready: a.isReady(), Prepared: a.Prepared()})
+	a.mu.Lock()
+	seedError := a.seedError
+	a.mu.Unlock()
+	_ = json.NewEncoder(w).Encode(health{Ready: a.isReady(), Prepared: a.Prepared(), SeedError: seedError})
 }
 
 type health struct {
-	Ready    bool `json:"ready"`
-	Prepared bool `json:"prepared"`
+	Ready     bool   `json:"ready"`
+	Prepared  bool   `json:"prepared"`
+	SeedError string `json:"seed_error,omitempty"`
 }
 
 type execRequest struct {

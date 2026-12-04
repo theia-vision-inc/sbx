@@ -2,6 +2,7 @@ package agent_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -134,6 +135,41 @@ func TestPreparedGuestIsReadyWithinTwentySecondsOfItsLaunchConfig(t *testing.T) 
 				if env := sb.docker.read(t, "env"); !slices.Contains(env, "API_KEY="+secret) || !slices.Contains(env, "SBX_ID=vm-1") {
 					t.Error("the recreated container's env lacks the secret or the id")
 				}
+			}
+		})
+	}
+}
+
+func TestPreparedReportsAFailedSeedWithItsReason(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		seed       []string
+	}{
+		{"exits nonzero", "Seed exited with code 2: the database is down", []string{"sh", "-c", "echo loading; echo the database is down >&2; exit 2"}},
+		{"cannot start", "Seed failed to start: ", []string{filepath.Join(t.TempDir(), "missing")}},
+		{"exits 0 with its output held open", "Seed failed: exec: WaitDelay expired before I/O complete", []string{"sh", "-c", "sleep 60 & echo started"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
+			s.Seed = tc.seed
+			sb, _ := bootHandle(t, prepareConfig(t, s))
+			var err error
+			eventually(t, "the failed seed reported", func() bool {
+				_, err = sb.client.Prepared(context.Background())
+				return err != nil
+			})
+			var seed *agent.SeedError
+			if !errors.As(err, &seed) || !strings.HasPrefix(seed.Error(), tc.want) {
+				t.Errorf("Client.Prepared error = %v (%T); want an *agent.SeedError starting %q", err, err, tc.want)
+			}
+			resp, err := http.Get(sb.base + "/healthz")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			var h map[string]any
+			if err := json.NewDecoder(resp.Body).Decode(&h); err != nil || h["prepared"] != false || seed == nil || h["seed_error"] != seed.Error() {
+				t.Errorf("/healthz = %v, %v; want prepared false beside the seed error", h, err)
 			}
 		})
 	}
