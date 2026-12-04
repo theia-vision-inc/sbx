@@ -626,3 +626,78 @@ func TestDeployRemovesAFileWhoseNameIsNotUTF8(t *testing.T) {
 		t.Errorf("%q survived a deploy whose commit deleted it", name)
 	}
 }
+
+func TestDeployReplacesADeliveredDirectoryWithAFileAndBack(t *testing.T) {
+	sb := boot(t, config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})))
+	waitReady(t, sb)
+	if err := deployFiles(t, sb, "rev-1", file("pkg/a/x.txt", "x"), file("pkg/y.txt", "y"), file("note", "note")); err != nil {
+		t.Fatalf("first Deploy = %v", err)
+	}
+	if err := deployFiles(t, sb, "rev-2", file("pkg", "now a file"), &tar.Header{Name: "note/", Typeflag: tar.TypeDir, Mode: 0o755}, file("note/n.txt", "n")); err != nil {
+		t.Fatalf("second Deploy = %v", err)
+	}
+	if got := readFile(t, filepath.Join(sb.dir, "pkg")); got != "now a file" {
+		t.Errorf("pkg = %q; want the file the commit holds", got)
+	}
+	if got := readFile(t, filepath.Join(sb.dir, "note/n.txt")); got != "n" {
+		t.Errorf("note/n.txt = %q; want the file under the directory that replaced note", got)
+	}
+	if err := deployFiles(t, sb, "rev-3", file("pkg/z.txt", "z"), file("note", "note again")); err != nil {
+		t.Fatalf("third Deploy = %v", err)
+	}
+	if got := readFile(t, filepath.Join(sb.dir, "pkg/z.txt")); got != "z" {
+		t.Errorf("pkg/z.txt = %q; want the file under the directory that replaced pkg", got)
+	}
+	if got := readFile(t, filepath.Join(sb.dir, "note")); got != "note again" {
+		t.Errorf("note = %q; want the file that replaced the directory", got)
+	}
+}
+
+func TestDeployNamesTheFileAndActionWhenADirectoryHoldsWhatNoDeployDelivered(t *testing.T) {
+	cfg := config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}}))
+	if err := os.Mkdir(filepath.Join(cfg.Dir, "data"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg.Dir, "data/image.txt"), []byte("image"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg.Dir, "plain"), []byte("image"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sb := boot(t, cfg)
+	waitReady(t, sb)
+	err := deployFiles(t, sb, "rev-1", file("data", "file"))
+	if err == nil || !strings.Contains(err.Error(), `could not replace "data"`) {
+		t.Errorf("Deploy over a directory holding image files = %v; want an error naming data and the replace", err)
+	}
+	err = deployFiles(t, sb, "rev-2", file("plain/x.txt", "x"))
+	if err == nil || !strings.Contains(err.Error(), `"plain"`) {
+		t.Errorf("Deploy under an image file = %v; want an error naming plain", err)
+	}
+	if got := readFile(t, filepath.Join(sb.dir, "data/image.txt")); got != "image" {
+		t.Errorf("data/image.txt = %q; want the image's file untouched", got)
+	}
+}
+
+func TestDeployDoesNotRetryAStaleRemovalThatFailed(t *testing.T) {
+	sb := boot(t, config(t, processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})))
+	waitReady(t, sb)
+	if err := deployFiles(t, sb, "rev-1", file("locked/a.txt", "a"), file("keep.txt", "k")); err != nil {
+		t.Fatalf("first Deploy = %v", err)
+	}
+	locked := filepath.Join(sb.dir, "locked")
+	if err := os.Chmod(locked, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o755) })
+	if os.Geteuid() == 0 {
+		t.Skip("root removes files from a read-only directory")
+	}
+	err := deployFiles(t, sb, "rev-2", file("keep.txt", "k2"))
+	if err == nil || !strings.Contains(err.Error(), `could not remove "locked/a.txt"`) {
+		t.Fatalf("second Deploy = %v; want an error naming locked/a.txt and the removal", err)
+	}
+	if err := deployFiles(t, sb, "rev-3", file("keep.txt", "k3")); err != nil {
+		t.Errorf("third Deploy = %v; want the failed removal not to be retried", err)
+	}
+}

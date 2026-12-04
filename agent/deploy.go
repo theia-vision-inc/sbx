@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -124,7 +125,7 @@ func (a *Agent) unpack(body io.Reader) error {
 		if err != nil {
 			return err
 		}
-		if err := extract(root, dir, name, h, archive); err != nil {
+		if err := extract(root, dir, name, h, archive, previous); err != nil {
 			return err
 		}
 		if h.Typeflag != tar.TypeDir {
@@ -135,6 +136,7 @@ func (a *Agent) unpack(body io.Reader) error {
 		}
 	}
 	var kept map[string]bool
+	var stuck []error
 	for _, name := range previous {
 		if present[name] {
 			continue
@@ -145,10 +147,21 @@ func (a *Agent) unpack(body io.Reader) error {
 			}
 		}
 		if err := removeDelivered(root, dir, name, kept); err != nil {
-			return err
+			stuck = append(stuck, err)
 		}
 	}
-	return a.writeDelivered(slices.Sorted(maps.Keys(delivered)))
+	if err := a.writeDelivered(slices.Sorted(maps.Keys(delivered))); err != nil {
+		return err
+	}
+	return errors.Join(stuck...)
+}
+
+func failed(action, name string, err error) error {
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		err = pathErr.Err
+	}
+	return fmt.Errorf("the agent could not %s %q: %v", action, name, err)
 }
 
 func (a *Agent) deliveredRecord() string { return filepath.Join(a.cfg.State, "delivered") }
@@ -214,7 +227,7 @@ func resolveAll(dir string, names map[string]bool) (map[string]bool, error) {
 
 func removeDelivered(root *os.Root, dir, name string, kept map[string]bool) error {
 	real, err := resolve(dir, name)
-	if errors.Is(err, fs.ErrNotExist) {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return nil
 	}
 	if err != nil {
@@ -223,8 +236,8 @@ func removeDelivered(root *os.Root, dir, name string, kept map[string]bool) erro
 	if kept[real] {
 		return nil
 	}
-	if err := root.Remove(real); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
+	if err := root.Remove(real); err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+		return failed("remove", name, err)
 	}
 	return nil
 }
@@ -246,14 +259,14 @@ func entryPath(h *tar.Header) (string, error) {
 	return name, nil
 }
 
-func extract(root *os.Root, dir, name string, h *tar.Header, r io.Reader) error {
+func extract(root *os.Root, dir, name string, h *tar.Header, r io.Reader, previous []string) error {
 	if h.Typeflag == tar.TypeDir {
-		return mkdirAll(root, name)
+		return mkdirAll(root, name, previous)
 	}
-	if err := mkdirAll(root, filepath.Dir(name)); err != nil {
+	if err := mkdirAll(root, filepath.Dir(name), previous); err != nil {
 		return err
 	}
-	if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := removeExisting(root, name, previous); err != nil {
 		return err
 	}
 	if h.Typeflag == tar.TypeSymlink {
@@ -265,18 +278,18 @@ func extract(root *os.Root, dir, name string, h *tar.Header, r io.Reader) error 
 	}
 	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return err
+		return failed("create", name, err)
 	}
 	if _, err := io.Copy(f, r); err != nil {
 		f.Close()
-		return err
+		return failed("write", name, err)
 	}
 	if err := f.Chmod(fs.FileMode(h.Mode)&0o755 | 0o600); err != nil {
 		f.Close()
-		return err
+		return failed("write", name, err)
 	}
 	if err := f.Close(); err != nil {
-		return err
+		return failed("write", name, err)
 	}
 	parent, err := inside(dir, filepath.Dir(name))
 	if err != nil {
@@ -285,23 +298,68 @@ func extract(root *os.Root, dir, name string, h *tar.Header, r io.Reader) error 
 	return os.Chtimes(filepath.Join(parent, filepath.Base(name)), time.Time{}, h.ModTime)
 }
 
-func mkdirAll(root *os.Root, name string) error {
+func removeExisting(root *os.Root, name string, previous []string) error {
+	err := root.Remove(name)
+	if err == nil || errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if info, statErr := root.Lstat(name); statErr != nil || !info.IsDir() {
+		return failed("replace", name, err)
+	}
+	var files []string
+	for _, p := range previous {
+		if strings.HasPrefix(p, name+string(filepath.Separator)) {
+			files = append(files, p)
+		}
+	}
+	var dirs []string
+	for _, p := range files {
+		if err := root.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return failed("remove", p, err)
+		}
+		for d := filepath.Dir(p); d != name; d = filepath.Dir(d) {
+			dirs = append(dirs, d)
+		}
+	}
+	slices.SortFunc(dirs, func(a, b string) int { return len(b) - len(a) })
+	for _, d := range dirs {
+		root.Remove(d)
+	}
+	if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return failed("replace", name, err)
+	}
+	return nil
+}
+
+func mkdirAll(root *os.Root, name string, previous []string) error {
 	if name == "." {
 		return nil
 	}
-	if err := mkdirAll(root, filepath.Dir(name)); err != nil {
+	if err := mkdirAll(root, filepath.Dir(name), previous); err != nil {
 		return err
 	}
 	err := root.Mkdir(name, 0o755)
 	if !errors.Is(err, fs.ErrExist) {
-		return err
+		if err != nil {
+			return failed("create the directory", name, err)
+		}
+		return nil
 	}
 	info, err := root.Stat(name)
 	if err != nil {
-		return err
+		return failed("inspect", name, err)
 	}
-	if !info.IsDir() {
-		return fmt.Errorf("the archive needs %q to be a directory, but the project holds a file there", name)
+	if info.IsDir() {
+		return nil
+	}
+	if !slices.Contains(previous, name) {
+		return fmt.Errorf("the archive needs %q to be a directory, but the project holds a file there that no deploy delivered", name)
+	}
+	if err := root.Remove(name); err != nil {
+		return failed("replace", name, err)
+	}
+	if err := root.Mkdir(name, 0o755); err != nil {
+		return failed("create the directory", name, err)
 	}
 	return nil
 }
