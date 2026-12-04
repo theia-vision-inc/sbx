@@ -127,9 +127,6 @@ func (t *tailWriter) tail() string {
 }
 
 func (t *tailWriter) lastLine() string {
-	trimmed := bytes.TrimRight(t.buf, "\r\n")
-	if i := bytes.LastIndexByte(trimmed, '\n'); i >= 0 {
-		trimmed = trimmed[i+1:]
-	}
-	return string(trimmed)
+	s := t.tail()
+	return s[strings.LastIndexByte(s, '\n')+1:]
 }
