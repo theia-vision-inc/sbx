@@ -299,14 +299,29 @@ func (a *Agent) checkReady(gen uint64) <-chan struct{} {
 	passed := make(chan struct{})
 	a.run(func() {
 		started := time.Now()
+		var logged string
 		for a.current(gen) {
 			cmd := command(a.ctx, a.cfg.Dir, a.cfg.Spec.Ready, a.commandEnv(nil))
-			if err := cmd.Start(); err == nil && wait(cmd) == nil {
+			output := &tailWriter{}
+			cmd.Stdout, cmd.Stderr = output, output
+			err := cmd.Start()
+			if err == nil {
+				err = wait(cmd)
+			}
+			if err == nil {
 				if a.markReady(gen) {
 					a.cfg.Log.Info("Sandbox ready", "elapsed", time.Since(started))
 					close(passed)
 				}
 				return
+			}
+			reason := output.lastLine()
+			if reason == "" {
+				reason = err.Error()
+			}
+			if reason != logged && a.ctx.Err() == nil {
+				a.cfg.Log.Warn("Ready check failed", "reason", reason)
+				logged = reason
 			}
 			select {
 			case <-a.ctx.Done():

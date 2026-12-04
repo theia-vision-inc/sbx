@@ -200,6 +200,17 @@ func TestReadyReportsTheReadyCheck(t *testing.T) {
 	waitReady(t, sb)
 }
 
+func TestFailingReadyCheckLogsItsReasonOncePerChange(t *testing.T) {
+	s := processSpec(map[string]spec.Service{"web": {Command: []string{"sleep", "60"}}})
+	s.Ready = []string{"sh", "-c", `echo probe MQTT failed >&2; exit 1`}
+	sb := boot(t, config(t, s))
+	eventually(t, "the failed check logged", func() bool { return strings.Contains(sb.log.String(), "probe MQTT failed") })
+	time.Sleep(1200 * time.Millisecond)
+	if n := strings.Count(sb.log.String(), "probe MQTT failed"); n != 1 {
+		t.Errorf("the reason was logged %d times across several polls; want once, in %q", n, sb.log.String())
+	}
+}
+
 func TestServeRefusesLaunchSecretsThatDifferFromTheSpec(t *testing.T) {
 	s := processSpec(map[string]spec.Service{"web": {Command: []string{"true"}}})
 	s.Secrets = []string{"API_KEY", "DB_PASSWORD"}
