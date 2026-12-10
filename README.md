@@ -57,7 +57,7 @@ A project's GitHub Actions workflow uses the composite action `theia-vision-inc/
 
 ## Releases
 
-A maintainer pushes a `vX.Y.Z` tag and GitHub Actions publishes a release for it with the `sbx`, `sbx-agent` and `sbx-acceptance` binaries and a `checksums.txt`; `go install github.com/theia-vision-inc/sbx/cmd/sbx@vX.Y.Z` installs the same version. The workflow, and why a tag drives it, are in [ADR 0014](docs/decisions/0014-releases.md).
+A `v*` tag pushed by a maintainer publishes a GitHub release with the binaries; how to install one is in [cmd/sbx/README.md](cmd/sbx/README.md#install), and why in [ADR 0014](docs/decisions/0014-releases.md).
 
 ## Acceptance
 

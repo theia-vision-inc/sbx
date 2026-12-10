@@ -23,7 +23,7 @@ jobs:
           version: v2.18.0
           args: release --clean
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
 
       - name: The built sbx reports the tag
         run: |
