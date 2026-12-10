@@ -95,9 +95,10 @@ type forward struct {
 	id   string
 	port int
 
-	mu    sync.Mutex
-	route provider.Route
-	gen   int
+	mu     sync.Mutex
+	route  provider.Route
+	gen    int
+	looked time.Time
 }
 
 func (f *forward) dial(ctx context.Context) (io.ReadWriteCloser, time.Duration, error) {
@@ -105,27 +106,27 @@ func (f *forward) dial(ctx context.Context) (io.ReadWriteCloser, time.Duration, 
 	if err != nil {
 		return nil, 0, err
 	}
-	if conn, err := ingress.Dial(ctx, route); err == nil {
-		return conn, route.Refresh, nil
-	}
-	if route, _, err = f.routeAfter(ctx, gen); err != nil {
-		return nil, 0, err
-	}
 	conn, err := ingress.Dial(ctx, route)
+	if err != nil {
+		if route, _, err = f.routeAfter(ctx, gen); err != nil {
+			return nil, 0, err
+		}
+		conn, err = ingress.Dial(ctx, route)
+	}
 	return conn, route.Refresh, err
 }
 
 func (f *forward) routeAfter(ctx context.Context, stale int) (provider.Route, int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.gen > stale {
+	if f.gen > stale && (f.route.Refresh == 0 || time.Since(f.looked) < f.route.Refresh) {
 		return f.route, f.gen, nil
 	}
 	route, err := f.p.Route(ctx, f.id, f.port)
 	if err != nil {
 		return provider.Route{}, 0, err
 	}
-	f.route = route
+	f.route, f.looked = route, time.Now()
 	f.gen++
 	return route, f.gen, nil
 }

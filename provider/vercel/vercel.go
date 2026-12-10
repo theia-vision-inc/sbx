@@ -766,7 +766,7 @@ func (p *Provider) reach(ctx context.Context, op, id string) (string, http.Heade
 	return base, header, refresh, err
 }
 
-// extend moves the session's end to idle from now, within its lifetime, once the end has fallen a refresh behind, and
+// extend moves the session's end to idle from now, within its lifetime, once the end has fallen half a refresh behind, and
 // returns that refresh, a third of idle, or zero for a sandbox launched without an idle policy.
 func (p *Provider) extend(ctx context.Context, op, id string, got *sandboxResponse) (time.Duration, error) {
 	tag, ok := got.Sandbox.Tags[tagIdle]
@@ -784,7 +784,7 @@ func (p *Provider) extend(ctx context.Context, op, id string, got *sandboxRespon
 	if last := time.UnixMilli(got.Session.StartedAt).Add(lifetime); want.After(last) {
 		want = last
 	}
-	if want.Sub(end) < refresh {
+	if want.Sub(end) < refresh/2 {
 		return refresh, nil
 	}
 	body := map[string]int64{"duration": want.Sub(end).Milliseconds()}

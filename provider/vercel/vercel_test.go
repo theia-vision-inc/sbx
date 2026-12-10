@@ -85,6 +85,7 @@ type fakeVercel struct {
 	failOnCmd      string
 	stallPrepared  bool
 	rejectSnapshot bool
+	refuseExtend   bool
 	snapshots      []fakeSnapshot
 	snapshotsTaken []map[string]any
 	clock          time.Time
@@ -280,6 +281,10 @@ func (f *fakeVercel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.Reason = "requested"
 			f.answer(w, http.StatusOK, map[string]any{"session": map[string]any{"id": sid, "status": "stopped"}})
 		case "extend-timeout":
+			if f.refuseExtend {
+				f.answer(w, http.StatusForbidden, vercelError("forbidden", "Not allowed to extend this session."))
+				return
+			}
 			duration, _ := body["duration"].(float64)
 			f.extends = append(f.extends, time.Duration(duration)*time.Millisecond)
 			s.Timeout += time.Duration(duration) * time.Millisecond
@@ -746,6 +751,50 @@ func TestUseExtendsTheSessionToIdleFromNow(t *testing.T) {
 	}
 }
 
+func TestARefreshArrivingEarlyStillExtends(t *testing.T) {
+	p, fake, _ := harness(t)
+	ctx := context.Background()
+	launched, err := p.Launch(ctx, theiaOptions(t))
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	fake.advance(10 * time.Minute)
+	if _, err := p.Route(ctx, launched.ID, 8883); err != nil || len(fake.extended()) != 1 {
+		t.Fatalf("Route 10m in = %v after %v extends; want one extend", err, fake.extended())
+	}
+	fake.advance(2 * time.Minute)
+	if _, err := p.Route(ctx, launched.ID, 8883); err != nil || len(fake.extended()) != 1 {
+		t.Fatalf("Route under half a refresh later = %v after %v extends; want no second extend", err, fake.extended())
+	}
+	fake.advance(3*time.Minute - time.Second)
+	if _, err := p.Route(ctx, launched.ID, 8883); err != nil || len(fake.extended()) != 2 {
+		t.Fatalf("Route a second short of a refresh after the extend = %v after %v extends; want a second extend", err, fake.extended())
+	}
+}
+
+func TestARefusedExtendFailsTheCallBeforeTheAgent(t *testing.T) {
+	p, fake, agent := harness(t)
+	ctx := context.Background()
+	launched, err := p.Launch(ctx, theiaOptions(t))
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	fake.mu.Lock()
+	fake.refuseExtend = true
+	fake.mu.Unlock()
+	fake.advance(10 * time.Minute)
+	_, err = p.Exec(ctx, launched.ID, []string{"true"}, nil, io.Discard, io.Discard)
+	var perr *provider.Error
+	if !errors.As(err, &perr) || perr.Op != "exec" || perr.Code != "forbidden" {
+		t.Fatalf("Exec with extend refused = %v; want a provider.Error for exec with Vercel's code", err)
+	}
+	agent.mu.Lock()
+	defer agent.mu.Unlock()
+	if len(agent.execs) != 0 {
+		t.Fatalf("agent saw %d execs after a refused extend; want none", len(agent.execs))
+	}
+}
+
 func TestExtendingStopsAtTheMaxLifetime(t *testing.T) {
 	p, fake, _ := harness(t)
 	ctx := context.Background()
@@ -871,6 +920,56 @@ func TestLaunchDefaultsTheSessionAndSnapshotLifetimes(t *testing.T) {
 	tags := create["tags"].(map[string]any)
 	if _, ok := tags["sbx-idle"]; ok {
 		t.Errorf("create tags = %v, want no sbx-idle without an idle policy", tags)
+	}
+}
+
+func TestLaunchCapsAnIdleSessionAtTheLifetime(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		policy   spec.Policy
+		timeout  time.Duration
+		lifetime string
+	}{
+		{"idle without max_lifetime", spec.Policy{Idle: 30 * time.Minute}, 35 * time.Minute, "24h0m0s"},
+		{"idle and the ready wait past max_lifetime", spec.Policy{Idle: 2 * time.Hour, MaxLifetime: 2 * time.Hour}, 2 * time.Hour, "2h0m0s"},
+		{"idle and the ready wait past the default lifetime", spec.Policy{Idle: 24 * time.Hour}, 24 * time.Hour, "24h0m0s"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p, fake, _ := harness(t)
+			p.ready = 5 * time.Minute
+			opts := theiaOptions(t)
+			opts.Spec.Policy = c.policy
+			if _, err := p.Launch(context.Background(), opts); err != nil {
+				t.Fatalf("Launch: %v", err)
+			}
+			create := fake.creates[0]
+			tags := create["tags"].(map[string]any)
+			if create["timeout"] != float64(c.timeout.Milliseconds()) || tags["sbx-lifetime"] != c.lifetime {
+				t.Errorf("create timeout/sbx-lifetime = %v %v, want %s in ms and %s", create["timeout"], tags["sbx-lifetime"], c.timeout, c.lifetime)
+			}
+		})
+	}
+}
+
+func TestMalformedIdleTagsRefuseUse(t *testing.T) {
+	p, fake, agent := harness(t)
+	ctx := context.Background()
+	launched, err := p.Launch(ctx, theiaOptions(t))
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	fake.mu.Lock()
+	fake.sandboxes[launched.ID].Tags["sbx-lifetime"] = "forever"
+	fake.mu.Unlock()
+	_, err = p.Exec(ctx, launched.ID, []string{"true"}, nil, io.Discard, io.Discard)
+	var perr *provider.Error
+	if !errors.As(err, &perr) || perr.Op != "exec" || !strings.Contains(perr.Message, "forever") {
+		t.Fatalf("Exec with a malformed sbx-lifetime tag = %v; want a provider.Error for exec naming the tag's value", err)
+	}
+	agent.mu.Lock()
+	defer agent.mu.Unlock()
+	if len(agent.execs) != 0 {
+		t.Fatalf("agent saw %d execs with malformed tags; want none", len(agent.execs))
 	}
 }
 

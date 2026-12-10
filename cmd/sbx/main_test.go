@@ -1173,6 +1173,30 @@ func TestForwardResolvesAnOpenConnectionsRouteAgainEachRefresh(t *testing.T) {
 	}
 }
 
+func TestForwardLooksAKeptRouteUpAgainOnceItsRefreshHasPassed(t *testing.T) {
+	guest := freeAddress(t)
+	startEcho(t, guest)
+	routeLog := filepath.Join(t.TempDir(), "routes")
+	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\nroute = %q\nroute_log = %q\nroute_refresh = \"300ms\"\n", "tcp://"+guest, routeLog))
+	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
+	listen := startForward(t, w, "abc", "9222")
+	for range 2 {
+		if !echoes(t, listen) {
+			t.Fatal("bytes sent to the forwarded port did not echo back from the guest")
+		}
+	}
+	if n := routeLookups(t, routeLog); n != 1 {
+		t.Fatalf("two short connections within the refresh made %d route lookups; want 1", n)
+	}
+	time.Sleep(400 * time.Millisecond)
+	if !echoes(t, listen) {
+		t.Fatal("bytes sent to the forwarded port did not echo back from the guest")
+	}
+	if n := routeLookups(t, routeLog); n != 2 {
+		t.Fatalf("a short connection after the refresh passed made %d route lookups in total; want 2", n)
+	}
+}
+
 func TestForwardFollowsAChangedRoute(t *testing.T) {
 	first := startEcho(t, freeAddress(t))
 	second := startEcho(t, freeAddress(t))
