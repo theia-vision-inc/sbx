@@ -909,7 +909,7 @@ func selfSigned(t *testing.T) string {
 }
 
 //----//
-// TESTS FOR capabilitiesCommand (a provider's declared capabilities as JSON)
+// TESTS FOR versionCommand (the build's version as JSON, with no config file)
 //----//
 
 func TestVersionPrintsTheBuildsVersion(t *testing.T) {
@@ -919,6 +919,10 @@ func TestVersionPrintsTheBuildsVersion(t *testing.T) {
 		t.Errorf("sbx version = %d, stdout %q, stderr %q; want exit 0, the version as JSON and nothing on stderr", code, stdout.String(), stderr.String())
 	}
 }
+
+//----//
+// TESTS FOR capabilitiesCommand (a provider's declared capabilities as JSON)
+//----//
 
 func TestCapabilitiesPrintsTheProvidersCapabilities(t *testing.T) {
 	w := newWorld(t, "archs = [\"amd64\", \"arm64\"]\nmax_lifetime = \"8h\"\nraw_tcp = true\n")
