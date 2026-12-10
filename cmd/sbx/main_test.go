@@ -379,6 +379,37 @@ func TestEveryCommandWorksWithAnyProvider(t *testing.T) {
 }
 
 //----//
+// TESTS FOR resumeCommand (a suspended sandbox back to running)
+//----//
+
+func TestResumeStartsASuspendedSandboxAgain(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\n")
+	writeFile(t, w.state, `{"published":["abc-arm64"],"sandboxes":[{"ID":"idle111","State":"suspended","Image":"abc","Arch":"arm64"}]}`)
+	w.env = map[string]string{}
+	got := decode[sandboxOut](t, w.ok("resume", "idle"))
+	if got.ID != "idle111" || got.State != "running" || got.Image != "abc" || got.Arch != "arm64" {
+		t.Fatalf("resume of a suspended sandbox = %+v; want idle111 running on image abc for arm64", got)
+	}
+	if listed := decode[[]sandboxOut](t, w.ok("ls")); len(listed) != 1 || listed[0].State != "running" {
+		t.Fatalf("ls after resume = %+v; want idle111 running", listed)
+	}
+	if again := decode[sandboxOut](t, w.ok("resume", "idle111")); again.ID != "idle111" || again.State != "running" {
+		t.Errorf("resume of a running sandbox = %+v; want it left running", again)
+	}
+	if stderr := w.fails("resume", "zzz"); !strings.Contains(stderr, "no sandbox zzz") {
+		t.Errorf("resume of an unknown id = %q; want not found", stderr)
+	}
+}
+
+func TestResumePassesOnTheProvidersRefusal(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\nresume_error = \"the snapshot expired\"\n")
+	writeFile(t, w.state, `{"published":["abc-arm64"],"sandboxes":[{"ID":"idle111","State":"suspended","Image":"abc","Arch":"arm64"}]}`)
+	if stderr := w.fails("resume", "idle"); !strings.Contains(stderr, "sbx: ") || !strings.Contains(stderr, "the snapshot expired") {
+		t.Errorf("resume the provider refuses = %q; want sbx: and the provider's message", stderr)
+	}
+}
+
+//----//
 // TESTS FOR recreateCommand (a sandbox past its lifetime, on its own image)
 //----//
 
