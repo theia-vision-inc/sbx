@@ -86,6 +86,8 @@ type fakeVercel struct {
 	stallPrepared  bool
 	rejectSnapshot bool
 	refuseExtend   bool
+	holdExtend     chan struct{}
+	extendsHeld    int
 	snapshots      []fakeSnapshot
 	snapshotsTaken []map[string]any
 	clock          time.Time
@@ -285,6 +287,12 @@ func (f *fakeVercel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				f.answer(w, http.StatusForbidden, vercelError("forbidden", "Not allowed to extend this session."))
 				return
 			}
+			if f.holdExtend != nil {
+				f.extendsHeld++
+				f.mu.Unlock()
+				<-f.holdExtend
+				f.mu.Lock()
+			}
 			duration, _ := body["duration"].(float64)
 			f.extends = append(f.extends, time.Duration(duration)*time.Millisecond)
 			s.Timeout += time.Duration(duration) * time.Millisecond
@@ -473,6 +481,7 @@ func harness(t *testing.T) (*Provider, *fakeVercel, *fakeAgent) {
 		chunk:          uploadChunk,
 		chunkRetry:     time.Millisecond,
 		now:            fake.now,
+		extensions:     map[string]*extension{},
 	}
 	return p, fake, agent
 }
@@ -769,6 +778,55 @@ func TestARefreshArrivingEarlyStillExtends(t *testing.T) {
 	fake.advance(3*time.Minute - time.Second)
 	if _, err := p.Route(ctx, launched.ID, 8883); err != nil || len(fake.extended()) != 2 {
 		t.Fatalf("Route a second short of a refresh after the extend = %v after %v extends; want a second extend", err, fake.extended())
+	}
+}
+
+func TestSimultaneousLookupsExtendOnce(t *testing.T) {
+	p, fake, _ := harness(t)
+	ctx := context.Background()
+	launched, err := p.Launch(ctx, theiaOptions(t))
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	fake.advance(10 * time.Minute)
+	fake.mu.Lock()
+	fake.holdExtend = make(chan struct{})
+	fake.mu.Unlock()
+	var wg sync.WaitGroup
+	errs := make(chan error, 6)
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := p.Route(ctx, launched.ID, 8883)
+			errs <- err
+		}()
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		fake.mu.Lock()
+		held := fake.extendsHeld
+		fake.mu.Unlock()
+		if held > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no extend reached Vercel in 5s")
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	close(fake.holdExtend)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("Route: %v", err)
+		}
+	}
+	if n := len(fake.extended()); n != 1 {
+		t.Fatalf("6 simultaneous lookups sent %d extends; want 1", n)
+	}
+	if got, _ := p.Get(ctx, launched.ID); !got.Expires.Equal(start.Add(25 * time.Minute)) {
+		t.Fatalf("session end = %s, want %s", got.Expires, start.Add(25*time.Minute))
 	}
 }
 

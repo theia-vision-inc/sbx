@@ -21,6 +21,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -79,6 +80,13 @@ type Provider struct {
 	now            func() time.Time
 	chunk          int
 	chunkRetry     time.Duration
+	mu             sync.Mutex
+	extensions     map[string]*extension
+}
+
+type extension struct {
+	lock chan struct{}
+	end  time.Time
 }
 
 var _ provider.Provider = (*Provider)(nil)
@@ -94,7 +102,7 @@ func New(cfg Config) (*Provider, error) {
 	if _, err := name.NewRepository(cfg.VCR, name.StrictValidation); err != nil {
 		return nil, refuse("config", "", "VCR %q must be a Vercel Container Registry repository such as vcr.vercel.com/<team>/<project>/<repository>: %v", cfg.VCR, err)
 	}
-	p := &Provider{cfg: cfg, api: "https://api.vercel.com", poll: time.Second, ready: 5 * time.Minute, prepareTimeout: prepareWait, now: time.Now, chunk: uploadChunk, chunkRetry: time.Second}
+	p := &Provider{cfg: cfg, api: "https://api.vercel.com", poll: time.Second, ready: 5 * time.Minute, prepareTimeout: prepareWait, now: time.Now, chunk: uploadChunk, chunkRetry: time.Second, extensions: map[string]*extension{}}
 	if cfg.PrepareTimeout != "" {
 		d, err := time.ParseDuration(cfg.PrepareTimeout)
 		if err != nil || d <= 0 {
@@ -779,19 +787,59 @@ func (p *Provider) extend(ctx context.Context, op, id string, got *sandboxRespon
 		return 0, refuse(op, id, "tags %s %q and %s %q are not both durations", tagIdle, tag, tagLifetime, got.Sandbox.Tags[tagLifetime])
 	}
 	refresh := idle / 3
-	end := time.UnixMilli(got.Sandbox.ExpiresAt)
-	want := p.now().Add(idle)
-	if last := time.UnixMilli(got.Session.StartedAt).Add(lifetime); want.After(last) {
-		want = last
+	last := time.UnixMilli(got.Session.StartedAt).Add(lifetime)
+	target := func() time.Time {
+		if want := p.now().Add(idle); want.Before(last) {
+			return want
+		}
+		return last
 	}
+	end := time.UnixMilli(got.Sandbox.ExpiresAt)
+	if target().Sub(end) < refresh/2 {
+		return refresh, nil
+	}
+	session := got.Sandbox.CurrentSessionID
+	e := p.extension(session, end)
+	select {
+	case e.lock <- struct{}{}:
+	case <-ctx.Done():
+		return 0, fail(op, id, ctx.Err())
+	}
+	defer func() { <-e.lock }()
+	p.mu.Lock()
+	if e.end.After(end) {
+		end = e.end
+	}
+	p.mu.Unlock()
+	want := target()
 	if want.Sub(end) < refresh/2 {
 		return refresh, nil
 	}
 	body := map[string]int64{"duration": want.Sub(end).Milliseconds()}
-	if err := p.call(ctx, http.MethodPost, "/v2/sandboxes/sessions/"+url.PathEscape(got.Sandbox.CurrentSessionID)+"/extend-timeout", nil, body, nil); err != nil {
+	if err := p.call(ctx, http.MethodPost, "/v2/sandboxes/sessions/"+url.PathEscape(session)+"/extend-timeout", nil, body, nil); err != nil {
 		return 0, fail(op, id, err)
 	}
+	p.mu.Lock()
+	e.end = want
+	p.mu.Unlock()
 	return refresh, nil
+}
+
+func (p *Provider) extension(session string, end time.Time) *extension {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.now()
+	for k, e := range p.extensions {
+		if e.end.Before(now) {
+			delete(p.extensions, k)
+		}
+	}
+	e, ok := p.extensions[session]
+	if !ok {
+		e = &extension{lock: make(chan struct{}, 1), end: end}
+		p.extensions[session] = e
+	}
+	return e
 }
 
 func (p *Provider) route(op, id string, got *sandboxResponse) (string, http.Header, error) {
