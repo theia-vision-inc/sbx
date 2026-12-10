@@ -1143,6 +1143,36 @@ func TestForwardReusesItsRouteAcrossConnections(t *testing.T) {
 	}
 }
 
+func TestForwardResolvesAnOpenConnectionsRouteAgainEachRefresh(t *testing.T) {
+	guest := freeAddress(t)
+	startEcho(t, guest)
+	routeLog := filepath.Join(t.TempDir(), "routes")
+	w := newWorld(t, fmt.Sprintf("archs = [\"arm64\"]\nroute = %q\nroute_log = %q\nroute_refresh = \"50ms\"\n", "tcp://"+guest, routeLog))
+	writeFile(t, w.state, `{"sandboxes":[{"ID":"abc","State":"running"}]}`)
+	listen := startForward(t, w, "abc", "9222")
+	conn, err := net.Dial("tcp", listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(conn, "ping"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(conn, make([]byte, 4)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(400 * time.Millisecond)
+	if n := routeLookups(t, routeLog); n < 4 {
+		t.Fatalf("a connection open for 400ms with a 50ms refresh made %d route lookups; want at least 4", n)
+	}
+	conn.Close()
+	time.Sleep(100 * time.Millisecond)
+	closed := routeLookups(t, routeLog)
+	time.Sleep(300 * time.Millisecond)
+	if n := routeLookups(t, routeLog); n != closed {
+		t.Fatalf("route lookups went from %d to %d after the connection closed; want none", closed, n)
+	}
+}
+
 func TestForwardFollowsAChangedRoute(t *testing.T) {
 	first := startEcho(t, freeAddress(t))
 	second := startEcho(t, freeAddress(t))

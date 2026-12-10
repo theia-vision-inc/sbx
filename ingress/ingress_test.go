@@ -499,6 +499,30 @@ func TestIdleStopWaitsForOpenConnections(t *testing.T) {
 	}
 }
 
+func TestAnOpenConnectionResolvesItsRouteAgainEachRefresh(t *testing.T) {
+	deviceCA := newCA(t, "device")
+	name := "mqtt-abc." + domain
+	guest, _ := mtlsGuest(t, deviceCA, name)
+	table := &routes{table: map[lookup]ingress.Route{{name, 8883}: {Endpoint: "tcp://" + guest, Refresh: 50 * time.Millisecond}}}
+	in := start(t, ingress.Config{Certs: wildcard(t, newCA(t, "public")), Resolve: table.resolve}, 8883)
+
+	conn, err := tls.Dial("tcp", in.passthrough[8883], &tls.Config{ServerName: name, RootCAs: deviceCA.pool, Certificates: []tls.Certificate{device(t, deviceCA)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(400 * time.Millisecond)
+	if n := len(table.seen()); n < 4 {
+		t.Fatalf("a connection open for 400ms with a 50ms refresh resolved its route %d times; want at least 4", n)
+	}
+	conn.Close()
+	time.Sleep(100 * time.Millisecond)
+	closed := len(table.seen())
+	time.Sleep(300 * time.Millisecond)
+	if n := len(table.seen()); n != closed {
+		t.Fatalf("route lookups went from %d to %d after the connection closed; want none", closed, n)
+	}
+}
+
 func TestIdleStopIgnoresRefusedConnections(t *testing.T) {
 	in := start(t, ingress.Config{Certs: wildcard(t, newCA(t, "public")), Resolve: (&routes{}).resolve, Idle: 300 * time.Millisecond}, 8883)
 	stop := make(chan struct{})

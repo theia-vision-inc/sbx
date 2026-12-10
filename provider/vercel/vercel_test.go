@@ -45,7 +45,7 @@ const (
 	prepared                = "sbx-prepared-0123456789abcdef"
 )
 
-var expires = time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+var start = time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
 
 // fakeSandbox is one named sandbox the fake Vercel API keeps.
 type fakeSandbox struct {
@@ -55,6 +55,9 @@ type fakeSandbox struct {
 	Tags    map[string]string
 	Env     map[string]string
 	Reason  string
+	Started time.Time
+	Timeout time.Duration
+	Saved   time.Duration
 }
 
 // fakeSnapshot is one filesystem snapshot the fake Vercel API keeps, newest last.
@@ -84,6 +87,34 @@ type fakeVercel struct {
 	rejectSnapshot bool
 	snapshots      []fakeSnapshot
 	snapshotsTaken []map[string]any
+	clock          time.Time
+	realTime       bool
+	extends        []time.Duration
+}
+
+func (f *fakeVercel) at() time.Time {
+	if f.realTime {
+		return time.Now()
+	}
+	return f.clock
+}
+
+func (f *fakeVercel) now() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.at()
+}
+
+func (f *fakeVercel) advance(d time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.clock = f.clock.Add(d)
+}
+
+func (f *fakeVercel) extended() []time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]time.Duration(nil), f.extends...)
 }
 
 func (f *fakeVercel) answer(w http.ResponseWriter, status int, body any) {
@@ -101,14 +132,16 @@ func (f *fakeVercel) newSession(s *fakeSandbox) {
 	s.Session = fmt.Sprintf("sbx_session%02d", f.sessions)
 	s.Status = "running"
 	s.Reason = ""
+	s.Started = f.at()
+	s.Timeout = s.Saved
 }
 
 func (f *fakeVercel) view(s *fakeSandbox) map[string]any {
 	sandbox := map[string]any{"name": s.Name, "status": s.Status, "currentSessionId": s.Session, "persistent": true, "tags": s.Tags, "createdAt": 1, "updatedAt": 1}
-	session := map[string]any{"id": s.Session, "status": s.Status}
+	session := map[string]any{"id": s.Session, "status": s.Status, "startedAt": s.Started.UnixMilli(), "timeout": s.Timeout.Milliseconds()}
 	routes := []map[string]any{}
 	if s.Status == "running" {
-		sandbox["expiresAt"] = expires.UnixMilli()
+		sandbox["expiresAt"] = s.Started.Add(s.Timeout).UnixMilli()
 		routes = append(routes, map[string]any{"port": 19080, "subdomain": "sb-" + s.Name, "url": f.agentURL})
 	}
 	if s.Reason != "" {
@@ -167,7 +200,8 @@ func (f *fakeVercel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.answer(w, http.StatusConflict, vercelError("sandbox_exists", "A sandbox with this name already exists."))
 			return
 		}
-		s := &fakeSandbox{Name: body["name"].(string), Tags: map[string]string{}, Env: map[string]string{}}
+		timeout, _ := body["timeout"].(float64)
+		s := &fakeSandbox{Name: body["name"].(string), Tags: map[string]string{}, Env: map[string]string{}, Saved: time.Duration(timeout) * time.Millisecond}
 		tags, _ := body["tags"].(map[string]any)
 		for k, v := range tags {
 			s.Tags[k] = v.(string)
@@ -245,6 +279,11 @@ func (f *fakeVercel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.Status = "stopped"
 			s.Reason = "requested"
 			f.answer(w, http.StatusOK, map[string]any{"session": map[string]any{"id": sid, "status": "stopped"}})
+		case "extend-timeout":
+			duration, _ := body["duration"].(float64)
+			f.extends = append(f.extends, time.Duration(duration)*time.Millisecond)
+			s.Timeout += time.Duration(duration) * time.Millisecond
+			f.answer(w, http.StatusOK, map[string]any{"session": f.view(s)["session"]})
 		case "cmd":
 			f.commands = append(f.commands, body)
 			if f.failOnCmd != "" {
@@ -313,6 +352,7 @@ type fakeAgent struct {
 	execs      []map[string]any
 	deploys    []string
 	paths      []string
+	hold       chan struct{}
 }
 
 func (a *fakeAgent) start(raw, token string) {
@@ -363,6 +403,11 @@ func (a *fakeAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		a.execs = append(a.execs, body)
+		if hold := a.hold; hold != nil {
+			a.mu.Unlock()
+			<-hold
+			a.mu.Lock()
+		}
 		_ = enc.Encode(map[string]string{"stdout": "hello "})
 		_ = enc.Encode(map[string]string{"stderr": "warn\n"})
 		_ = enc.Encode(map[string]string{"stdout": "world\n"})
@@ -401,6 +446,7 @@ func harness(t *testing.T) (*Provider, *fakeVercel, *fakeAgent) {
 		sandboxes: map[string]*fakeSandbox{prepared: {Name: prepared, Status: "stopped", Tags: map[string]string{"sbx-repository": "theia", "sbx-key": string(key)}}},
 		order:     []string{prepared},
 		snapshots: []fakeSnapshot{{ID: "snap_ready", Sandbox: prepared, Status: "created", Method: "manual"}},
+		clock:     start,
 	}
 	api := httptest.NewServer(fake)
 	t.Cleanup(api.Close)
@@ -421,6 +467,7 @@ func harness(t *testing.T) (*Provider, *fakeVercel, *fakeAgent) {
 		prepareTimeout: 2 * time.Second,
 		chunk:          uploadChunk,
 		chunkRetry:     time.Millisecond,
+		now:            fake.now,
 	}
 	return p, fake, agent
 }
@@ -505,7 +552,7 @@ func TestTheiaCasesThroughTheInterface(t *testing.T) {
 	if !strings.HasPrefix(id, "sbx-") || len(id) != 20 || strings.ToLower(id) != id {
 		t.Fatalf("sandbox id = %q, want sbx- and 16 lowercase hex", id)
 	}
-	want := provider.Sandbox{ID: id, State: provider.StateRunning, Image: key, Arch: "amd64", Expires: expires}
+	want := provider.Sandbox{ID: id, State: provider.StateRunning, Image: key, Arch: "amd64", Expires: start.Add(15*time.Minute + p.ready)}
 	if *launched != want {
 		t.Fatalf("Launch = %+v, want %+v", *launched, want)
 	}
@@ -517,8 +564,8 @@ func TestTheiaCasesThroughTheInterface(t *testing.T) {
 	if fmt.Sprint(create["ports"]) != "[19080]" || create["persistent"] != true {
 		t.Errorf("create ports/persistent = %v %v", create["ports"], create["persistent"])
 	}
-	if create["timeout"] != float64((8*time.Hour).Milliseconds()) || create["snapshotExpiration"] != float64((24*time.Hour).Milliseconds()) {
-		t.Errorf("create timeout/snapshotExpiration = %v %v, want the spec's 8h and its 3h45m raised to Vercel's one-day floor, in ms", create["timeout"], create["snapshotExpiration"])
+	if create["timeout"] != float64((15*time.Minute+p.ready).Milliseconds()) || create["snapshotExpiration"] != float64((24*time.Hour).Milliseconds()) {
+		t.Errorf("create timeout/snapshotExpiration = %v %v, want the spec's 15m idle plus the ready wait and its 3h45m raised to Vercel's one-day floor, in ms", create["timeout"], create["snapshotExpiration"])
 	}
 	if fmt.Sprint(create["keepLastSnapshots"]) != "map[count:1]" || fmt.Sprint(create["resources"]) != "map[vcpus:4]" {
 		t.Errorf("create keepLastSnapshots/resources = %v %v", create["keepLastSnapshots"], create["resources"])
@@ -528,7 +575,7 @@ func TestTheiaCasesThroughTheInterface(t *testing.T) {
 		t.Errorf("launch config = %+v", launch)
 	}
 	tags := create["tags"].(map[string]any)
-	if tags["sbx-repository"] != "theia" || tags["sbx-key"] != string(key) || tags["sbx-agent-token"] != launch.AgentToken {
+	if tags["sbx-repository"] != "theia" || tags["sbx-key"] != string(key) || tags["sbx-agent-token"] != launch.AgentToken || tags["sbx-idle"] != "15m0s" || tags["sbx-lifetime"] != "8h0m0s" {
 		t.Errorf("create tags = %v", tags)
 	}
 	command := fake.commands[0]
@@ -669,6 +716,115 @@ func TestGetRefusesMissingAndForeignSandboxes(t *testing.T) {
 }
 
 //----//
+// TESTS FOR the idle policy (a short session, extended on use)
+//----//
+
+func TestUseExtendsTheSessionToIdleFromNow(t *testing.T) {
+	p, fake, _ := harness(t)
+	ctx := context.Background()
+	launched, err := p.Launch(ctx, theiaOptions(t))
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	fake.advance(10 * time.Minute)
+	if _, err := p.Exec(ctx, launched.ID, []string{"true"}, nil, io.Discard, io.Discard); err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	if got, err := p.Get(ctx, launched.ID); err != nil || !got.Expires.Equal(start.Add(25*time.Minute)) {
+		t.Fatalf("Get after an exec 10m in = %+v, %v; want the session to end 15m after the exec", got, err)
+	}
+	route, err := p.Route(ctx, launched.ID, 8883)
+	if err != nil || route.Refresh != 5*time.Minute || len(fake.extended()) != 1 {
+		t.Fatalf("Route right after an extend = %+v, %v after %v extends; want a 5m refresh and no second extend", route, err, fake.extended())
+	}
+	fake.advance(5 * time.Minute)
+	if _, err := p.Route(ctx, launched.ID, 8883); err != nil || len(fake.extended()) != 2 {
+		t.Fatalf("Route a refresh later = %v after %v extends; want a second extend", err, fake.extended())
+	}
+	if got, _ := p.Get(ctx, launched.ID); !got.Expires.Equal(start.Add(30 * time.Minute)) {
+		t.Fatalf("session end after the second extend = %s, want %s", got.Expires, start.Add(30*time.Minute))
+	}
+}
+
+func TestExtendingStopsAtTheMaxLifetime(t *testing.T) {
+	p, fake, _ := harness(t)
+	ctx := context.Background()
+	launched, err := p.Launch(ctx, theiaOptions(t))
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	fake.advance(7*time.Hour + 50*time.Minute)
+	if _, err := p.Exec(ctx, launched.ID, []string{"true"}, nil, io.Discard, io.Discard); err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	fake.advance(5 * time.Minute)
+	if _, err := p.Exec(ctx, launched.ID, []string{"true"}, nil, io.Discard, io.Discard); err != nil {
+		t.Fatalf("second Exec: %v", err)
+	}
+	if got, _ := p.Get(ctx, launched.ID); !got.Expires.Equal(start.Add(8*time.Hour)) || len(fake.extended()) != 1 {
+		t.Fatalf("session end = %s after %v extends; want the spec's 8h max_lifetime after one extend", got.Expires, fake.extended())
+	}
+}
+
+func TestWithoutAnIdlePolicyUseNeverExtends(t *testing.T) {
+	p, fake, _ := harness(t)
+	ctx := context.Background()
+	opts := theiaOptions(t)
+	opts.Spec.Policy = spec.Policy{}
+	launched, err := p.Launch(ctx, opts)
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	fake.advance(23 * time.Hour)
+	if _, err := p.Exec(ctx, launched.ID, []string{"true"}, nil, io.Discard, io.Discard); err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	route, err := p.Route(ctx, launched.ID, 8883)
+	if err != nil || route.Refresh != 0 || len(fake.extended()) != 0 {
+		t.Fatalf("Route = %+v, %v after %v extends; want no refresh and no extend", route, err, fake.extended())
+	}
+}
+
+func TestALongCallKeepsExtendingTheSessionUntilItReturns(t *testing.T) {
+	p, fake, agent := harness(t)
+	fake.realTime = true
+	p.ready = 200 * time.Millisecond
+	ctx := context.Background()
+	opts := theiaOptions(t)
+	opts.Spec.Policy.Idle = 300 * time.Millisecond
+	launched, err := p.Launch(ctx, opts)
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	release := make(chan struct{})
+	agent.mu.Lock()
+	agent.hold = release
+	agent.mu.Unlock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Exec(ctx, launched.ID, []string{"sleep", "60"}, nil, io.Discard, io.Discard)
+		done <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for len(fake.extended()) < 3 {
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatalf("a held exec extended the session %d times in 5s; want at least 3", len(fake.extended()))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	after := len(fake.extended())
+	time.Sleep(400 * time.Millisecond)
+	if n := len(fake.extended()); n != after {
+		t.Fatalf("extends went from %d to %d after the exec returned; want none", after, n)
+	}
+}
+
+//----//
 // TESTS FOR Launch (refusals, Vercel's errors and cleanup)
 //----//
 
@@ -711,6 +867,10 @@ func TestLaunchDefaultsTheSessionAndSnapshotLifetimes(t *testing.T) {
 	}
 	if _, ok := create["resources"]; ok {
 		t.Errorf("create resources = %v, want Vercel's default", create["resources"])
+	}
+	tags := create["tags"].(map[string]any)
+	if _, ok := tags["sbx-idle"]; ok {
+		t.Errorf("create tags = %v, want no sbx-idle without an idle policy", tags)
 	}
 }
 

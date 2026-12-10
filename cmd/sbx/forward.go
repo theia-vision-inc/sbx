@@ -67,12 +67,16 @@ func forwardCommand(ctx context.Context, s *session, args []string) error {
 		}
 		open.Go(func() {
 			defer conn.Close()
-			upstream, err := f.dial(conns)
+			upstream, refresh, err := f.dial(conns)
 			if err != nil {
 				s.log.WarnContext(ctx, "Forward could not reach the guest port", "id", id, "port", port, "error", err)
 				return
 			}
 			defer upstream.Close()
+			defer ingress.Refresh(conns, refresh, func(ctx context.Context) error {
+				_, err := p.Route(ctx, id, port)
+				return err
+			})()
 			defer context.AfterFunc(conns, func() { conn.Close(); upstream.Close() })()
 			bridge.Splice(conn, upstream)
 		})
@@ -96,18 +100,19 @@ type forward struct {
 	gen   int
 }
 
-func (f *forward) dial(ctx context.Context) (io.ReadWriteCloser, error) {
+func (f *forward) dial(ctx context.Context) (io.ReadWriteCloser, time.Duration, error) {
 	route, gen, err := f.routeAfter(ctx, 0)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if conn, err := ingress.Dial(ctx, route); err == nil {
-		return conn, nil
+		return conn, route.Refresh, nil
 	}
 	if route, _, err = f.routeAfter(ctx, gen); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return ingress.Dial(ctx, route)
+	conn, err := ingress.Dial(ctx, route)
+	return conn, route.Refresh, err
 }
 
 func (f *forward) routeAfter(ctx context.Context, stale int) (provider.Route, int, error) {

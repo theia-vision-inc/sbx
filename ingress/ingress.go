@@ -26,10 +26,11 @@ const (
 	helloTimeout = 10 * time.Second
 )
 
-// Route is where a public name leads: a ws:// or wss:// bridge endpoint with its headers, or tcp://host:port.
+// Route is where a public name leads: a ws:// or wss:// bridge endpoint with its headers, or tcp://host:port, and how often a connection kept open resolves it again, never when zero.
 type Route struct {
 	Endpoint string
 	Header   http.Header
+	Refresh  time.Duration
 }
 
 // Config is what the ingress serves: the wildcard certificate, the provider's routes and the idle time after which it stops.
@@ -106,12 +107,14 @@ func (s *server) serveFront(ctx context.Context, conn net.Conn) {
 		slog.InfoContext(ctx, "Ingress refused a connection", "port", httpsPort, "reason", "TLS handshake failed", "error", err)
 		return
 	}
-	upstream := s.open(ctx, session.ConnectionState().ServerName, httpsPort)
+	host := session.ConnectionState().ServerName
+	upstream, route := s.open(ctx, host, httpsPort)
 	if upstream == nil {
 		return
 	}
 	s.idle.open()
 	defer s.idle.done()
+	defer s.refresh(ctx, host, httpsPort, route)()
 	defer context.AfterFunc(ctx, func() { upstream.Close() })()
 	bridge.Splice(session, upstream)
 }
@@ -124,12 +127,13 @@ func (s *server) servePassthrough(ctx context.Context, conn net.Conn, port int) 
 		return
 	}
 	conn.SetReadDeadline(time.Time{})
-	upstream := s.open(ctx, host, port)
+	upstream, route := s.open(ctx, host, port)
 	if upstream == nil {
 		return
 	}
 	s.idle.open()
 	defer s.idle.done()
+	defer s.refresh(ctx, host, port, route)()
 	defer context.AfterFunc(ctx, func() { upstream.Close() })()
 	if _, err := upstream.Write(hello); err != nil {
 		upstream.Close()
@@ -139,26 +143,61 @@ func (s *server) servePassthrough(ctx context.Context, conn net.Conn, port int) 
 	bridge.Splice(conn, upstream)
 }
 
-func (s *server) open(ctx context.Context, host string, port int) io.ReadWriteCloser {
+func (s *server) open(ctx context.Context, host string, port int) (io.ReadWriteCloser, Route) {
 	if host == "" {
 		slog.InfoContext(ctx, "Ingress refused a connection", "port", port, "reason", "no server name")
-		return nil
+		return nil, Route{}
 	}
 	route, err := s.cfg.Resolve(ctx, host, port)
 	if err != nil {
 		slog.WarnContext(ctx, "Ingress refused a connection", "host", host, "port", port, "reason", "route lookup failed", "error", err)
-		return nil
+		return nil, Route{}
 	}
 	if route.Endpoint == "" {
 		slog.InfoContext(ctx, "Ingress refused a connection", "host", host, "port", port, "reason", "no route")
-		return nil
+		return nil, Route{}
 	}
 	upstream, err := Dial(ctx, route)
 	if err != nil {
 		slog.InfoContext(ctx, "Ingress route failed", "host", host, "port", port, "error", err)
-		return nil
+		return nil, Route{}
 	}
-	return upstream
+	return upstream, route
+}
+
+func (s *server) refresh(ctx context.Context, host string, port int, route Route) func() {
+	return Refresh(ctx, route.Refresh, func(ctx context.Context) error {
+		_, err := s.cfg.Resolve(ctx, host, port)
+		return err
+	})
+}
+
+// Refresh calls resolve every interval until the returned stop is called, logging a failure and trying again at the next tick; a zero interval never calls it.
+func Refresh(ctx context.Context, interval time.Duration, resolve func(context.Context) error) (stop func()) {
+	if interval <= 0 {
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := resolve(ctx); err != nil && ctx.Err() == nil {
+					slog.WarnContext(ctx, "Refreshing a route failed; trying again at the next refresh", "refresh", interval.String(), "error", err)
+				}
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 // Dial opens a byte stream to route: a WebSocket bridge, or a direct TCP dial.
