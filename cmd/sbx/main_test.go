@@ -26,6 +26,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -917,6 +918,25 @@ func TestVersionPrintsTheBuildsVersion(t *testing.T) {
 	code := run(context.Background(), []string{"version"}, system{stdout: &stdout, stderr: &stderr, version: "v1.2.3"})
 	if code != 0 || stdout.String() != "{\"version\":\"v1.2.3\"}\n" || stderr.Len() != 0 {
 		t.Errorf("sbx version = %d, stdout %q, stderr %q; want exit 0, the version as JSON and nothing on stderr", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestTheBuiltBinaryReportsItsModuleVersion(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "sbx")
+	args := []string{"build", "-o", bin}
+	if info, _ := debug.ReadBuildInfo(); slices.Contains(info.Settings, debug.BuildSetting{Key: "-race", Value: "true"}) {
+		args = append(args, "-race")
+	}
+	if out, err := exec.CommandContext(t.Context(), "go", append(args, ".")...).CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+	out, err := exec.CommandContext(t.Context(), bin, "version").Output()
+	if err != nil {
+		t.Fatalf("sbx version: %v", err)
+	}
+	var got struct{ Version string }
+	if err := json.Unmarshal(out, &got); err != nil || got.Version == "" {
+		t.Errorf("sbx version printed %q; want the module version Go stamped into the build", out)
 	}
 }
 
