@@ -380,6 +380,30 @@ func execCommand(ctx context.Context, s *session, args []string) error {
 	return nil
 }
 
+func resumeCommand(ctx context.Context, s *session, args []string) error {
+	s.flagSet()
+	rest, err := s.parse(args, 1, 1)
+	if err != nil {
+		return err
+	}
+	_, _, p, err := s.load(ctx)
+	if err != nil {
+		return err
+	}
+	id, err := resolveID(ctx, p, rest[0])
+	if err != nil {
+		return err
+	}
+	if err := p.Resume(ctx, id); err != nil {
+		return err
+	}
+	sb, err := p.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	return s.print(sandboxOf(*sb))
+}
+
 func rmCommand(ctx context.Context, s *session, args []string) error {
 	s.flagSet()
 	rest, err := s.parse(args, 1, 1)

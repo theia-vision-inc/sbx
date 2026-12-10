@@ -53,6 +53,7 @@ var commands = map[string]command{
 	"forward":      {"forward [--listen 127.0.0.1:0] <id> <guest-port>", forwardCommand},
 	"deploy":       {"deploy <id>", deployCommand},
 	"recreate":     {"recreate <id>", recreateCommand},
+	"resume":       {"resume <id>", resumeCommand},
 	"rm":           {"rm <id>", rmCommand},
 	"ingress":      {"ingress", ingressCommand},
 }
