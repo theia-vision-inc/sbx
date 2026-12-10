@@ -4,7 +4,7 @@ sbx turns a project's dev stack into a sandbox image, builds it fast with cachin
 
 ## The CLI
 
-Setup is one provider login and one config file, `~/.config/sbx/config.toml`, naming the default provider, the public domain, the pin store, the image repository and each provider's settings. Every command prints its result as one line of JSON on stdout and logs to stderr, and takes a sandbox id by any unique prefix. The commands are `build`, `publish`, `capabilities`, `new`, `ls`, `url`, `exec`, `forward`, `deploy`, `recreate` (a new sandbox on an old one's image, as when it reaches its lifetime cap), `resume` (a suspended sandbox started again on its own disk), `rm` and `ingress`. The config file, each command's flags and JSON, and setup are in [cmd/sbx/README.md](cmd/sbx/README.md), and why in [ADR 0010](docs/decisions/0010-cli.md).
+Setup is one provider login and one config file, `~/.config/sbx/config.toml`, naming the default provider, the public domain, the pin store, the image repository and each provider's settings. Every command prints its result as one line of JSON on stdout and logs to stderr, and takes a sandbox id by any unique prefix. The commands are `build`, `publish`, `capabilities`, `version` (the build's module version), `new`, `ls`, `url`, `exec`, `forward`, `deploy`, `recreate` (a new sandbox on an old one's image, as when it reaches its lifetime cap), `resume` (a suspended sandbox started again on its own disk), `rm` and `ingress`. The config file, each command's flags and JSON, and setup are in [cmd/sbx/README.md](cmd/sbx/README.md), and why in [ADR 0010](docs/decisions/0010-cli.md).
 
 ## The project spec
 
