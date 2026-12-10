@@ -401,6 +401,14 @@ func TestResumeStartsASuspendedSandboxAgain(t *testing.T) {
 	}
 }
 
+func TestResumePassesOnTheProvidersRefusal(t *testing.T) {
+	w := newWorld(t, "archs = [\"arm64\"]\nresume_error = \"the snapshot expired\"\n")
+	writeFile(t, w.state, `{"published":["abc-arm64"],"sandboxes":[{"ID":"idle111","State":"suspended","Image":"abc","Arch":"arm64"}]}`)
+	if stderr := w.fails("resume", "idle"); !strings.Contains(stderr, "sbx: ") || !strings.Contains(stderr, "the snapshot expired") {
+		t.Errorf("resume the provider refuses = %q; want sbx: and the provider's message", stderr)
+	}
+}
+
 //----//
 // TESTS FOR recreateCommand (a sandbox past its lifetime, on its own image)
 //----//

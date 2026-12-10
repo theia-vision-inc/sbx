@@ -43,6 +43,7 @@ type fakeConfig struct {
 	Agent          string            `toml:"agent"`
 	AgentToken     string            `toml:"agent_token"`
 	TerminateError string            `toml:"terminate_error"`
+	ResumeError    string            `toml:"resume_error"`
 	Domain         string            `toml:"domain"`
 	Repo           string            `toml:"repo"`
 }
@@ -177,6 +178,9 @@ func (f *fake) Suspend(_ context.Context, id string) error {
 }
 
 func (f *fake) Resume(_ context.Context, id string) error {
+	if f.cfg.ResumeError != "" {
+		return &provider.Error{Provider: "fake", Op: "resume", ID: id, Message: f.cfg.ResumeError}
+	}
 	s, i, err := f.find(id)
 	if err == nil {
 		s.Sandboxes[i].State = provider.StateRunning
