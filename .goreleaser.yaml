@@ -42,3 +42,6 @@ checksum:
 
 changelog:
   use: github
+
+release:
+  draft: true

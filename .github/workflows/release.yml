@@ -29,3 +29,8 @@ jobs:
         run: |
           got=$(dist/sbx_linux_amd64*/sbx version | jq -r .version)
           test "$got" = "$GITHUB_REF_NAME" || { echo "sbx version is $got, tag is $GITHUB_REF_NAME" >&2; exit 1; }
+
+      - name: Publish the draft release
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false
+        env:
+          GH_TOKEN: ${{ github.token }}
