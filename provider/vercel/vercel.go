@@ -787,15 +787,12 @@ func (p *Provider) extend(ctx context.Context, op, id string, got *sandboxRespon
 		return 0, refuse(op, id, "tags %s %q and %s %q are not both durations", tagIdle, tag, tagLifetime, got.Sandbox.Tags[tagLifetime])
 	}
 	refresh := idle / 3
-	last := time.UnixMilli(got.Session.StartedAt).Add(lifetime)
-	target := func() time.Time {
-		if want := p.now().Add(idle); want.Before(last) {
-			return want
-		}
-		return last
+	want := p.now().Add(idle)
+	if last := time.UnixMilli(got.Session.StartedAt).Add(lifetime); last.Before(want) {
+		want = last
 	}
 	end := time.UnixMilli(got.Sandbox.ExpiresAt)
-	if target().Sub(end) < refresh/2 {
+	if want.Sub(end) < refresh/2 {
 		return refresh, nil
 	}
 	session := got.Sandbox.CurrentSessionID
@@ -811,7 +808,6 @@ func (p *Provider) extend(ctx context.Context, op, id string, got *sandboxRespon
 		end = e.end
 	}
 	p.mu.Unlock()
-	want := target()
 	if want.Sub(end) < refresh/2 {
 		return refresh, nil
 	}
@@ -830,7 +826,7 @@ func (p *Provider) extension(session string, end time.Time) *extension {
 	defer p.mu.Unlock()
 	now := p.now()
 	for k, e := range p.extensions {
-		if e.end.Before(now) {
+		if e.end.Before(now) && len(e.lock) == 0 {
 			delete(p.extensions, k)
 		}
 	}

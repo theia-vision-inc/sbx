@@ -781,7 +781,71 @@ func TestARefreshArrivingEarlyStillExtends(t *testing.T) {
 	}
 }
 
+func (f *fakeVercel) awaitHeldExtend(t *testing.T) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		f.mu.Lock()
+		held := f.extendsHeld
+		f.mu.Unlock()
+		if held > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no extend reached Vercel in 5s")
+		}
+	}
+}
+
 func TestSimultaneousLookupsExtendOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		at   time.Duration
+	}{
+		{"before the session's end", 10 * time.Minute},
+		{"past the session's end", 16 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, fake, _ := harness(t)
+			ctx := context.Background()
+			launched, err := p.Launch(ctx, theiaOptions(t))
+			if err != nil {
+				t.Fatalf("Launch: %v", err)
+			}
+			fake.advance(tc.at)
+			fake.mu.Lock()
+			fake.holdExtend = make(chan struct{})
+			fake.mu.Unlock()
+			var wg sync.WaitGroup
+			errs := make(chan error, 6)
+			for range 6 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					_, err := p.Route(ctx, launched.ID, 8883)
+					errs <- err
+				}()
+			}
+			fake.awaitHeldExtend(t)
+			time.Sleep(200 * time.Millisecond)
+			close(fake.holdExtend)
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				if err != nil {
+					t.Fatalf("Route: %v", err)
+				}
+			}
+			if n := len(fake.extended()); n != 1 {
+				t.Fatalf("6 simultaneous lookups sent %d extends; want 1", n)
+			}
+			if got, _ := p.Get(ctx, launched.ID); !got.Expires.Equal(start.Add(tc.at + 15*time.Minute)) {
+				t.Fatalf("session end = %s, want %s", got.Expires, start.Add(tc.at+15*time.Minute))
+			}
+		})
+	}
+}
+
+func TestALookupWaitingOnAnExtendGivesUpWithItsContext(t *testing.T) {
 	p, fake, _ := harness(t)
 	ctx := context.Background()
 	launched, err := p.Launch(ctx, theiaOptions(t))
@@ -792,41 +856,58 @@ func TestSimultaneousLookupsExtendOnce(t *testing.T) {
 	fake.mu.Lock()
 	fake.holdExtend = make(chan struct{})
 	fake.mu.Unlock()
-	var wg sync.WaitGroup
-	errs := make(chan error, 6)
-	for range 6 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, err := p.Route(ctx, launched.ID, 8883)
-			errs <- err
-		}()
-	}
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
-		fake.mu.Lock()
-		held := fake.extendsHeld
-		fake.mu.Unlock()
-		if held > 0 {
-			break
+	held := make(chan error, 1)
+	go func() {
+		_, err := p.Route(ctx, launched.ID, 8883)
+		held <- err
+	}()
+	fake.awaitHeldExtend(t)
+	waiting, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	gaveUp := make(chan error, 1)
+	go func() {
+		_, err := p.Route(waiting, launched.ID, 8883)
+		gaveUp <- err
+	}()
+	select {
+	case err := <-gaveUp:
+		var perr *provider.Error
+		if !errors.As(err, &perr) || perr.Op != "route" || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Route whose context ended while waiting = %v; want a provider.Error for route with the context's error", err)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("no extend reached Vercel in 5s")
-		}
+	case <-time.After(2 * time.Second):
+		close(fake.holdExtend)
+		t.Fatal("Route whose context ended kept waiting on the held extend")
 	}
-	time.Sleep(200 * time.Millisecond)
 	close(fake.holdExtend)
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		if err != nil {
-			t.Fatalf("Route: %v", err)
-		}
+	if err := <-held; err != nil {
+		t.Fatalf("held Route: %v", err)
 	}
 	if n := len(fake.extended()); n != 1 {
-		t.Fatalf("6 simultaneous lookups sent %d extends; want 1", n)
+		t.Fatalf("sent %d extends; want 1", n)
 	}
-	if got, _ := p.Get(ctx, launched.ID); !got.Expires.Equal(start.Add(25 * time.Minute)) {
-		t.Fatalf("session end = %s, want %s", got.Expires, start.Add(25*time.Minute))
+}
+
+func TestAnExtendFromAnotherProcessIsNotAddedAgain(t *testing.T) {
+	p, fake, _ := harness(t)
+	ctx := context.Background()
+	launched, err := p.Launch(ctx, theiaOptions(t))
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	fake.advance(10 * time.Minute)
+	if _, err := p.Route(ctx, launched.ID, 8883); err != nil {
+		t.Fatalf("Route 10m in: %v", err)
+	}
+	fake.mu.Lock()
+	fake.sandboxes[launched.ID].Timeout += 5 * time.Minute
+	fake.mu.Unlock()
+	fake.advance(10 * time.Minute)
+	if _, err := p.Route(ctx, launched.ID, 8883); err != nil {
+		t.Fatalf("Route 20m in: %v", err)
+	}
+	if got, _ := p.Get(ctx, launched.ID); !got.Expires.Equal(start.Add(35*time.Minute)) || fake.extended()[1] != 5*time.Minute {
+		t.Fatalf("session end = %s after extends %v; want a 5m extend to %s", got.Expires, fake.extended(), start.Add(35*time.Minute))
 	}
 }
 
@@ -847,9 +928,19 @@ func TestARefusedExtendFailsTheCallBeforeTheAgent(t *testing.T) {
 		t.Fatalf("Exec with extend refused = %v; want a provider.Error for exec with Vercel's code", err)
 	}
 	agent.mu.Lock()
-	defer agent.mu.Unlock()
-	if len(agent.execs) != 0 {
-		t.Fatalf("agent saw %d execs after a refused extend; want none", len(agent.execs))
+	execs := len(agent.execs)
+	agent.mu.Unlock()
+	if execs != 0 {
+		t.Fatalf("agent saw %d execs after a refused extend; want none", execs)
+	}
+	fake.mu.Lock()
+	fake.refuseExtend = false
+	fake.mu.Unlock()
+	if _, err := p.Exec(ctx, launched.ID, []string{"true"}, nil, io.Discard, io.Discard); err != nil {
+		t.Fatalf("Exec once extends are allowed again: %v", err)
+	}
+	if got, _ := p.Get(ctx, launched.ID); !got.Expires.Equal(start.Add(25*time.Minute)) || len(fake.extended()) != 1 {
+		t.Fatalf("session end = %s after extends %v; want one extend to %s", got.Expires, fake.extended(), start.Add(25*time.Minute))
 	}
 }
 
