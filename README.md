@@ -57,7 +57,7 @@ A project's GitHub Actions workflow uses the composite action `theia-vision-inc/
 
 ## Releases
 
-A `vX.Y.Z` tag on `main` pushed by a maintainer publishes a GitHub release with the binaries; how to install one is in [cmd/sbx/README.md](cmd/sbx/README.md#install), and why in [ADR 0014](docs/decisions/0014-releases.md).
+A `v0.x.y` or `v1.x.y` tag on `main` pushed by a maintainer publishes a GitHub release with the binaries; how to install one is in [cmd/sbx/README.md](cmd/sbx/README.md#install), and why in [ADR 0014](docs/decisions/0014-releases.md).
 
 ## Acceptance
 
