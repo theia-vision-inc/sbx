@@ -5,6 +5,7 @@ package vercel
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -20,6 +21,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -29,6 +31,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/theia-vision-inc/sbx/agent"
 	"github.com/theia-vision-inc/sbx/build"
+	"github.com/theia-vision-inc/sbx/ingress"
 	"github.com/theia-vision-inc/sbx/provider"
 )
 
@@ -47,6 +50,8 @@ const (
 	tagRepository  = "sbx-repository"
 	tagKey         = "sbx-key"
 	tagToken       = "sbx-agent-token"
+	tagIdle        = "sbx-idle"
+	tagLifetime    = "sbx-lifetime"
 	preparedPrefix = "sbx-prepared-"
 	startScript    = `mkdir -p /run/sbx && (umask 077 && printf '%s' "$SBX_LAUNCH" > /run/sbx/launch.json) && unset SBX_LAUNCH && exec "$@"`
 )
@@ -72,8 +77,16 @@ type Provider struct {
 	poll           time.Duration
 	ready          time.Duration
 	prepareTimeout time.Duration
+	now            func() time.Time
 	chunk          int
 	chunkRetry     time.Duration
+	mu             sync.Mutex
+	extensions     map[string]*extension
+}
+
+type extension struct {
+	lock chan struct{}
+	end  time.Time
 }
 
 var _ provider.Provider = (*Provider)(nil)
@@ -89,7 +102,7 @@ func New(cfg Config) (*Provider, error) {
 	if _, err := name.NewRepository(cfg.VCR, name.StrictValidation); err != nil {
 		return nil, refuse("config", "", "VCR %q must be a Vercel Container Registry repository such as vcr.vercel.com/<team>/<project>/<repository>: %v", cfg.VCR, err)
 	}
-	p := &Provider{cfg: cfg, api: "https://api.vercel.com", poll: time.Second, ready: 5 * time.Minute, prepareTimeout: prepareWait, chunk: uploadChunk, chunkRetry: time.Second}
+	p := &Provider{cfg: cfg, api: "https://api.vercel.com", poll: time.Second, ready: 5 * time.Minute, prepareTimeout: prepareWait, now: time.Now, chunk: uploadChunk, chunkRetry: time.Second, extensions: map[string]*extension{}}
 	if cfg.PrepareTimeout != "" {
 		d, err := time.ParseDuration(cfg.PrepareTimeout)
 		if err != nil || d <= 0 {
@@ -225,6 +238,7 @@ type sandboxResponse struct {
 	Session struct {
 		ID         string `json:"id"`
 		StopReason string `json:"stopReason"`
+		StartedAt  int64  `json:"startedAt"`
 	} `json:"session"`
 	Routes  []route `json:"routes"`
 	Resumed bool    `json:"resumed"`
@@ -548,13 +562,6 @@ func (p *Provider) latestSnapshot(ctx context.Context, op, name string) (string,
 	return "", nil
 }
 
-func millis(d, fallback time.Duration) int64 {
-	if d == 0 {
-		d = fallback
-	}
-	return d.Milliseconds()
-}
-
 // Launch creates a sandbox from the image key's seeded snapshot, preparing one when it has none, starts the guest agent
 // and returns once it reports ready.
 func (p *Provider) Launch(ctx context.Context, opts provider.LaunchOptions) (*provider.Sandbox, error) {
@@ -583,9 +590,14 @@ func (p *Provider) Launch(ctx context.Context, opts provider.LaunchOptions) (*pr
 	}
 	req := p.newRequest(id)
 	req.Source = &source{Type: "snapshot", SnapshotID: snapshot}
-	req.Timeout = millis(policy.MaxLifetime, maxSession)
+	lifetime := cmp.Or(policy.MaxLifetime, maxSession)
+	req.Timeout = lifetime.Milliseconds()
 	req.Env = map[string]string{launchEnv: string(payload)}
 	req.Tags = map[string]string{tagRepository: p.repository(), tagKey: string(opts.Image), tagToken: agentToken}
+	if policy.Idle > 0 {
+		req.Timeout = min(policy.Idle+p.ready, lifetime).Milliseconds()
+		req.Tags[tagIdle], req.Tags[tagLifetime] = policy.Idle.String(), lifetime.String()
+	}
 	if policy.SuspendedTTL > 0 {
 		req.SnapshotExpiration = max(policy.SuspendedTTL, minSnapshot).Milliseconds()
 	}
@@ -744,16 +756,86 @@ func (p *Provider) sandbox(ctx context.Context, op, id string) (*sandboxResponse
 	return got, nil
 }
 
-// reach returns a running sandbox's public route to the agent and the headers every agent call carries.
-func (p *Provider) reach(ctx context.Context, op, id string) (string, http.Header, error) {
+// reach extends a running sandbox's session for this use and returns its public route to the agent, the headers every
+// agent call carries, and how often a use kept open must reach it again to keep the session up.
+func (p *Provider) reach(ctx context.Context, op, id string) (string, http.Header, time.Duration, error) {
 	got, err := p.sandbox(ctx, op, id)
 	if err != nil {
-		return "", nil, err
+		return "", nil, 0, err
 	}
 	if got.Sandbox.Status != "running" {
-		return "", nil, refuse(op, id, "sandbox is %s; resume it first", state(got.Sandbox.Status))
+		return "", nil, 0, refuse(op, id, "sandbox is %s; resume it first", state(got.Sandbox.Status))
 	}
-	return p.route(op, id, got)
+	refresh, err := p.extend(ctx, op, id, got)
+	if err != nil {
+		return "", nil, 0, err
+	}
+	base, header, err := p.route(op, id, got)
+	return base, header, refresh, err
+}
+
+// extend moves the session's end to idle from now, within its lifetime, once the end has fallen half a refresh behind, and
+// returns that refresh, a third of idle, or zero for a sandbox launched without an idle policy.
+func (p *Provider) extend(ctx context.Context, op, id string, got *sandboxResponse) (time.Duration, error) {
+	tag, ok := got.Sandbox.Tags[tagIdle]
+	if !ok {
+		return 0, nil
+	}
+	idle, err := time.ParseDuration(tag)
+	lifetime, lerr := time.ParseDuration(got.Sandbox.Tags[tagLifetime])
+	if err != nil || lerr != nil {
+		return 0, refuse(op, id, "tags %s %q and %s %q are not both durations", tagIdle, tag, tagLifetime, got.Sandbox.Tags[tagLifetime])
+	}
+	refresh := idle / 3
+	want := p.now().Add(idle)
+	if last := time.UnixMilli(got.Session.StartedAt).Add(lifetime); last.Before(want) {
+		want = last
+	}
+	end := time.UnixMilli(got.Sandbox.ExpiresAt)
+	if want.Sub(end) < refresh/2 {
+		return refresh, nil
+	}
+	session := got.Sandbox.CurrentSessionID
+	e := p.extension(session, end)
+	select {
+	case e.lock <- struct{}{}:
+	case <-ctx.Done():
+		return 0, fail(op, id, ctx.Err())
+	}
+	defer func() { <-e.lock }()
+	p.mu.Lock()
+	if e.end.After(end) {
+		end = e.end
+	}
+	p.mu.Unlock()
+	if want.Sub(end) < refresh/2 {
+		return refresh, nil
+	}
+	body := map[string]int64{"duration": want.Sub(end).Milliseconds()}
+	if err := p.call(ctx, http.MethodPost, "/v2/sandboxes/sessions/"+url.PathEscape(session)+"/extend-timeout", nil, body, nil); err != nil {
+		return 0, fail(op, id, err)
+	}
+	p.mu.Lock()
+	e.end = want
+	p.mu.Unlock()
+	return refresh, nil
+}
+
+func (p *Provider) extension(session string, end time.Time) *extension {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.now()
+	for k, e := range p.extensions {
+		if e.end.Before(now) && len(e.lock) == 0 {
+			delete(p.extensions, k)
+		}
+	}
+	e, ok := p.extensions[session]
+	if !ok {
+		e = &extension{lock: make(chan struct{}, 1), end: end}
+		p.extensions[session] = e
+	}
+	return e
 }
 
 func (p *Provider) route(op, id string, got *sandboxResponse) (string, http.Header, error) {
@@ -765,12 +847,16 @@ func (p *Provider) route(op, id string, got *sandboxResponse) (string, http.Head
 	return "", nil, refuse(op, id, "sandbox exposes no route to the agent's port %d", agentPort)
 }
 
-func (p *Provider) liveAgent(ctx context.Context, op, id string) (*agent.Client, error) {
-	base, header, err := p.reach(ctx, op, id)
+func (p *Provider) liveAgent(ctx context.Context, op, id string) (*agent.Client, func(), error) {
+	base, header, refresh, err := p.reach(ctx, op, id)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return agent.NewClient(base, header), nil
+	release := ingress.Refresh(ctx, refresh, func(ctx context.Context) error {
+		_, _, _, err := p.reach(ctx, op, id)
+		return err
+	})
+	return agent.NewClient(base, header), release, nil
 }
 
 // Get returns the sandbox while Vercel keeps it, a suspended one included.
@@ -865,10 +951,11 @@ func (p *Provider) remove(ctx context.Context, op, id string) error {
 
 // Exec runs command in the sandbox through its guest agent and returns the exit code.
 func (p *Provider) Exec(ctx context.Context, id string, command []string, env map[string]string, stdout, stderr io.Writer) (int, error) {
-	guest, err := p.liveAgent(ctx, "exec", id)
+	guest, release, err := p.liveAgent(ctx, "exec", id)
 	if err != nil {
 		return 0, err
 	}
+	defer release()
 	code, err := guest.Exec(ctx, command, env, stdout, stderr)
 	if err != nil {
 		return 0, fail("exec", id, err)
@@ -878,10 +965,11 @@ func (p *Provider) Exec(ctx context.Context, id string, command []string, env ma
 
 // Logs writes a service's log lines through the guest agent, following them while follow is set.
 func (p *Provider) Logs(ctx context.Context, id, service string, follow bool, w io.Writer) error {
-	guest, err := p.liveAgent(ctx, "logs", id)
+	guest, release, err := p.liveAgent(ctx, "logs", id)
 	if err != nil {
 		return err
 	}
+	defer release()
 	if err := guest.Logs(ctx, service, follow, w); err != nil {
 		return fail("logs", id, err)
 	}
@@ -890,10 +978,11 @@ func (p *Provider) Logs(ctx context.Context, id, service string, follow bool, w 
 
 // Deploy sends a gzip tar of project files to the guest agent as revision, writing its progress lines to progress.
 func (p *Provider) Deploy(ctx context.Context, id, revision string, tarGz io.Reader, progress io.Writer) error {
-	guest, err := p.liveAgent(ctx, "deploy", id)
+	guest, release, err := p.liveAgent(ctx, "deploy", id)
 	if err != nil {
 		return err
 	}
+	defer release()
 	if err := guest.Deploy(ctx, revision, tarGz, progress); err != nil {
 		return fail("deploy", id, err)
 	}
@@ -902,10 +991,10 @@ func (p *Provider) Deploy(ctx context.Context, id, revision string, tarGz io.Rea
 
 // Route reaches a guest port through the sandbox's public route to the guest agent's TCP-over-WebSocket bridge.
 func (p *Provider) Route(ctx context.Context, id string, guestPort int) (provider.Route, error) {
-	base, header, err := p.reach(ctx, "route", id)
+	base, header, refresh, err := p.reach(ctx, "route", id)
 	if err != nil {
 		return provider.Route{}, err
 	}
 	endpoint := "ws" + strings.TrimPrefix(base, "http") + "/tcp/" + strconv.Itoa(guestPort)
-	return provider.Route{Endpoint: endpoint, Header: header}, nil
+	return provider.Route{Endpoint: endpoint, Header: header, Refresh: refresh}, nil
 }

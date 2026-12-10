@@ -62,7 +62,7 @@ out=$(sbx new ${flags[@]+"${flags[@]}"} --pin "$pin") || failed new
 echo "$out"
 new_id=$(jq -r '.id' <<<"$out")
 rows=$(jq -r '.urls | to_entries[] | "| \(.key) | \(.value) |"' <<<"$out")
-lapse=$(jq -r 'if .expires then " It stops at \(.expires), the provider\u0027s lifetime limit, until the next push launches another." else "" end' <<<"$out")
+lapse=$(jq -r 'if .expires then " It stops at \(.expires), or later if the provider extends a sandbox in use, until the next push launches another." else "" end' <<<"$out")
 write_comment "$marker$new_id -->
 ### Sandbox
 

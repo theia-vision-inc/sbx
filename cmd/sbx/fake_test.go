@@ -29,7 +29,7 @@ func init() {
 	providers["fake-other"] = entry(newFake)
 }
 
-// fakeConfig is the [providers.fake] table: capabilities, where its state lives, the route every guest port gets (or its own in routes, keyed by guest port, or read from route_file on each call, each call logged as a line in route_log), carrying the agent token when set, and the guest agent every sandbox shares.
+// fakeConfig is the [providers.fake] table: capabilities, where its state lives, the route every guest port gets (or its own in routes, keyed by guest port, or read from route_file on each call, each call logged as a line in route_log, refreshed every route_refresh), carrying the agent token when set, and the guest agent every sandbox shares.
 type fakeConfig struct {
 	State          string            `toml:"state"`
 	Archs          []string          `toml:"archs"`
@@ -39,6 +39,7 @@ type fakeConfig struct {
 	Routes         map[string]string `toml:"routes"`
 	RouteFile      string            `toml:"route_file"`
 	RouteLog       string            `toml:"route_log"`
+	RouteRefresh   string            `toml:"route_refresh"`
 	Agent          string            `toml:"agent"`
 	AgentToken     string            `toml:"agent_token"`
 	TerminateError string            `toml:"terminate_error"`
@@ -251,6 +252,13 @@ func (f *fake) Route(_ context.Context, id string, guest int) (provider.Route, e
 			return provider.Route{}, err
 		}
 		route.Endpoint = string(endpoint)
+	}
+	if f.cfg.RouteRefresh != "" {
+		refresh, err := time.ParseDuration(f.cfg.RouteRefresh)
+		if err != nil {
+			return provider.Route{}, err
+		}
+		route.Refresh = refresh
 	}
 	if f.cfg.AgentToken != "" {
 		route.Header = http.Header{agent.TokenHeader: {f.cfg.AgentToken}}

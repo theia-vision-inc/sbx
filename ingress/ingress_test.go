@@ -499,6 +499,62 @@ func TestIdleStopWaitsForOpenConnections(t *testing.T) {
 	}
 }
 
+func TestAnOpenConnectionResolvesItsRouteAgainEachRefresh(t *testing.T) {
+	public := newCA(t, "public")
+	deviceCA := newCA(t, "device")
+	for _, listener := range []string{"front", "passthrough"} {
+		t.Run(listener, func(t *testing.T) {
+			name, port := "web-abc."+domain, 443
+			config := &tls.Config{ServerName: name, RootCAs: public.pool}
+			guest := echoAfterEOF(t, nil)
+			if listener == "passthrough" {
+				name, port = "mqtt-abc."+domain, 8883
+				config = &tls.Config{ServerName: name, RootCAs: deviceCA.pool, Certificates: []tls.Certificate{device(t, deviceCA)}}
+				guest, _ = mtlsGuest(t, deviceCA, name)
+			}
+			table := &routes{table: map[lookup]ingress.Route{{name, port}: {Endpoint: "tcp://" + guest, Refresh: 50 * time.Millisecond}}}
+			in := start(t, ingress.Config{Certs: wildcard(t, public), Resolve: table.resolve}, 8883)
+			addr := in.front
+			if listener == "passthrough" {
+				addr = in.passthrough[8883]
+			}
+			conn, err := tls.Dial("tcp", addr, config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(400 * time.Millisecond)
+			if n := len(table.seen()); n < 4 {
+				t.Fatalf("a connection open for 400ms with a 50ms refresh resolved its route %d times; want at least 4", n)
+			}
+			conn.Close()
+			time.Sleep(100 * time.Millisecond)
+			closed := len(table.seen())
+			time.Sleep(300 * time.Millisecond)
+			if n := len(table.seen()); n != closed {
+				t.Fatalf("route lookups went from %d to %d after the connection closed; want none", closed, n)
+			}
+		})
+	}
+}
+
+func TestRefreshTriesAgainAfterAFailedLookup(t *testing.T) {
+	var calls atomic.Int32
+	stop := ingress.Refresh(context.Background(), 20*time.Millisecond, func(context.Context) error {
+		calls.Add(1)
+		return errors.New("lookup failed")
+	})
+	time.Sleep(200 * time.Millisecond)
+	stop()
+	n := calls.Load()
+	if n < 3 {
+		t.Fatalf("a refresh whose lookups fail resolved %d times in 200ms at 20ms; want at least 3", n)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if after := calls.Load(); after != n {
+		t.Fatalf("lookups went from %d to %d after stop; want none", n, after)
+	}
+}
+
 func TestIdleStopIgnoresRefusedConnections(t *testing.T) {
 	in := start(t, ingress.Config{Certs: wildcard(t, newCA(t, "public")), Resolve: (&routes{}).resolve, Idle: 300 * time.Millisecond}, 8883)
 	stop := make(chan struct{})
