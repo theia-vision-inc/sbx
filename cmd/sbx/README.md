@@ -16,7 +16,7 @@ The `sbx` command: build a project's sandbox image, publish it under a pin, and 
 
 ## Install
 
-Each `vX.Y.Z` tag on `main` with a major version of 0 or 1 has a GitHub release with `sbx`, `sbx-agent` and `sbx-acceptance` archives for darwin and linux on amd64 and arm64 (`sbx-agent` is linux only) and a `checksums.txt`. With Go installed, `go install github.com/theia-vision-inc/sbx/cmd/sbx@vX.Y.Z` installs the same version, and `sbx version` prints it. Why releases work this way is in [ADR 0014](../../docs/decisions/0014-releases.md).
+Each release is a GitHub release named for its `v0.x.y` or `v1.x.y` tag, with `sbx`, `sbx-agent` and `sbx-acceptance` archives for darwin and linux on amd64 and arm64 (`sbx-agent` is linux only) and a `checksums.txt`. With Go installed, `go install github.com/theia-vision-inc/sbx/cmd/sbx@vX.Y.Z` installs the same version, and `sbx version` prints it. Why releases work this way is in [ADR 0014](../../docs/decisions/0014-releases.md).
 
 ## Setup
 

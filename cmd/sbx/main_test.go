@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"debug/buildinfo"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -934,9 +935,13 @@ func TestTheBuiltBinaryReportsItsModuleVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sbx version: %v", err)
 	}
+	info, err := buildinfo.ReadFile(bin)
+	if err != nil {
+		t.Fatalf("read build info: %v", err)
+	}
 	var got struct{ Version string }
-	if err := json.Unmarshal(out, &got); err != nil || got.Version == "" {
-		t.Errorf("sbx version printed %q; want the module version Go stamped into the build", out)
+	if err := json.Unmarshal(out, &got); err != nil || got.Version != info.Main.Version {
+		t.Errorf("sbx version printed %q; want the module version Go stamped into the build, %q", out, info.Main.Version)
 	}
 }
 
