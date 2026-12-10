@@ -55,6 +55,10 @@ Inside every sandbox, `sbx-agent` starts the spec's services with the launch con
 
 A project's GitHub Actions workflow uses the composite action `theia-vision-inc/sbx/actions/preview` to publish its image on every push to the default branch, and to give each pull request its own sandbox with one comment holding its URLs, replaced on every push and removed when the pull request closes. It calls only the `sbx` CLI, with the provider's credentials as secrets the workflow maps. Its inputs, permissions and an example workflow are in [actions/preview/README.md](actions/preview/README.md), and why in [ADR 0011](docs/decisions/0011-ci-recipe.md).
 
+## Releases
+
+A maintainer pushes a `vX.Y.Z` tag and GitHub Actions publishes a release for it with the `sbx`, `sbx-agent` and `sbx-acceptance` binaries and a `checksums.txt`; `go install github.com/theia-vision-inc/sbx/cmd/sbx@vX.Y.Z` installs the same version. The workflow, and why a tag drives it, are in [ADR 0014](docs/decisions/0014-releases.md).
+
 ## Acceptance
 
 `sbx-acceptance` runs the release's Acceptance cases against each named provider through the `sbx` CLI, from one spec and one config file, changing only `--provider`: publish, a ready sandbox, HTTPS with no setup, device ports with mutual TLS, a deploy that puts a new commit live, suspend and resume as the provider declares, and `rm`. It prints one line of JSON with each case's result and the build, cold start, resume and deploy times. How to run it against real providers is in [cmd/sbx-acceptance/README.md](cmd/sbx-acceptance/README.md), and why in [ADR 0013](docs/decisions/0013-acceptance-run.md).
