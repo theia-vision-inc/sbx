@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"syscall"
@@ -25,7 +26,11 @@ import (
 func main() {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	code := run(ctx, os.Args[1:], system{stdout: os.Stdout, stderr: os.Stderr, lookupEnv: os.LookupEnv, build: build.Exec})
+	sys := system{stdout: os.Stdout, stderr: os.Stderr, lookupEnv: os.LookupEnv, build: build.Exec}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		sys.version = info.Main.Version
+	}
+	code := run(ctx, os.Args[1:], sys)
 	stop()
 	os.Exit(code)
 }
@@ -35,6 +40,7 @@ type system struct {
 	stdout, stderr io.Writer
 	lookupEnv      func(string) (string, bool)
 	build          build.CLI
+	version        string
 }
 
 type command struct {
@@ -49,6 +55,7 @@ var commands = map[string]command{
 	"new":          {"new [--pin <name>]", newCommand},
 	"ls":           {"ls", lsCommand},
 	"url":          {"url <id>", urlCommand},
+	"version":      {"version", versionCommand},
 	"exec":         {"exec <id> -- <command>...", execCommand},
 	"forward":      {"forward [--listen 127.0.0.1:0] <id> <guest-port>", forwardCommand},
 	"deploy":       {"deploy <id>", deployCommand},

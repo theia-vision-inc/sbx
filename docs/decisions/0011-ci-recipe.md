@@ -35,5 +35,15 @@ Plan B.5 has CI publish a project's image by moving a pin, which `sbx new` reads
 - **A JavaScript action with `@actions/github`.** It would carry the comment logic in a typed language, but needs a bundled `node_modules` in the repository and a second toolchain beside Go for a few REST calls `gh` already makes.
 - **`peter-evans/find-comment` and `create-or-update-comment`.** They find and write the comment, but the marker's id still needs parsing, and logic split across action steps can only be tested on GitHub.
 - **`go install github.com/theia-vision-inc/sbx/cmd/sbx@<ref>` from an input.** It works without the action's checkout, but adds a second version to pin that can drift from the action's own.
-- **A release binary downloaded per run.** Faster than a build, but the repository publishes no releases, and the version would again be a second pin.
+- **A release binary downloaded per run.** Faster than a build, but it adds a version to pin and fetch beside the action's own commit, which already fixes everything the action runs; the action builds from its own checkout though releases exist ([ADR 0014](0014-releases.md)).
 - **Removing the previous sandbox before launching the next.** It frees provider quota sooner, but the pull request has no working URL while the new sandbox starts, and a failed launch would leave none.
+
+## History
+
+### 2026-12-10 — The release-binary alternative no longer rests on there being no releases (THE-1684)
+
+**Was.** The "release binary downloaded per run" alternative was rejected because the repository published no releases.
+
+**Why then.** No workflow built release artifacts, so there was nothing to download.
+
+**Why changed.** A `v*` tag now publishes a release ([ADR 0014](0014-releases.md)), so that reason no longer held; the action still builds `sbx` and the guest agents from its own commit, so the alternative is rejected because the action's commit already pins the CLI and the agents together, and a release would be a second pin.

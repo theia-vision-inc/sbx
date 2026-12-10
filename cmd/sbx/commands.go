@@ -439,6 +439,16 @@ type capabilitiesJSON struct {
 	MemoryQuota    string   `json:"memory_quota,omitempty"`
 }
 
+func versionCommand(ctx context.Context, s *session, args []string) error {
+	s.flagSet()
+	if _, err := s.parse(args, 0, 0); err != nil {
+		return err
+	}
+	return s.print(struct {
+		Version string `json:"version"`
+	}{s.sys.version})
+}
+
 func capabilitiesCommand(ctx context.Context, s *session, args []string) error {
 	s.flagSet()
 	if _, err := s.parse(args, 0, 0); err != nil {

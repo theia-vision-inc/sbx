@@ -17,3 +17,4 @@ Architecture decision records, one per topic, in [MADR](https://adr.github.io/ma
 | [0011](0011-ci-recipe.md) | A composite action runs a tested script that publishes on push and keeps one sandbox and one comment per pull request. |
 | [0012](0012-guest-lifecycle.md) | The guest prepares with no secrets, seeds once and takes its launch config later; provider hooks deliver it. |
 | [0013](0013-acceptance-run.md) | A Go program drives the `sbx` CLI through the Acceptance cases on each provider and prints a JSON report. |
+| [0014](0014-releases.md) | A version tag pushed by hand has GoReleaser publish a GitHub release, and the version comes from Go's build info. |

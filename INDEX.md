@@ -24,4 +24,5 @@
 | The local and CI gate | [bin/verify](bin/verify) |
 | The docs check, copied from `ai` | [bin/check-docs.mjs](bin/check-docs.mjs) |
 | CI, PR template, dependency updates | [.github/](.github/) |
+| Release workflow: a GitHub release with binaries on a `v*` tag, and its GoReleaser config | [.github/workflows/release.yml](.github/workflows/release.yml), [.goreleaser.yaml](.goreleaser.yaml), [ADR 0014](docs/decisions/0014-releases.md) |
 | Module and pinned tools | [go.mod](go.mod) |

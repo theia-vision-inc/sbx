@@ -679,7 +679,7 @@ disk_gib = 8
 
 func TestUsage(t *testing.T) {
 	w := newWorld(t, "archs = [\"arm64\"]\n")
-	for _, args := range [][]string{nil, {"frobnicate"}, {"exec", "--config", w.config, "abc"}, {"url"}} {
+	for _, args := range [][]string{nil, {"frobnicate"}, {"exec", "--config", w.config, "abc"}, {"url"}, {"version", "extra"}} {
 		r := w.raw(args...)
 		if r.code != 2 || r.stdout != "" || r.stderr == "" {
 			t.Errorf("sbx %v = %+v; want usage on stderr and exit 2", args, r)
@@ -906,6 +906,18 @@ func selfSigned(t *testing.T) string {
 	pemBody = append(pemBody, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})...)
 	writeFile(t, path, string(pemBody))
 	return path
+}
+
+//----//
+// TESTS FOR versionCommand (the build's version as JSON, with no config file)
+//----//
+
+func TestVersionPrintsTheBuildsVersion(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"version"}, system{stdout: &stdout, stderr: &stderr, version: "v1.2.3"})
+	if code != 0 || stdout.String() != "{\"version\":\"v1.2.3\"}\n" || stderr.Len() != 0 {
+		t.Errorf("sbx version = %d, stdout %q, stderr %q; want exit 0, the version as JSON and nothing on stderr", code, stdout.String(), stderr.String())
+	}
 }
 
 //----//
