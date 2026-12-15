@@ -4,7 +4,11 @@ sbx turns a project's dev stack into a sandbox image, builds it fast with cachin
 
 ## The CLI
 
-Setup is one provider login and one config file, `~/.config/sbx/config.toml`, naming the default provider, the public domain, the pin store, the image repository and each provider's settings. Every command prints its result as one line of JSON on stdout and logs to stderr, and takes a sandbox id by any unique prefix. The commands are `build`, `publish`, `capabilities`, `version` (the build's module version), `new`, `ls`, `url`, `exec`, `forward`, `deploy`, `recreate` (a new sandbox on an old one's image, as when it reaches its lifetime cap), `resume` (a suspended sandbox started again on its own disk), `rm` and `ingress`. The config file, each command's flags and JSON, and setup are in [cmd/sbx/README.md](cmd/sbx/README.md), and why in [ADR 0010](docs/decisions/0010-cli.md).
+1. [Install a release](cmd/sbx/README.md#install) and check it with `sbx version`.
+2. Sign in to your provider and [configure the CLI](cmd/sbx/README.md#setup). Set `SBX_CONFIG` when your project supplies its own config.
+3. From a project with a published image and its required secrets in the environment, run `sbx new`. Use the returned ID with `sbx url <id>` to find its endpoints and `sbx rm <id>` when finished.
+
+For a new project, define the spec below and [publish the first image](cmd/sbx/README.md#commands). The [command reference](cmd/sbx/README.md#commands) lists flags and JSON output.
 
 ## The project spec
 
@@ -41,7 +45,12 @@ CI publishes a build by moving a pin, a name such as `theia/main` that points at
 
 Every host sits behind one provider interface: publish an image key, launch, get, list, suspend, resume, terminate, exec, logs and deploy. Each provider declares its capabilities, such as memory snapshots, auto-resume and a maximum lifetime, and the CLI branches only on those; the interface and the capabilities are in [provider/README.md](provider/README.md).
 
-`lambda-microvm` runs each sandbox as an AWS Lambda MicroVM in your own account, arm64 only, for at most eight hours; the AWS resources it needs are in [provider/lambdamicrovm/README.md](provider/lambdamicrovm/README.md), and why both work this way is in [ADR 0004](docs/decisions/0004-providers.md). `vercel` runs each sandbox on Vercel Sandbox, amd64 only, cold-booted on every start from a filesystem snapshot of its image in Vercel Container Registry taken once it had seeded, and kept as a filesystem snapshot while suspended; what to set up on Vercel is in [provider/vercel/README.md](provider/vercel/README.md), and why in [ADR 0007](docs/decisions/0007-vercel-provider.md). `local` runs each sandbox as a QEMU virtual machine on a Mac with HVF or on Linux with KVM, in the host's architecture, from a golden it builds from the same image; the tools it needs are in [provider/local/README.md](provider/local/README.md), and why in [ADR 0009](docs/decisions/0009-local-provider.md). `modal` runs each sandbox as a Modal Sandbox on Modal's VM runtime, amd64 only, cold-booted every launch, for at most 24 hours, with raw TCP on random ports; what to set up on Modal is in [provider/modal/README.md](provider/modal/README.md), and why in [ADR 0008](docs/decisions/0008-modal-provider.md).
+| Provider | Architecture | Runtime |
+| --- | --- | --- |
+| [Lambda MicroVM](provider/lambdamicrovm/README.md) | arm64 | Own AWS account, up to eight hours |
+| [Vercel](provider/vercel/README.md) | amd64 | Cold boot from a filesystem snapshot |
+| [Local](provider/local/README.md) | Host | QEMU with HVF on macOS or KVM on Linux |
+| [Modal](provider/modal/README.md) | amd64 | Cold boot, up to 24 hours, random TCP ports |
 
 ## Ingress
 
