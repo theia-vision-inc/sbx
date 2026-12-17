@@ -10,7 +10,7 @@
 .vscode/
 .DS_Store
 
-# Git worktrees (CLAUDE.md: one per branch, at .worktrees/<slug>)
+# Git worktrees (AGENTS.md: one per branch, at .worktrees/<slug>)
 .worktrees/
 
 # Binaries the READMEs build in place
