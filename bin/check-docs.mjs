@@ -261,14 +261,14 @@ export function problems(root, base = null) {
           "agent working files are never committed; remove the file with `git rm --cached` and keep the folder in `.gitignore`",
       });
   }
-  if (files.has("CLAUDE.md")) {
-    const text = readFileSync(join(root, "CLAUDE.md"), "utf8");
+  if (files.has("AGENTS.md")) {
+    const text = readFileSync(join(root, "AGENTS.md"), "utf8");
     if (text.includes(START) && !untouched(text)) {
       out.push({
-        file: "CLAUDE.md",
+        file: "AGENTS.md",
         line: 0,
         message:
-          "the shared rules block was edited here or never synced; run ai's `bin/sync-agents --rules CLAUDE.md`",
+          "the shared rules block was edited here or never synced; run ai's `bin/sync-agents --rules AGENTS.md`",
       });
     }
   }

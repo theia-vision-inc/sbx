@@ -3,7 +3,7 @@
 | Topic | Path |
 | :--- | :--- |
 | What sbx is, design defaults, how to develop | [README.md](README.md) |
-| Working agreement for people and agents | [CLAUDE.md](CLAUDE.md) |
+| Working agreement for people and agents | [AGENTS.md](AGENTS.md) |
 | Project spec (`sbx.toml`): fields, loader, Theia fixture | [spec/](spec/README.md) |
 | Image builder: image key, registry cache check, buildx and devcontainer builds, the guest agent and spec composed into the image | [build/](build/README.md) |
 | Pin store: named image keys in a directory, SSM or an OCI tag | [pin/](pin/README.md) |

@@ -1,4 +1,4 @@
-// shared-rules — the block of registry/shared-rules.md that every Theia repo's CLAUDE.md carries.
+// shared-rules — the block of registry/shared-rules.md that every Theia repo's AGENTS.md carries.
 // sync-agents writes the block with a fingerprint of its text; check-docs fails a hand-edited one.
 
 import { createHash } from "node:crypto";
