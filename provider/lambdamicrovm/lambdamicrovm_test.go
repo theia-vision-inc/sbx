@@ -36,6 +36,9 @@ const (
 	imageARN                = "arn:aws:lambda:us-east-1:111122223333:microvm-image:sbx-theia"
 )
 
+// maxVersions is AWS's default quota "Versions per MicroVM Image" (L-F8BECE9C).
+const maxVersions = 50
+
 var started = time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 
 // fakeAWS keeps MicroVMs, image versions and S3 objects in memory and records every call.
@@ -305,6 +308,9 @@ func (f *fakeAWS) UpdateMicrovmImage(_ context.Context, in *lambdamicrovms.Updat
 	f.updates = append(f.updates, in)
 	if err := checkImage(in.ImageIdentifier); err != nil {
 		return nil, err
+	}
+	if len(f.versions) >= maxVersions {
+		return nil, &types.ServiceQuotaExceededException{Message: aws.String("Image " + imageARN + " has reached the maximum number of versions allowed.")}
 	}
 	v := f.addVersion(in.Description)
 	return &lambdamicrovms.UpdateMicrovmImageOutput{ImageArn: aws.String(imageARN), ImageVersion: aws.String(v)}, nil
@@ -969,6 +975,18 @@ func TestPublishUpdatesAnExistingImageAndReportsAFailedBuild(t *testing.T) {
 	}
 	if got := providerError(t, err); !strings.Contains(got.Error(), "Ready hook timed out.") {
 		t.Fatalf("Publish error = %v, want the build's state reason", err)
+	}
+}
+
+func TestPublishSucceedsWhenTheImageHoldsAsManyVersionsAsAWSAllows(t *testing.T) {
+	p, fake, _ := harness(t)
+	fake.versions = nil
+	for n := 1; n <= maxVersions; n++ {
+		fake.versions = append(fake.versions, version(strconv.Itoa(n), otherKey, types.MicrovmImageVersionStateSuccessful))
+	}
+	fake.buildStates = []types.MicrovmImageVersionState{types.MicrovmImageVersionStateSuccessful}
+	if err := p.Publish(context.Background(), key, "arm64"); err != nil {
+		t.Fatalf("Publish to an image with %d versions: %v", maxVersions, err)
 	}
 }
 
