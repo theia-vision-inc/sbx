@@ -67,6 +67,8 @@ type fakeAWS struct {
 	listVMsErr  error
 	deleteErr   error
 	deleted     []string
+	deleteFails string
+	pollImage   func(ctx context.Context) error
 	settle      int
 	updating    int
 }
@@ -283,7 +285,7 @@ func (f *fakeAWS) GetMicrovmImageVersion(_ context.Context, in *lambdamicrovms.G
 		if aws.ToString(v.ImageVersion) != aws.ToString(in.ImageVersion) {
 			continue
 		}
-		if len(f.buildStates) > 0 {
+		if len(f.buildStates) > 0 && building(v) {
 			f.versions[i].State, f.buildStates = f.buildStates[0], f.buildStates[1:]
 			f.versions[i].StateReason = aws.String(f.buildReason)
 		}
@@ -295,16 +297,26 @@ func (f *fakeAWS) GetMicrovmImageVersion(_ context.Context, in *lambdamicrovms.G
 	return nil, notFound()
 }
 
-func (f *fakeAWS) GetMicrovmImage(_ context.Context, in *lambdamicrovms.GetMicrovmImageInput, _ ...func(*lambdamicrovms.Options)) (*lambdamicrovms.GetMicrovmImageOutput, error) {
+func (f *fakeAWS) GetMicrovmImage(ctx context.Context, in *lambdamicrovms.GetMicrovmImageInput, _ ...func(*lambdamicrovms.Options)) (*lambdamicrovms.GetMicrovmImageOutput, error) {
 	f.record("GetMicrovmImage")
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := checkImage(in.ImageIdentifier); err != nil {
 		return nil, err
 	}
+	if f.pollImage != nil {
+		if err := f.pollImage(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if f.updating > 0 {
 		f.updating--
 		return &lambdamicrovms.GetMicrovmImageOutput{ImageArn: aws.String(imageARN), State: types.MicrovmImageStateUpdating}, nil
+	}
+	for i, v := range f.versions {
+		if v.State == types.MicrovmImageVersionStateDeleting && f.deleteFails != "" {
+			f.versions[i].State, f.versions[i].StateReason = types.MicrovmImageVersionStateDeleteFailed, aws.String(f.deleteFails)
+		}
 	}
 	f.versions = slices.DeleteFunc(f.versions, func(v types.MicrovmImageVersionSummary) bool {
 		return v.State == types.MicrovmImageVersionStateDeleting
@@ -1105,13 +1117,14 @@ func TestPublishKeepsVersionsThatLiveSandboxesUse(t *testing.T) {
 func TestPublishDeletesAnOldVersionOnlyInAStateItKnowsIsFinished(t *testing.T) {
 	inactive := version("1", otherKey, types.MicrovmImageVersionStateSuccessful)
 	inactive.Status = types.MicrovmImageVersionStatusInactive
+	inactive.CreatedAt = aws.Time(started.Add(100 * time.Hour))
 	for _, tc := range []struct {
 		name string
 		old  types.MicrovmImageVersionSummary
 		goes bool
 	}{
 		{name: "delete failed", old: version("1", otherKey, types.MicrovmImageVersionStateDeleteFailed), goes: true},
-		{name: "inactive", old: inactive, goes: true},
+		{name: "inactive, though the newest", old: inactive, goes: true},
 		{name: "pending", old: version("1", otherKey, types.MicrovmImageVersionStatePending)},
 		{name: "in progress", old: version("1", otherKey, types.MicrovmImageVersionStateInProgress)},
 		{name: "a state sbx does not know", old: version("1", otherKey, "ARCHIVING")},
@@ -1142,6 +1155,14 @@ func TestPublishCarriesOnWhenOldVersionsCannotBeCleared(t *testing.T) {
 		{name: "the MicroVM listing is refused", breaks: func(_ *Provider, fake *fakeAWS) { fake.listVMsErr = denied }, deletes: 0, reason: "AccessDeniedException: The role is not authorized to do that."},
 		{name: "a delete is refused", breaks: func(_ *Provider, fake *fakeAWS) { fake.deleteErr = denied }, deletes: 1, reason: "AccessDeniedException: The role is not authorized to do that."},
 		{name: "the image stays UPDATING", breaks: func(p *Provider, fake *fakeAWS) { p.ready, fake.settle = 20*time.Millisecond, 1<<30 }, deletes: 1, reason: "still UPDATING", err: "Cannot update MicroVM Image in its current state"},
+		{name: "an accepted delete fails", breaks: func(_ *Provider, fake *fakeAWS) { fake.deleteFails = "The version could not be deleted." }, deletes: 1, reason: "DELETE_FAILED: The version could not be deleted."},
+		{name: "reading the image is refused", breaks: func(_ *Provider, fake *fakeAWS) {
+			fake.settle, fake.pollImage = 0, func(context.Context) error { return denied }
+		}, deletes: 1, reason: "AccessDeniedException: The role is not authorized to do that."},
+		{name: "reading the image hangs", breaks: func(p *Provider, fake *fakeAWS) {
+			p.ready, fake.settle = 20*time.Millisecond, 0
+			fake.pollImage = func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+		}, deletes: 1, reason: "context deadline exceeded"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out := logs(t)

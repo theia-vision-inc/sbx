@@ -339,22 +339,31 @@ func (p *Provider) clearVersions(ctx context.Context, image *string, versions []
 }
 
 func (p *Provider) awaitDelete(ctx context.Context, image *string, version string) error {
-	deadline := time.Now().Add(p.ready)
+	waiting, cancel := context.WithTimeout(ctx, p.ready)
+	defer cancel()
 	for {
-		out, err := p.vms.GetMicrovmImage(ctx, &lambdamicrovms.GetMicrovmImageInput{ImageIdentifier: image})
+		out, err := p.vms.GetMicrovmImage(waiting, &lambdamicrovms.GetMicrovmImageInput{ImageIdentifier: image})
 		if err != nil {
 			return fail("publish", "", err)
 		}
 		if out.State != types.MicrovmImageStateUpdating {
-			return nil
+			break
 		}
-		if time.Now().After(deadline) {
-			return refuse("publish", "", "image still UPDATING %s after deleting version %s", p.ready, version)
-		}
-		if err := sleep(ctx, p.poll); err != nil {
-			return fail("publish", "", err)
+		if err := sleep(waiting, p.poll); err != nil {
+			return &provider.Error{Provider: name, Op: "publish", Message: fmt.Sprintf("image still UPDATING %s after deleting version %s", p.ready, version), Err: err}
 		}
 	}
+	out, err := p.vms.GetMicrovmImageVersion(waiting, &lambdamicrovms.GetMicrovmImageVersionInput{ImageIdentifier: image, ImageVersion: aws.String(version)})
+	if missing(err) {
+		return nil
+	}
+	if err != nil {
+		return fail("publish", "", err)
+	}
+	if out.State == types.MicrovmImageVersionStateDeleteFailed {
+		return refuse("publish", "", "image version %s %s: %s", version, out.State, aws.ToString(out.StateReason))
+	}
+	return nil
 }
 
 func optional(s string) *string {
