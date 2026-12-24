@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +43,7 @@ const (
 	defaultIdle      = 15 * time.Minute
 	defaultSuspended = 13500 * time.Second
 	readyHook        = 3600 * time.Second
+	keptVersions     = 10
 	internalError    = "Internal service error."
 )
 
@@ -71,6 +73,8 @@ type microvmAPI interface {
 	CreateMicrovmAuthToken(ctx context.Context, in *lambdamicrovms.CreateMicrovmAuthTokenInput, opts ...func(*lambdamicrovms.Options)) (*lambdamicrovms.CreateMicrovmAuthTokenOutput, error)
 	ListMicrovmImageVersions(ctx context.Context, in *lambdamicrovms.ListMicrovmImageVersionsInput, opts ...func(*lambdamicrovms.Options)) (*lambdamicrovms.ListMicrovmImageVersionsOutput, error)
 	GetMicrovmImageVersion(ctx context.Context, in *lambdamicrovms.GetMicrovmImageVersionInput, opts ...func(*lambdamicrovms.Options)) (*lambdamicrovms.GetMicrovmImageVersionOutput, error)
+	DeleteMicrovmImageVersion(ctx context.Context, in *lambdamicrovms.DeleteMicrovmImageVersionInput, opts ...func(*lambdamicrovms.Options)) (*lambdamicrovms.DeleteMicrovmImageVersionOutput, error)
+	GetMicrovmImage(ctx context.Context, in *lambdamicrovms.GetMicrovmImageInput, opts ...func(*lambdamicrovms.Options)) (*lambdamicrovms.GetMicrovmImageOutput, error)
 	CreateMicrovmImage(ctx context.Context, in *lambdamicrovms.CreateMicrovmImageInput, opts ...func(*lambdamicrovms.Options)) (*lambdamicrovms.CreateMicrovmImageOutput, error)
 	UpdateMicrovmImage(ctx context.Context, in *lambdamicrovms.UpdateMicrovmImageInput, opts ...func(*lambdamicrovms.Options)) (*lambdamicrovms.UpdateMicrovmImageOutput, error)
 }
@@ -206,27 +210,26 @@ func building(v types.MicrovmImageVersionSummary) bool {
 	return v.State == types.MicrovmImageVersionStatePending || v.State == types.MicrovmImageVersionStateInProgress
 }
 
-func (p *Provider) version(ctx context.Context, op string, key build.ImageKey) (active, inFlight string, exists bool, err error) {
-	versions, err := p.imageVersions(ctx, op)
+func (p *Provider) version(ctx context.Context, op string, key build.ImageKey) (active, inFlight string, versions []types.MicrovmImageVersionSummary, err error) {
+	versions, err = p.imageVersions(ctx, op)
 	if err != nil {
-		return "", "", false, err
+		return "", "", nil, err
 	}
-	exists = len(versions) > 0
 	for _, v := range versions {
 		if aws.ToString(v.Description) != string(key) {
 			continue
 		}
 		if usable(v) {
-			return aws.ToString(v.ImageVersion), "", true, nil
+			return aws.ToString(v.ImageVersion), "", versions, nil
 		}
 		if building(v) {
 			inFlight = aws.ToString(v.ImageVersion)
 		}
 	}
-	return "", inFlight, exists, nil
+	return "", inFlight, versions, nil
 }
 
-// Publish turns the builder's <Repo>:<key>-arm64 image into a MicroVM image version described by the key, unless one is active or building.
+// Publish turns the builder's <Repo>:<key>-arm64 image into a MicroVM image version described by the key, unless one is active or building, clearing old versions first.
 func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch string) error {
 	if imageArch != arch {
 		return refuse("publish", "", "runs %s only, not %s", arch, imageArch)
@@ -234,7 +237,7 @@ func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch st
 	if p.cfg.Repo == "" || p.cfg.Bucket == "" || p.cfg.BuildRole == "" || p.cfg.BaseImage == "" {
 		return refuse("publish", "", "needs the image repository, artifact bucket, build role and base image")
 	}
-	active, inFlight, exists, err := p.version(ctx, "publish", key)
+	active, inFlight, versions, err := p.version(ctx, "publish", key)
 	if err != nil || active != "" {
 		return err
 	}
@@ -268,7 +271,10 @@ func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch st
 		return err
 	}
 	var built *string
-	if exists {
+	if len(versions) > 0 {
+		if err := p.clearVersions(ctx, image, versions); err != nil {
+			slog.WarnContext(ctx, "Publish stopped clearing old image versions", "image", p.cfg.Image, "error", err)
+		}
 		out, err := p.vms.UpdateMicrovmImage(ctx, &lambdamicrovms.UpdateMicrovmImageInput{
 			ImageIdentifier: image, Description: aws.String(string(key)), ClientToken: aws.String(token()),
 			BaseImageArn: aws.String(p.cfg.BaseImage), BaseImageVersion: optional(p.cfg.BaseImageVersion), BuildRoleArn: aws.String(p.cfg.BuildRole),
@@ -290,6 +296,65 @@ func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch st
 		built = out.ImageVersion
 	}
 	return p.awaitBuild(ctx, aws.ToString(built))
+}
+
+func (p *Provider) clearVersions(ctx context.Context, image *string, versions []types.MicrovmImageVersionSummary) error {
+	sandboxes, err := p.List(ctx)
+	if err != nil {
+		return err
+	}
+	used := map[build.ImageKey]bool{}
+	for _, s := range sandboxes {
+		used[s.Image] = true
+	}
+	slices.SortFunc(versions, func(a, b types.MicrovmImageVersionSummary) int {
+		return aws.ToTime(b.CreatedAt).Compare(aws.ToTime(a.CreatedAt))
+	})
+	var old []string
+	kept := 0
+	for _, v := range versions {
+		if usable(v) && kept < keptVersions {
+			kept++
+			continue
+		}
+		switch v.State {
+		case types.MicrovmImageVersionStateFailed:
+			old = append(old, aws.ToString(v.ImageVersion))
+		case types.MicrovmImageVersionStateSuccessful, types.MicrovmImageVersionStateDeleteFailed:
+			if v.CreatedAt != nil && !used[build.ImageKey(aws.ToString(v.Description))] {
+				old = append(old, aws.ToString(v.ImageVersion))
+			}
+		}
+	}
+	for _, version := range slices.Backward(old) {
+		_, err := p.vms.DeleteMicrovmImageVersion(ctx, &lambdamicrovms.DeleteMicrovmImageVersionInput{ImageIdentifier: image, ImageVersion: aws.String(version)})
+		if err != nil {
+			return fail("publish", "", err)
+		}
+		if err := p.awaitDelete(ctx, image, version); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *Provider) awaitDelete(ctx context.Context, image *string, version string) error {
+	deadline := time.Now().Add(p.ready)
+	for {
+		out, err := p.vms.GetMicrovmImage(ctx, &lambdamicrovms.GetMicrovmImageInput{ImageIdentifier: image})
+		if err != nil {
+			return fail("publish", "", err)
+		}
+		if out.State != types.MicrovmImageStateUpdating {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return refuse("publish", "", "image still UPDATING %s after deleting version %s", p.ready, version)
+		}
+		if err := sleep(ctx, p.poll); err != nil {
+			return fail("publish", "", err)
+		}
+	}
 }
 
 func optional(s string) *string {

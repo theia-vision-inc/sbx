@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -63,6 +64,11 @@ type fakeAWS struct {
 	pendingAuth bool
 	identityErr error
 	tokenErr    error
+	listVMsErr  error
+	deleteErr   error
+	deleted     []string
+	settle      int
+	updating    int
 }
 
 func newFake(endpoint string) *fakeAWS {
@@ -72,11 +78,15 @@ func newFake(endpoint string) *fakeAWS {
 		imageExists: true,
 		versions:    []types.MicrovmImageVersionSummary{version("1", key, types.MicrovmImageVersionStateSuccessful)},
 		puts:        map[string][]byte{},
+		settle:      2,
 	}
 }
 
+// version is created v hours after started, so versions age in number order.
 func version(v string, k build.ImageKey, state types.MicrovmImageVersionState) types.MicrovmImageVersionSummary {
+	hours, _ := strconv.ParseFloat(v, 64)
 	return types.MicrovmImageVersionSummary{
+		CreatedAt:    aws.Time(started.Add(time.Duration(hours) * time.Hour)),
 		ImageArn:     aws.String(imageARN),
 		ImageVersion: aws.String(v),
 		Description:  aws.String(string(k)),
@@ -165,6 +175,9 @@ func (f *fakeAWS) ListMicrovms(_ context.Context, in *lambdamicrovms.ListMicrovm
 	defer f.mu.Unlock()
 	if err := checkImage(in.ImageIdentifier); err != nil {
 		return nil, err
+	}
+	if f.listVMsErr != nil {
+		return nil, f.listVMsErr
 	}
 	i := 0
 	if in.NextToken != nil {
@@ -282,12 +295,50 @@ func (f *fakeAWS) GetMicrovmImageVersion(_ context.Context, in *lambdamicrovms.G
 	return nil, notFound()
 }
 
-func (f *fakeAWS) addVersion(description *string) string {
-	v := strconv.Itoa(len(f.versions) + 1)
-	f.versions = append(f.versions, types.MicrovmImageVersionSummary{
-		ImageArn: aws.String(imageARN), ImageVersion: aws.String(v), Description: description,
-		State: types.MicrovmImageVersionStatePending, Status: types.MicrovmImageVersionStatusActive,
+func (f *fakeAWS) GetMicrovmImage(_ context.Context, in *lambdamicrovms.GetMicrovmImageInput, _ ...func(*lambdamicrovms.Options)) (*lambdamicrovms.GetMicrovmImageOutput, error) {
+	f.record("GetMicrovmImage")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := checkImage(in.ImageIdentifier); err != nil {
+		return nil, err
+	}
+	if f.updating > 0 {
+		f.updating--
+		return &lambdamicrovms.GetMicrovmImageOutput{ImageArn: aws.String(imageARN), State: types.MicrovmImageStateUpdating}, nil
+	}
+	f.versions = slices.DeleteFunc(f.versions, func(v types.MicrovmImageVersionSummary) bool {
+		return v.State == types.MicrovmImageVersionStateDeleting
 	})
+	return &lambdamicrovms.GetMicrovmImageOutput{ImageArn: aws.String(imageARN), State: types.MicrovmImageStateUpdated}, nil
+}
+
+func (f *fakeAWS) DeleteMicrovmImageVersion(_ context.Context, in *lambdamicrovms.DeleteMicrovmImageVersionInput, _ ...func(*lambdamicrovms.Options)) (*lambdamicrovms.DeleteMicrovmImageVersionOutput, error) {
+	f.record("DeleteMicrovmImageVersion")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := checkImage(in.ImageIdentifier); err != nil {
+		return nil, err
+	}
+	if f.deleteErr != nil {
+		return nil, f.deleteErr
+	}
+	if f.updating > 0 {
+		return nil, &types.ConflictException{Message: aws.String("MicroVM Image is already in state: UPDATING")}
+	}
+	for i, v := range f.versions {
+		if aws.ToString(v.ImageVersion) == aws.ToString(in.ImageVersion) {
+			f.versions[i].State = types.MicrovmImageVersionStateDeleting
+			f.deleted = append(f.deleted, aws.ToString(in.ImageVersion))
+			f.updating = f.settle
+			return &lambdamicrovms.DeleteMicrovmImageVersionOutput{ImageIdentifier: in.ImageIdentifier, ImageVersion: in.ImageVersion, State: types.MicrovmImageVersionStateDeleting}, nil
+		}
+	}
+	return nil, notFound()
+}
+
+func (f *fakeAWS) addVersion(description *string) string {
+	v := strconv.Itoa(len(f.versions) + len(f.deleted) + 1)
+	f.versions = append(f.versions, version(v, build.ImageKey(aws.ToString(description)), types.MicrovmImageVersionStatePending))
 	return v
 }
 
@@ -301,13 +352,19 @@ func (f *fakeAWS) CreateMicrovmImage(_ context.Context, in *lambdamicrovms.Creat
 	return &lambdamicrovms.CreateMicrovmImageOutput{ImageArn: aws.String(imageARN), ImageVersion: aws.String(v)}, nil
 }
 
-func (f *fakeAWS) UpdateMicrovmImage(_ context.Context, in *lambdamicrovms.UpdateMicrovmImageInput, _ ...func(*lambdamicrovms.Options)) (*lambdamicrovms.UpdateMicrovmImageOutput, error) {
+func (f *fakeAWS) UpdateMicrovmImage(ctx context.Context, in *lambdamicrovms.UpdateMicrovmImageInput, _ ...func(*lambdamicrovms.Options)) (*lambdamicrovms.UpdateMicrovmImageOutput, error) {
 	f.record("UpdateMicrovmImage")
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	f.updates = append(f.updates, in)
 	if err := checkImage(in.ImageIdentifier); err != nil {
 		return nil, err
+	}
+	if f.updating > 0 {
+		return nil, &types.ValidationException{Message: aws.String("Cannot update MicroVM Image in its current state")}
 	}
 	if len(f.versions) >= maxVersions {
 		return nil, &types.ServiceQuotaExceededException{Message: aws.String("Image " + imageARN + " has reached the maximum number of versions allowed.")}
@@ -899,13 +956,13 @@ func TestPublishIsACacheHitForAnActiveVersion(t *testing.T) {
 func TestPublishAwaitsAVersionOfTheKeyThatIsStillBuilding(t *testing.T) {
 	for _, state := range []types.MicrovmImageVersionState{types.MicrovmImageVersionStatePending, types.MicrovmImageVersionStateInProgress} {
 		p, fake, _ := harness(t)
-		fake.versions = []types.MicrovmImageVersionSummary{version("1", otherKey, types.MicrovmImageVersionStateSuccessful), version("2", key, state)}
+		fake.versions = []types.MicrovmImageVersionSummary{version("1", otherKey, types.MicrovmImageVersionStateFailed), version("2", key, state)}
 		fake.buildStates = []types.MicrovmImageVersionState{types.MicrovmImageVersionStateInProgress, types.MicrovmImageVersionStateSuccessful}
 		if err := p.Publish(context.Background(), key, "arm64"); err != nil {
 			t.Fatalf("Publish with version 2 %s: %v", state, err)
 		}
-		if len(fake.creates) != 0 || len(fake.updates) != 0 || len(fake.puts) != 0 || fake.versions[1].State != types.MicrovmImageVersionStateSuccessful {
-			t.Fatalf("Publish with version 2 %s: creates %d, updates %d, puts %d, version 2 %s; want version 2 awaited and nothing built", state, len(fake.creates), len(fake.updates), len(fake.puts), fake.versions[1].State)
+		if len(fake.creates) != 0 || len(fake.updates) != 0 || len(fake.puts) != 0 || len(fake.deleted) != 0 || fake.versions[1].State != types.MicrovmImageVersionStateSuccessful {
+			t.Fatalf("Publish with version 2 %s: creates %d, updates %d, puts %d, deleted %v, version 2 %s; want version 2 awaited, nothing built and nothing deleted", state, len(fake.creates), len(fake.updates), len(fake.puts), fake.deleted, fake.versions[1].State)
 		}
 	}
 }
@@ -987,6 +1044,154 @@ func TestPublishSucceedsWhenTheImageHoldsAsManyVersionsAsAWSAllows(t *testing.T)
 	fake.buildStates = []types.MicrovmImageVersionState{types.MicrovmImageVersionStateSuccessful}
 	if err := p.Publish(context.Background(), key, "arm64"); err != nil {
 		t.Fatalf("Publish to an image with %d versions: %v", maxVersions, err)
+	}
+}
+
+// published is n usable versions of keys key-1 to key-n, oldest first.
+func published(n int) []types.MicrovmImageVersionSummary {
+	var versions []types.MicrovmImageVersionSummary
+	for i := 1; i <= n; i++ {
+		versions = append(versions, version(strconv.Itoa(i), build.ImageKey(fmt.Sprintf("key-%d", i)), types.MicrovmImageVersionStateSuccessful))
+	}
+	return versions
+}
+
+func TestPublishKeepsTheNewestTenUsableVersions(t *testing.T) {
+	p, fake, _ := harness(t)
+	failed := []int{1, 8, 15, 21, 29, 45}
+	fake.versions = nil
+	for i := range 50 {
+		n, state := i*7%50+1, types.MicrovmImageVersionStateSuccessful
+		if slices.Contains(failed, n) {
+			state = types.MicrovmImageVersionStateFailed
+		}
+		fake.versions = append(fake.versions, version(fmt.Sprintf("%d.0", n), otherKey, state))
+	}
+	fake.buildStates = []types.MicrovmImageVersionState{types.MicrovmImageVersionStateSuccessful}
+	if err := p.Publish(context.Background(), key, "arm64"); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	var want []string
+	for n := 1; n <= 39; n++ {
+		want = append(want, fmt.Sprintf("%d.0", n))
+	}
+	want = append(want, "45.0")
+	if !slices.Equal(fake.deleted, want) {
+		t.Errorf("deleted %v, want %v, oldest first", fake.deleted, want)
+	}
+	if n := len(fake.versions); n != 11 || aws.ToString(fake.versions[n-1].Description) != string(key) {
+		t.Errorf("%d versions left, want the newest 10 usable ones and the new one", n)
+	}
+}
+
+func TestPublishKeepsVersionsThatLiveSandboxesUse(t *testing.T) {
+	p, fake, _ := harness(t)
+	fake.versions = published(14)
+	for v, state := range map[string]types.MicrovmState{
+		"1":  types.MicrovmStateRunning,
+		"2":  types.MicrovmStateSuspended,
+		"3":  types.MicrovmStateTerminated,
+		"14": types.MicrovmStateRunning,
+	} {
+		fake.ids = append(fake.ids, v)
+		fake.vms[v] = &lambdamicrovms.GetMicrovmOutput{MicrovmId: aws.String(v), ImageArn: aws.String(imageARN), ImageVersion: aws.String(v), State: state}
+	}
+	fake.buildStates = []types.MicrovmImageVersionState{types.MicrovmImageVersionStateSuccessful}
+	if err := p.Publish(context.Background(), key, "arm64"); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if want := []string{"3", "4"}; !slices.Equal(fake.deleted, want) {
+		t.Errorf("deleted %v, want %v: 1 and 2 are in use, 3's sandbox has ended, and 14 takes one of the ten places", fake.deleted, want)
+	}
+}
+
+func TestPublishDeletesAnOldVersionOnlyInAStateItKnowsIsFinished(t *testing.T) {
+	inactive := version("1", otherKey, types.MicrovmImageVersionStateSuccessful)
+	inactive.Status = types.MicrovmImageVersionStatusInactive
+	undated := version("1", otherKey, types.MicrovmImageVersionStateSuccessful)
+	undated.CreatedAt = nil
+	for _, tc := range []struct {
+		name string
+		old  types.MicrovmImageVersionSummary
+		goes bool
+	}{
+		{name: "failed", old: version("1", otherKey, types.MicrovmImageVersionStateFailed), goes: true},
+		{name: "delete failed", old: version("1", otherKey, types.MicrovmImageVersionStateDeleteFailed), goes: true},
+		{name: "inactive", old: inactive, goes: true},
+		{name: "pending", old: version("1", otherKey, types.MicrovmImageVersionStatePending)},
+		{name: "in progress", old: version("1", otherKey, types.MicrovmImageVersionStateInProgress)},
+		{name: "deleting", old: version("1", otherKey, types.MicrovmImageVersionStateDeleting)},
+		{name: "deleted", old: version("1", otherKey, types.MicrovmImageVersionStateDeleted)},
+		{name: "a state sbx does not know", old: version("1", otherKey, "ARCHIVING")},
+		{name: "no creation time", old: undated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, fake, _ := harness(t)
+			fake.versions = append([]types.MicrovmImageVersionSummary{tc.old}, published(11)[1:]...)
+			fake.buildStates = []types.MicrovmImageVersionState{types.MicrovmImageVersionStateSuccessful}
+			if err := p.Publish(context.Background(), key, "arm64"); err != nil {
+				t.Fatalf("Publish: %v", err)
+			}
+			if goes := slices.Equal(fake.deleted, []string{"1"}); goes != tc.goes || len(fake.deleted) > 1 {
+				t.Errorf("deleted %v, want version 1 deleted: %t", fake.deleted, tc.goes)
+			}
+		})
+	}
+}
+
+func TestPublishCarriesOnWhenOldVersionsCannotBeCleared(t *testing.T) {
+	denied := &types.AccessDeniedException{Message: aws.String("The role is not authorized to do that.")}
+	for _, tc := range []struct {
+		name    string
+		breaks  func(p *Provider, fake *fakeAWS)
+		deletes int
+		reason  string
+		err     string
+	}{
+		{name: "the MicroVM listing is refused", breaks: func(_ *Provider, fake *fakeAWS) { fake.listVMsErr = denied }, deletes: 0, reason: "AccessDeniedException: The role is not authorized to do that."},
+		{name: "a delete is refused", breaks: func(_ *Provider, fake *fakeAWS) { fake.deleteErr = denied }, deletes: 1, reason: "AccessDeniedException: The role is not authorized to do that."},
+		{name: "the image stays UPDATING", breaks: func(p *Provider, fake *fakeAWS) { p.ready, fake.settle = 20*time.Millisecond, 1<<30 }, deletes: 1, reason: "still UPDATING", err: "Cannot update MicroVM Image in its current state"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := logs(t)
+			p, fake, _ := harness(t)
+			fake.versions = published(13)
+			fake.buildStates = []types.MicrovmImageVersionState{types.MicrovmImageVersionStateSuccessful}
+			tc.breaks(p, fake)
+			err := p.Publish(context.Background(), key, "arm64")
+			if tc.err == "" && err != nil || tc.err != "" && !strings.Contains(fmt.Sprint(err), tc.err) {
+				t.Errorf("Publish = %v, want %q", err, tc.err)
+			}
+			deletes := 0
+			for _, call := range fake.calls {
+				if call == "DeleteMicrovmImageVersion" {
+					deletes++
+				}
+			}
+			if deletes != tc.deletes || len(fake.updates) != 1 {
+				t.Errorf("%d delete calls and %d updates, want %d and 1", deletes, len(fake.updates), tc.deletes)
+			}
+			if strings.Count(out.String(), "\n") != 1 || !strings.Contains(out.String(), `"level":"WARN"`) || !strings.Contains(out.String(), tc.reason) {
+				t.Errorf("logs = %s, want one warning with %q", out, tc.reason)
+			}
+		})
+	}
+}
+
+func TestPublishCancelledWhileClearingReturnsAtOnce(t *testing.T) {
+	logs(t)
+	p, fake, _ := harness(t)
+	fake.versions = published(13)
+	fake.settle = 1 << 30
+	p.ready = time.Minute
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	begun := time.Now()
+	if err := p.Publish(ctx, key, "arm64"); !errors.Is(err, context.DeadlineExceeded) || time.Since(begun) > 10*time.Second {
+		t.Fatalf("Publish = %v after %s, want the caller's deadline at once", err, time.Since(begun))
+	}
+	if len(fake.deleted) != 1 || len(fake.updates) != 0 {
+		t.Errorf("deleted %v, updates %d; want one delete and no update", fake.deleted, len(fake.updates))
 	}
 }
 
