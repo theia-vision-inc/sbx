@@ -321,7 +321,7 @@ func (p *Provider) clearVersions(ctx context.Context, image *string, versions []
 		case types.MicrovmImageVersionStateFailed:
 			old = append(old, aws.ToString(v.ImageVersion))
 		case types.MicrovmImageVersionStateSuccessful, types.MicrovmImageVersionStateDeleteFailed:
-			if v.CreatedAt != nil && !used[build.ImageKey(aws.ToString(v.Description))] {
+			if !used[build.ImageKey(aws.ToString(v.Description))] {
 				old = append(old, aws.ToString(v.ImageVersion))
 			}
 		}

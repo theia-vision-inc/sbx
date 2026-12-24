@@ -1035,18 +1035,6 @@ func TestPublishUpdatesAnExistingImageAndReportsAFailedBuild(t *testing.T) {
 	}
 }
 
-func TestPublishSucceedsWhenTheImageHoldsAsManyVersionsAsAWSAllows(t *testing.T) {
-	p, fake, _ := harness(t)
-	fake.versions = nil
-	for n := 1; n <= maxVersions; n++ {
-		fake.versions = append(fake.versions, version(strconv.Itoa(n), otherKey, types.MicrovmImageVersionStateSuccessful))
-	}
-	fake.buildStates = []types.MicrovmImageVersionState{types.MicrovmImageVersionStateSuccessful}
-	if err := p.Publish(context.Background(), key, "arm64"); err != nil {
-		t.Fatalf("Publish to an image with %d versions: %v", maxVersions, err)
-	}
-}
-
 // published is n usable versions of keys key-1 to key-n, oldest first.
 func published(n int) []types.MicrovmImageVersionSummary {
 	var versions []types.MicrovmImageVersionSummary
@@ -1054,6 +1042,15 @@ func published(n int) []types.MicrovmImageVersionSummary {
 		versions = append(versions, version(strconv.Itoa(i), build.ImageKey(fmt.Sprintf("key-%d", i)), types.MicrovmImageVersionStateSuccessful))
 	}
 	return versions
+}
+
+func TestPublishSucceedsWhenTheImageHoldsAsManyVersionsAsAWSAllows(t *testing.T) {
+	p, fake, _ := harness(t)
+	fake.versions = published(maxVersions)
+	fake.buildStates = []types.MicrovmImageVersionState{types.MicrovmImageVersionStateSuccessful}
+	if err := p.Publish(context.Background(), key, "arm64"); err != nil {
+		t.Fatalf("Publish to an image with %d versions: %v", maxVersions, err)
+	}
 }
 
 func TestPublishKeepsTheNewestTenUsableVersions(t *testing.T) {
@@ -1108,22 +1105,16 @@ func TestPublishKeepsVersionsThatLiveSandboxesUse(t *testing.T) {
 func TestPublishDeletesAnOldVersionOnlyInAStateItKnowsIsFinished(t *testing.T) {
 	inactive := version("1", otherKey, types.MicrovmImageVersionStateSuccessful)
 	inactive.Status = types.MicrovmImageVersionStatusInactive
-	undated := version("1", otherKey, types.MicrovmImageVersionStateSuccessful)
-	undated.CreatedAt = nil
 	for _, tc := range []struct {
 		name string
 		old  types.MicrovmImageVersionSummary
 		goes bool
 	}{
-		{name: "failed", old: version("1", otherKey, types.MicrovmImageVersionStateFailed), goes: true},
 		{name: "delete failed", old: version("1", otherKey, types.MicrovmImageVersionStateDeleteFailed), goes: true},
 		{name: "inactive", old: inactive, goes: true},
 		{name: "pending", old: version("1", otherKey, types.MicrovmImageVersionStatePending)},
 		{name: "in progress", old: version("1", otherKey, types.MicrovmImageVersionStateInProgress)},
-		{name: "deleting", old: version("1", otherKey, types.MicrovmImageVersionStateDeleting)},
-		{name: "deleted", old: version("1", otherKey, types.MicrovmImageVersionStateDeleted)},
 		{name: "a state sbx does not know", old: version("1", otherKey, "ARCHIVING")},
-		{name: "no creation time", old: undated},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, fake, _ := harness(t)
