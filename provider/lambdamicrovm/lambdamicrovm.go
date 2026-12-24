@@ -350,7 +350,7 @@ func (p *Provider) awaitDelete(ctx context.Context, image *string, version strin
 			break
 		}
 		if err := sleep(waiting, p.poll); err != nil {
-			return &provider.Error{Provider: name, Op: "publish", Message: fmt.Sprintf("image still UPDATING %s after deleting version %s", p.ready, version), Err: err}
+			return refuse("publish", "", "image still UPDATING after deleting version %s: %v", version, err)
 		}
 	}
 	out, err := p.vms.GetMicrovmImageVersion(waiting, &lambdamicrovms.GetMicrovmImageVersionInput{ImageIdentifier: image, ImageVersion: aws.String(version)})

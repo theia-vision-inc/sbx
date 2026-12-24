@@ -1191,7 +1191,7 @@ func TestPublishCarriesOnWhenOldVersionsCannotBeCleared(t *testing.T) {
 }
 
 func TestPublishCancelledWhileClearingReturnsAtOnce(t *testing.T) {
-	logs(t)
+	out := logs(t)
 	p, fake, _ := harness(t)
 	fake.versions = published(13)
 	fake.settle = 1 << 30
@@ -1204,6 +1204,9 @@ func TestPublishCancelledWhileClearingReturnsAtOnce(t *testing.T) {
 	}
 	if len(fake.deleted) != 1 || len(fake.updates) != 0 {
 		t.Errorf("deleted %v, updates %d; want one delete and no update", fake.deleted, len(fake.updates))
+	}
+	if want := "image still UPDATING after deleting version 1: context deadline exceeded"; !strings.Contains(out.String(), want) {
+		t.Errorf("logs = %s, want %q", out, want)
 	}
 }
 
