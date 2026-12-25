@@ -113,36 +113,54 @@ const settled = (line) =>
     .replace(/\]\([^)]*\)/g, "]()")
     .replace(/\d{4}/g, "0000");
 
+/** True when `heading` is the past heading `was`, or `was` with the ticket it lacked. */
+const keepsHeading = (was, heading) =>
+  settled(heading) === settled(was) ||
+  (!/THE-\d/.test(was) && settled(heading.replace(/ \(THE-\d+\)\s*$/, "")) === settled(was));
+
+/** How many of a past entry's lines `entry` still holds, in order; 0 when it is another entry. */
+function linesKept(past, entry) {
+  if (!keepsHeading(past[0], entry[0])) return 0;
+  let kept = 1;
+  for (const line of entry.slice(1)) {
+    if (kept < past.length && settled(line) === settled(past[kept])) kept++;
+  }
+  return kept;
+}
+
+/** The `### ` entries of a History as {date, lines}, blank lines dropped. */
+function historyEntries(history) {
+  const lines = history.split("\n");
+  const entries = [];
+  unfenced(history)
+    .split("\n")
+    .forEach((line, i) => {
+      const date = /^### (\S+)/.exec(line)?.[1];
+      if (date) entries.push({ date, lines: [] });
+      if (lines[i].trim()) entries.at(-1)?.lines.push(lines[i]);
+    });
+  return entries;
+}
+
 /** What a pull request did wrong to one ADR's History, given the ADR's text on the base and now. */
 export function historyDrift(base, head) {
-  const was = splitHistory(base)[1];
-  const first = unfenced(was).search(ENTRY);
-  const past =
-    first < 0
-      ? []
-      : was
-          .slice(first)
-          .split("\n")
-          .filter((line) => line.trim());
-  const now = splitHistory(head)[1];
-  const lines = now.split("\n");
-  const added = new Set();
-  let kept = 0;
-  lines.forEach((line, i) => {
-    if (kept < past.length && settled(line) === settled(past[kept])) kept++;
-    else added.add(i);
-  });
-  if (kept < past.length)
-    return [`a past History entry was edited or removed, at "${past[kept].slice(0, 60)}"`];
-  const entries = unfenced(now)
-    .split("\n")
-    .map((line, i) => ({ i, date: /^### (\S+)/.exec(line)?.[1] }))
+  const now = historyEntries(splitHistory(head)[1]);
+  const kept = [];
+  for (const { lines } of historyEntries(splitHistory(base)[1])) {
+    const found = now.map((e, i) => (kept.includes(i) ? 0 : linesKept(lines, e.lines)));
+    const most = Math.max(0, ...found);
+    if (most < lines.length)
+      return [`a past History entry was edited or removed, at "${lines[most].slice(0, 60)}"`];
+    const at = found.indexOf(most);
+    kept.push(at);
+  }
+  const moved = kept.some((at, k) => at < kept[k - 1]);
+  const dated = now
+    .map(({ date }, i) => ({ date, judged: moved || !kept.includes(i) }))
     .filter((e) => DATE.test(e.date));
-  return entries
-    .filter(
-      (e, k) => added.has(e.i) && (entries[k - 1]?.date < e.date || entries[k + 1]?.date > e.date),
-    )
-    .map((e) => `the new History entry dated ${e.date} is out of order; History is newest first`);
+  return dated
+    .filter((e, k) => e.judged && (dated[k - 1]?.date < e.date || dated[k + 1]?.date > e.date))
+    .map((e) => `the History entry dated ${e.date} is out of order; History is newest first`);
 }
 
 /** Code spans as {line, span}, outside code fences. */
