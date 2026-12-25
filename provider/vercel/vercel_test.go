@@ -468,6 +468,7 @@ func harness(t *testing.T) (*Provider, *fakeVercel, *fakeAgent) {
 			Domain: "sbx.example.com",
 			Repo:   "registry.example.com/theia/sandbox",
 			VCR:    "vcr.vercel.com/theia-team/sandbox/theia",
+			Arch:   "amd64",
 			Agent:  []string{"/usr/local/bin/sbx-agent", "/opt/theia/sbx.toml"},
 			VCPUs:  4,
 		},
@@ -546,6 +547,87 @@ func TestCapabilitiesDeclareColdBootsAndNoRawTCP(t *testing.T) {
 	}
 	if got := p.Capabilities(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("Capabilities = %+v, want %+v", got, want)
+	}
+}
+
+//----//
+// TESTS FOR Arch (the one architecture the provider is set to)
+//----//
+
+func TestAnArm64ProviderPublishesLaunchesAndReportsArm64InIAD1(t *testing.T) {
+	p, fake, _ := harness(t)
+	p.cfg.Arch = "arm64"
+	src, _ := registries(t, p)
+	fake.unprepare()
+	ctx := context.Background()
+	if got := p.Capabilities().Archs; !slices.Equal(got, []string{"arm64"}) {
+		t.Errorf("Archs = %v, want arm64 only", got)
+	}
+	if err := p.Publish(ctx, key, "arm64"); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	dst := p.cfg.VCR + ":" + string(key) + "-arm64"
+	want, err := crane.Digest(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := crane.Digest(dst, crane.WithAuth(&authn.Basic{Username: team, Password: apiToken})); err != nil || got != want {
+		t.Errorf("VCR digest of %s = %s, %v; want %s", dst, got, err, want)
+	}
+	opts := theiaOptions(t)
+	opts.Arch = "arm64"
+	launched, err := p.Launch(ctx, opts)
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	if len(fake.creates) != 2 || fake.creates[0]["image"] != dst || fake.creates[1]["source"] == nil {
+		t.Fatalf("creates = %v, want the prepare from %s then the launch from its snapshot", fake.creates, dst)
+	}
+	for _, create := range fake.creates {
+		if create["region"] != "iad1" {
+			t.Errorf("create of %v has region %v, want iad1", create["name"], create["region"])
+		}
+	}
+	got, err := p.Get(ctx, launched.ID)
+	if err != nil || launched.Arch != "arm64" || got.Arch != "arm64" {
+		t.Errorf("Launch = %+v, Get = %+v, %v; want arm64 from both", launched, got, err)
+	}
+	listed, err := p.List(ctx)
+	if err != nil || len(listed) != 2 || slices.ContainsFunc(listed, func(s provider.Sandbox) bool { return s.Arch != "arm64" }) {
+		t.Errorf("List = %+v, %v; want the prepare and the launched sandbox on arm64", listed, err)
+	}
+}
+
+func TestAnAmd64ProviderSendsNoRegion(t *testing.T) {
+	p, fake, _ := harness(t)
+	fake.snapshots = nil
+	if _, err := p.Launch(context.Background(), theiaOptions(t)); err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	if len(fake.creates) != 2 {
+		t.Fatalf("creates = %v, want the prepare then the launch", fake.creates)
+	}
+	for _, create := range fake.creates {
+		if region, set := create["region"]; set {
+			t.Errorf("create of %v has region %v, want none", create["name"], region)
+		}
+	}
+}
+
+func TestAnArm64ProviderRefusesAmd64BeforeAnyCall(t *testing.T) {
+	p, fake, _ := harness(t)
+	p.cfg.Arch = "arm64"
+	_, vcr := registries(t, p)
+	err := p.Publish(context.Background(), key, "amd64")
+	if got := providerError(t, err); !strings.Contains(got.Error(), "runs arm64 only, not amd64") || len(vcr.auths) != 0 {
+		t.Errorf("Publish amd64 = %v after %d VCR requests, want a refusal before any registry call", err, len(vcr.auths))
+	}
+	_, err = p.Launch(context.Background(), theiaOptions(t))
+	if got := providerError(t, err); !strings.Contains(got.Error(), "runs arm64 only, not amd64") {
+		t.Errorf("Launch on amd64 = %v, want a refusal", err)
+	}
+	if calls := fake.apiCalls(); len(calls) != 0 {
+		t.Errorf("API calls = %v, want none", calls)
 	}
 }
 
@@ -1325,7 +1407,7 @@ func registries(t *testing.T, p *Provider) (string, *recordingRegistry) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	src := p.cfg.Repo + ":" + string(key) + "-amd64"
+	src := p.cfg.Repo + ":" + string(key) + "-" + p.cfg.Arch
 	if err := crane.Push(img, src); err != nil {
 		t.Fatalf("push source: %v", err)
 	}
@@ -1851,6 +1933,23 @@ func TestNewReadsCredentialsFromTheEnvironment(t *testing.T) {
 	}
 	if p, err := New(Config{Domain: good.Domain, VCR: good.VCR}); err != nil || fmt.Sprint(p.cfg.Agent) != "[/usr/local/bin/sbx-agent /sbx/sbx.toml]" {
 		t.Errorf("New without Agent = %v; want the image's own guest command", err)
+	}
+	for set, want := range map[string]string{"": "amd64", "amd64": "amd64", "arm64": "arm64"} {
+		cfg := good
+		cfg.Arch = set
+		p, err := New(cfg)
+		if err != nil {
+			t.Errorf("New with arch %q: %v", set, err)
+			continue
+		}
+		if got := p.Capabilities().Archs; !slices.Equal(got, []string{want}) || p.image(key) != good.VCR+":"+string(key)+"-"+want {
+			t.Errorf("New with arch %q runs %v from %s, want %s", set, got, p.image(key), want)
+		}
+	}
+	unknown := good
+	unknown.Arch = "x86_64"
+	if _, err := New(unknown); err == nil || !strings.Contains(err.Error(), `arch "x86_64" must be amd64 or arm64`) {
+		t.Errorf("New with arch x86_64 = %v, want an error naming arch and both values", err)
 	}
 	for _, bad := range []Config{
 		{VCR: good.VCR, Agent: good.Agent},

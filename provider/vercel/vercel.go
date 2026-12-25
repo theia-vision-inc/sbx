@@ -1,4 +1,4 @@
-// Package vercel runs sandboxes on Vercel Sandbox: hosted Firecracker microVMs, amd64 only, booted cold from a
+// Package vercel runs sandboxes on Vercel Sandbox: hosted Firecracker microVMs, amd64 or arm64, booted cold from a
 // filesystem snapshot of the image in Vercel Container Registry taken once it had seeded, reached through each
 // sandbox's public HTTPS route to the guest agent, and kept as a filesystem snapshot while stopped.
 package vercel
@@ -37,7 +37,6 @@ import (
 
 const (
 	providerName   = "vercel"
-	arch           = "amd64"
 	agentPort      = 19080
 	maxSession     = 24 * time.Hour
 	minSnapshot    = 24 * time.Hour
@@ -56,12 +55,13 @@ const (
 	startScript    = `mkdir -p /run/sbx && (umask 077 && printf '%s' "$SBX_LAUNCH" > /run/sbx/launch.json) && unset SBX_LAUNCH && exec "$@"`
 )
 
-// Config is the CLI config's [providers.vercel] table; Repo is needed only to publish, Agent defaults to
+// Config is the CLI config's [providers.vercel] table; Repo is needed only to publish, Arch is amd64, the default, or arm64, Agent defaults to
 // provider.AgentCommand, and PrepareTimeout bounds the seed and first ready check of a prepare, 40m by default, so with the agent start it fits Hobby's 45-minute session.
 type Config struct {
 	Domain         string   `toml:"domain"`
 	Repo           string   `toml:"repo"`
 	VCR            string   `toml:"vcr"`
+	Arch           string   `toml:"arch"`
 	Agent          []string `toml:"agent"`
 	VCPUs          int      `toml:"vcpus"`
 	PrepareTimeout string   `toml:"prepare_timeout"`
@@ -95,6 +95,10 @@ var _ provider.Provider = (*Provider)(nil)
 func New(cfg Config) (*Provider, error) {
 	if cfg.Domain == "" {
 		return nil, refuse("config", "", "needs the public domain sandboxes are named under")
+	}
+	cfg.Arch = cmp.Or(cfg.Arch, "amd64")
+	if cfg.Arch != "amd64" && cfg.Arch != "arm64" {
+		return nil, refuse("config", "", "arch %q must be amd64 or arm64", cfg.Arch)
 	}
 	if len(cfg.Agent) == 0 {
 		cfg.Agent = provider.AgentCommand()
@@ -260,6 +264,7 @@ type source struct {
 type createRequest struct {
 	ProjectID          string            `json:"projectId"`
 	Name               string            `json:"name"`
+	Region             string            `json:"region,omitempty"`
 	Image              string            `json:"image,omitempty"`
 	Source             *source           `json:"source,omitempty"`
 	Ports              []int             `json:"ports"`
@@ -277,7 +282,7 @@ type commandRequest struct {
 	Args    []string `json:"args"`
 }
 
-// Capabilities reports cold boots, no raw TCP, amd64 only and the plan limits that bound running sandboxes.
+// Capabilities reports cold boots, no raw TCP, the configured architecture only and the plan limits that bound running sandboxes.
 func (p *Provider) Capabilities() provider.Capabilities {
 	return provider.Capabilities{
 		Isolation:      provider.IsolationVM,
@@ -286,7 +291,7 @@ func (p *Provider) Capabilities() provider.Capabilities {
 		AutoResume:     false,
 		MaxLifetime:    0,
 		RawTCP:         false,
-		Archs:          []string{arch},
+		Archs:          []string{p.cfg.Arch},
 		MemoryQuota:    "Vercel plan limits: concurrent sandboxes (10 on Hobby, 10,000 on Pro) and 2 GB per vCPU, at most 8 vCPUs on Pro",
 	}
 }
@@ -297,7 +302,7 @@ func (p *Provider) repository() string {
 }
 
 func (p *Provider) image(key build.ImageKey) string {
-	return fmt.Sprintf("%s:%s-%s", p.cfg.VCR, key, arch)
+	return fmt.Sprintf("%s:%s-%s", p.cfg.VCR, key, p.cfg.Arch)
 }
 
 // vcrKeychain signs in to Vercel Container Registry with the team id and token, and to every other registry as Docker does.
@@ -312,11 +317,11 @@ func (k vcrKeychain) Resolve(target authn.Resource) (authn.Authenticator, error)
 	return authn.DefaultKeychain.Resolve(target)
 }
 
-// Publish copies the builder's <Repo>:<key>-amd64 image to the same tag in VCR, unless VCR already holds that digest,
+// Publish copies the builder's <Repo>:<key>-<arch> image to the same tag in VCR, unless VCR already holds that digest,
 // then prepares the image key's seeded snapshot unless it has one.
-func (p *Provider) Publish(ctx context.Context, key build.ImageKey, imageArch string) error {
-	if imageArch != arch {
-		return refuse("publish", "", "runs %s only, not %s", arch, imageArch)
+func (p *Provider) Publish(ctx context.Context, key build.ImageKey, arch string) error {
+	if arch != p.cfg.Arch {
+		return refuse("publish", "", "runs %s only, not %s", p.cfg.Arch, arch)
 	}
 	if p.cfg.Repo == "" {
 		return refuse("publish", "", "needs the builder's image repository")
@@ -565,8 +570,8 @@ func (p *Provider) latestSnapshot(ctx context.Context, op, name string) (string,
 // Launch creates a sandbox from the image key's seeded snapshot, preparing one when it has none, starts the guest agent
 // and returns once it reports ready.
 func (p *Provider) Launch(ctx context.Context, opts provider.LaunchOptions) (*provider.Sandbox, error) {
-	if opts.Arch != arch {
-		return nil, refuse("launch", "", "runs %s only, not %s", arch, opts.Arch)
+	if opts.Arch != p.cfg.Arch {
+		return nil, refuse("launch", "", "runs %s only, not %s", p.cfg.Arch, opts.Arch)
 	}
 	policy := opts.Spec.Policy
 	if policy.MaxLifetime > maxSession {
@@ -614,6 +619,10 @@ func (p *Provider) Launch(ctx context.Context, opts provider.LaunchOptions) (*pr
 
 func (p *Provider) newRequest(name string) createRequest {
 	req := createRequest{ProjectID: p.project, Name: name, Ports: []int{agentPort}, Persistent: true, KeepLastSnapshots: keepLast{Count: 1}}
+	// Vercel runs arm64 only in iad1, whatever the project's default region.
+	if p.cfg.Arch == "arm64" {
+		req.Region = "iad1"
+	}
 	if p.cfg.VCPUs > 0 {
 		req.Resources = &resources{VCPUs: p.cfg.VCPUs}
 	}
@@ -685,7 +694,7 @@ func (p *Provider) boot(ctx context.Context, op, id string, got *sandboxResponse
 		}
 		done, err := check(guest, waiting)
 		if done {
-			sandbox := toSandbox(current.Sandbox)
+			sandbox := p.toSandbox(current.Sandbox)
 			return &sandbox, nil
 		}
 		var seed *agent.SeedError
@@ -724,8 +733,8 @@ func state(status string) string {
 	}
 }
 
-func toSandbox(s sandboxJSON) provider.Sandbox {
-	sandbox := provider.Sandbox{ID: s.Name, State: state(s.Status), Image: build.ImageKey(s.Tags[tagKey]), Arch: arch}
+func (p *Provider) toSandbox(s sandboxJSON) provider.Sandbox {
+	sandbox := provider.Sandbox{ID: s.Name, State: state(s.Status), Image: build.ImageKey(s.Tags[tagKey]), Arch: p.cfg.Arch}
 	if s.ExpiresAt > 0 {
 		sandbox.Expires = time.UnixMilli(s.ExpiresAt).UTC()
 	}
@@ -865,7 +874,7 @@ func (p *Provider) Get(ctx context.Context, id string) (*provider.Sandbox, error
 	if err != nil {
 		return nil, err
 	}
-	sandbox := toSandbox(got.Sandbox)
+	sandbox := p.toSandbox(got.Sandbox)
 	return &sandbox, nil
 }
 
@@ -888,7 +897,7 @@ func (p *Provider) list(ctx context.Context, op string) ([]provider.Sandbox, err
 			return nil, fail(op, "", err)
 		}
 		for _, s := range page.Sandboxes {
-			sandboxes = append(sandboxes, toSandbox(s))
+			sandboxes = append(sandboxes, p.toSandbox(s))
 		}
 		if page.Pagination.Next == nil {
 			return sandboxes, nil

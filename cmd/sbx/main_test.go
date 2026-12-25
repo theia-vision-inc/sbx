@@ -644,6 +644,7 @@ func TestEveryProviderDecodesItsOwnTable(t *testing.T) {
 	tables := fmt.Sprintf(`
 [providers.vercel]
 vcr = "vcr.vercel.com/acme/sandbox/demo"
+arch = "arm64"
 vcpus = 4
 
 [providers.modal]

@@ -48,7 +48,7 @@ Every host sits behind one provider interface: publish an image key, launch, get
 | Provider | Architecture | Runtime |
 | --- | --- | --- |
 | [Lambda MicroVM](provider/lambdamicrovm/README.md) | arm64 | Own AWS account, up to eight hours |
-| [Vercel](provider/vercel/README.md) | amd64 | Cold boot from a filesystem snapshot |
+| [Vercel](provider/vercel/README.md) | amd64 or arm64, by setting | Cold boot from a filesystem snapshot |
 | [Local](provider/local/README.md) | Host | QEMU with HVF on macOS or KVM on Linux |
 | [Modal](provider/modal/README.md) | amd64 | Cold boot, up to 24 hours, random TCP ports |
 
