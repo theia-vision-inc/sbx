@@ -5,7 +5,7 @@ sbx turns a project spec (`sbx.toml`) into a sandbox image and runs it on any su
 ## Commands
 - `./bin/verify`: `gofmt`, `go vet`, staticcheck, `go mod tidy -diff`, `go test -race`. The same script CI's `check` job runs; run it before claiming done.
 - One test: `go test ./spec -run TestLoadTheiaStack`.
-- Docs: `node bin/check-docs.mjs`, the docs check CI runs. It and `bin/shared-rules.mjs` are copies of `ai/bin/`; change them in `ai` and copy them over byte for byte, never edit them here.
+- Docs: `node bin/check-docs.mjs`, the docs check CI runs. It and `bin/shared-rules.mjs` are copies of `ai/bin/`; change them in `ai`, whose sync workflow opens a pull request here with the new copy, and never edit them here.
 
 ## Layout
 - `spec/`: the project spec and its loader.
