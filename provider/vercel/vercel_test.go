@@ -587,6 +587,9 @@ func TestAnArm64ProviderPublishesLaunchesAndReportsArm64InIAD1(t *testing.T) {
 		if create["region"] != "iad1" {
 			t.Errorf("create of %v has region %v, want iad1", create["name"], create["region"])
 		}
+		if architecture, set := create["architecture"]; set {
+			t.Errorf("create of %v has architecture %v, want none, which Vercel refuses beside a snapshot", create["name"], architecture)
+		}
 	}
 	got, err := p.Get(ctx, launched.ID)
 	if err != nil || launched.Arch != "arm64" || got.Arch != "arm64" {

@@ -668,6 +668,10 @@ disk_gib = 8
 		p, err := providers[name](context.Background(), c, name)
 		if err != nil || fmt.Sprintf("%T", p) != want {
 			t.Errorf("provider %s = %T, %v; want a %s from its table", name, p, err, want)
+			continue
+		}
+		if archs := p.Capabilities().Archs; name == "vercel" && !slices.Equal(archs, []string{"arm64"}) {
+			t.Errorf("vercel with arch = \"arm64\" runs %v, want arm64 only", archs)
 		}
 	}
 	if listed := decode[[]sandboxOut](t, w.ok("ls", "--provider", "local")); len(listed) != 0 {
