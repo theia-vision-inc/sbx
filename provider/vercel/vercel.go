@@ -698,7 +698,8 @@ func (p *Provider) boot(ctx context.Context, op, id string, got *sandboxResponse
 			return &sandbox, nil
 		}
 		var seed *agent.SeedError
-		if errors.As(err, &seed) {
+		var load *agent.LoadError
+		if errors.As(err, &seed) || errors.As(err, &load) {
 			return nil, fail(op, id, err)
 		}
 		if err != nil {

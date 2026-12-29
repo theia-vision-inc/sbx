@@ -65,6 +65,7 @@ run)
 image)
 	[ -n "$FAKE_DOCKER_IMAGES_PRESENT" ] || { echo "Error: No such image: $5" >&2; exit 1; } ;;
 load)
+	while [ -n "$FAKE_DOCKER_LOAD_GATE" ] && [ ! -f "$FAKE_DOCKER_LOAD_GATE" ]; do sleep 0.05; done
 	[ -z "$FAKE_DOCKER_FAIL_LOAD" ] || { echo "Loading layer" >&2; echo "Error: open $3: no such file" >&2; exit 1; } ;;
 logs)
 	[ -z "$FAKE_DOCKER_FAIL_LOGS" ] || { echo "Error: No such container: sbx-db" >&2; exit 1; }

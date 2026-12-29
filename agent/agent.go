@@ -78,6 +78,7 @@ type Agent struct {
 	mu        sync.Mutex
 	launch    *Launch
 	seeded    bool
+	loadError string
 	seedError string
 	prepared  bool
 	ready     bool
@@ -393,14 +394,15 @@ func httpError(w http.ResponseWriter, status int, message string) {
 func (a *Agent) healthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	a.mu.Lock()
-	seedError := a.seedError
+	loadError, seedError := a.loadError, a.seedError
 	a.mu.Unlock()
-	_ = json.NewEncoder(w).Encode(health{Ready: a.isReady(), Prepared: a.Prepared(), SeedError: seedError})
+	_ = json.NewEncoder(w).Encode(health{Ready: a.isReady(), Prepared: a.Prepared(), LoadError: loadError, SeedError: seedError})
 }
 
 type health struct {
 	Ready     bool   `json:"ready"`
 	Prepared  bool   `json:"prepared"`
+	LoadError string `json:"load_error,omitempty"`
 	SeedError string `json:"seed_error,omitempty"`
 }
 
