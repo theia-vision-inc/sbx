@@ -686,10 +686,20 @@ disk_gib = 8
 
 func TestUsage(t *testing.T) {
 	w := newWorld(t, "archs = [\"arm64\"]\n")
-	for _, args := range [][]string{nil, {"frobnicate"}, {"exec", "--config", w.config, "abc"}, {"url"}, {"version", "extra"}} {
-		r := w.raw(args...)
-		if r.code != 2 || r.stdout != "" || r.stderr == "" {
-			t.Errorf("sbx %v = %+v; want usage on stderr and exit 2", args, r)
+	for _, tc := range []struct {
+		args []string
+		code int
+	}{
+		{nil, 2},
+		{[]string{"frobnicate"}, 2},
+		{[]string{"exec", "--config", w.config, "abc"}, 2},
+		{[]string{"url"}, 2},
+		{[]string{"version", "extra"}, 2},
+		{[]string{"publish", "--help"}, 0},
+	} {
+		r := w.raw(tc.args...)
+		if r.code != tc.code || r.stdout != "" || !strings.Contains(strings.TrimSpace(r.stderr), "\n") {
+			t.Errorf("sbx %v = %+v; want multiline usage on stderr and exit %d", tc.args, r, tc.code)
 		}
 	}
 }
