@@ -331,9 +331,9 @@ func TestEveryCommandWorksWithAnyProvider(t *testing.T) {
 				t.Errorf("url %s = %+v", prefix, got)
 			}
 
-			r = w.sbx("exec", prefix, "--", "sh", "-c", "echo out; echo err >&2; exit 3")
-			if r.code != 3 || r.stdout != "out\n" || !strings.Contains(r.stderr, "err\n") {
-				t.Errorf("exec = %+v; want exit 3 with the command's own output", r)
+			r = w.sbx("exec", prefix, "--", "sh", "-c", `printf 'out\033[31m\n'; printf 'err\rfailed\n' >&2; exit 3`)
+			if r.code != 3 || r.stdout != "out\x1b[31m\n" || !strings.Contains(r.stderr, "err\rfailed\n") {
+				t.Errorf("exec exit %d, stdout %q, stderr %q; want exit 3 with the command's own output", r.code, r.stdout, r.stderr)
 			}
 
 			writeFile(t, filepath.Join(w.project, "release.txt"), "v2\n")
@@ -1709,6 +1709,45 @@ func TestResolveAcrossTellsAFailedLookupFromAnUnknownName(t *testing.T) {
 			route, err := resolveAcross(c.resolvers)(context.Background(), "web-abc.sbx.test", 443)
 			if err != c.err || route.Endpoint != c.endpoint {
 				t.Errorf("got route %q and error %v; want %q and %v", route.Endpoint, err, c.endpoint, c.err)
+			}
+		})
+	}
+}
+
+func TestPublishEscapesGuestControls(t *testing.T) {
+	publish := commands["publish"]
+	t.Cleanup(func() { commands["publish"] = publish })
+	commands["publish"] = command{run: func(context.Context, *session, []string) error {
+		seed := &agent.SeedError{Message: "Seed exited with code 17: café \"a\\b\"\x1b[31m\rfailed"}
+		return &provider.Error{Provider: "vercel", Op: "prepare", Err: seed}
+	}}
+	var stderr bytes.Buffer
+	code := run(t.Context(), []string{"publish"}, system{stderr: &stderr})
+	want := `sbx: vercel prepare: Seed exited with code 17: café "a\b"\x1b[31m\rfailed` + "\n"
+	if code != 1 || stderr.String() != want {
+		t.Fatalf("publish exit %d, stderr %q; want exit 1 and controls displayed literally: %q", code, stderr.String(), want)
+	}
+}
+
+func TestPublishFailureText(t *testing.T) {
+	publish := commands["publish"]
+	t.Cleanup(func() { commands["publish"] = publish })
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"seed", &agent.SeedError{Message: `Seed exited with code 17: café "a\b"`}, `sbx: vercel prepare: Seed exited with code 17: café "a\b"`},
+		{"load", &agent.LoadError{Message: "docker load: bad\timage\b\a\x7f\u0085\nfailed"}, `sbx: vercel prepare: docker load: bad\timage\b\a\x7f\u0085\nfailed`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			commands["publish"] = command{run: func(context.Context, *session, []string) error {
+				return &provider.Error{Provider: "vercel", Op: "prepare", Err: tc.err}
+			}}
+			var stderr bytes.Buffer
+			code := run(t.Context(), []string{"publish"}, system{stderr: &stderr})
+			if code != 1 || stderr.String() != tc.want+"\n" {
+				t.Fatalf("publish exit %d, stderr %q; want exit 1 and %q", code, stderr.String(), tc.want+"\n")
 			}
 		})
 	}
