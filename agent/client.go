@@ -41,10 +41,10 @@ func (e *Error) Error() string {
 func (e *Error) Unwrap() error { return e.Err }
 
 type LoadError struct {
-	message string
+	Message string
 }
 
-func (e *LoadError) Error() string { return e.message }
+func (e *LoadError) Error() string { return e.Message }
 
 type SeedError struct {
 	Message string
@@ -179,7 +179,7 @@ func (c *Client) health(ctx context.Context, op string) (health, error) {
 func (c *Client) Prepared(ctx context.Context) (bool, error) {
 	h, err := c.health(ctx, "prepared")
 	if err == nil && h.LoadError != "" {
-		return false, &LoadError{message: h.LoadError}
+		return false, &LoadError{Message: h.LoadError}
 	}
 	if err == nil && h.SeedError != "" {
 		return false, &SeedError{Message: h.SeedError}
