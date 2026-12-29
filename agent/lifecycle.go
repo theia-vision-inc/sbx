@@ -78,6 +78,20 @@ func (a *Agent) seed() bool {
 	return true
 }
 
+func (a *Agent) loadFailed(archive string, err error) {
+	reason := err.Error()
+	for i, ref := range a.cfg.Spec.Image.Pull {
+		if archive == fmt.Sprintf("%d.tar", i) {
+			reason = ref + ": " + reason
+			break
+		}
+	}
+	a.mu.Lock()
+	a.loadError = reason
+	a.mu.Unlock()
+	a.cfg.Log.Error("Image load failed", "error", reason)
+}
+
 func (a *Agent) seedFailed(reason string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

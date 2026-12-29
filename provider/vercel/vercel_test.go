@@ -2,6 +2,7 @@ package vercel
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -357,6 +358,7 @@ type fakeAgent struct {
 	never      bool
 	unprepared bool
 	seedError  string
+	loadError  string
 	prepFails  int
 	prepares   int
 	prepToken  string
@@ -397,7 +399,7 @@ func (a *fakeAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"ready": false, "prepared": !a.unprepared && a.seedError == "", "seed_error": a.seedError})
+		_ = json.NewEncoder(w).Encode(map[string]any{"ready": false, "prepared": !a.unprepared && a.seedError == "" && a.loadError == "", "seed_error": a.seedError, "load_error": a.loadError})
 		return
 	}
 	if len(a.launches) == 0 {
@@ -1831,21 +1833,29 @@ func TestPublishFailsWhenPrepareTimesOut(t *testing.T) {
 	}
 }
 
-func TestPublishFailsAtOnceWithTheReasonWhenTheSeedFails(t *testing.T) {
-	p, fake, agent := harness(t)
-	registries(t, p)
-	fake.unprepare()
-	agent.seedError = "Seed exited with code 2: the database is down"
-	err := p.Publish(context.Background(), key, "amd64")
-	name := fake.creates[0]["name"]
-	if got := providerError(t, err); got.Op != "publish" || got.Error() != fmt.Sprintf("vercel publish %s: Seed exited with code 2: the database is down", name) {
-		t.Fatalf("Publish = %v, want the seed's exit code and last output line", err)
-	}
-	if len(agent.prepAuths) != 1 {
-		t.Errorf("polled the prepare's /healthz %d times, want it to stop at the first seed error", len(agent.prepAuths))
-	}
-	if fmt.Sprint(fake.deleted) != fmt.Sprintf("[%s]", name) || len(fake.snapshotsTaken) != 0 {
-		t.Errorf("deleted %v and took %d snapshots, want the prepare sandbox deleted and no snapshot", fake.deleted, len(fake.snapshotsTaken))
+func TestPublishFailsAtOnceWithThePrepareFailure(t *testing.T) {
+	for _, tc := range []struct{ name, seed, load string }{
+		{"seed", "Seed exited with code 2: the database is down", ""},
+		{"load", "", "postgres: docker load -i /sbx/images/0.tar: exit status 1: no such file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, fake, agent := harness(t)
+			registries(t, p)
+			fake.unprepare()
+			agent.seedError, agent.loadError = tc.seed, tc.load
+			err := p.Publish(context.Background(), key, "amd64")
+			name := fake.creates[0]["name"]
+			want := fmt.Sprintf("vercel publish %s: %s", name, cmp.Or(tc.seed, tc.load))
+			if got := providerError(t, err); got.Op != "publish" || got.Error() != want {
+				t.Errorf("Publish = %v, want %s", err, want)
+			}
+			if len(agent.prepAuths) != 1 {
+				t.Errorf("polled the prepare's /healthz %d times, want it to stop at the first %s error", len(agent.prepAuths), tc.name)
+			}
+			if fmt.Sprint(fake.deleted) != fmt.Sprintf("[%s]", name) || len(fake.snapshotsTaken) != 0 {
+				t.Errorf("deleted %v and took %d snapshots, want the prepare sandbox deleted and no snapshot", fake.deleted, len(fake.snapshotsTaken))
+			}
+		})
 	}
 }
 

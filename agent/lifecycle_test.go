@@ -402,10 +402,41 @@ func pullingConfig(t *testing.T) agent.Config {
 	return cfg
 }
 
+func bootDuringLoad(t *testing.T, cfg agent.Config) (*sandbox, string) {
+	t.Helper()
+	gate := filepath.Join(t.TempDir(), "load")
+	t.Setenv("FAKE_DOCKER_LOAD_GATE", gate)
+	sb := boot(t, cfg)
+	eventually(t, "docker load started", func() bool {
+		return slices.Contains(sb.docker.read(t, "calls"), "docker load -i "+filepath.Join(cfg.Images, "0.tar"))
+	})
+	return sb, gate
+}
+
+func TestCanceledLoadIsNotReportedAsAFailure(t *testing.T) {
+	sb, _ := bootDuringLoad(t, pullingConfig(t))
+	sb.stop()
+	if log := sb.log.String(); strings.Contains(log, "Image load failed") {
+		t.Errorf("canceled load logged as a failure: %s", log)
+	}
+	if calls := sb.docker.read(t, "calls"); slices.Contains(calls, "seed") {
+		t.Errorf("calls = %q; want no seed after cancellation", calls)
+	}
+}
+
 func TestPulledImagesLoadBeforeSeed(t *testing.T) {
 	cfg := pullingConfig(t)
-	sb := boot(t, cfg)
+	sb, gate := bootDuringLoad(t, cfg)
+	if prepared, err := sb.client.Prepared(context.Background()); err != nil || prepared {
+		t.Fatalf("Prepared during load = %v, %v; want false, nil", prepared, err)
+	}
+	if err := os.WriteFile(gate, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	waitReady(t, sb)
+	if prepared, err := sb.client.Prepared(context.Background()); err != nil || !prepared {
+		t.Errorf("Prepared after boot = %v, %v; want true, nil", prepared, err)
+	}
 	want := []string{
 		"docker version",
 		"docker image inspect --format {{.Id}} " + strings.Join(cfg.Spec.Image.Pull, " "),
@@ -423,6 +454,9 @@ func TestImagesDockerHoldsAreNotLoadedAgain(t *testing.T) {
 	cfg := pullingConfig(t)
 	sb := boot(t, cfg)
 	waitReady(t, sb)
+	if prepared, err := sb.client.Prepared(context.Background()); err != nil || !prepared {
+		t.Errorf("Prepared after boot = %v, %v; want true, nil", prepared, err)
+	}
 	want := []string{
 		"docker version",
 		"docker image inspect --format {{.Id}} " + strings.Join(cfg.Spec.Image.Pull, " "),
@@ -453,7 +487,11 @@ func TestDockerStartsForPulledImages(t *testing.T) {
 
 func TestFailedLoadFailsBoot(t *testing.T) {
 	t.Setenv("FAKE_DOCKER_FAIL_LOAD", "1")
-	sb := boot(t, pullingConfig(t))
+	cfg := pullingConfig(t)
+	if err := os.Remove(filepath.Join(cfg.Images, "0.tar")); err != nil {
+		t.Fatal(err)
+	}
+	sb := boot(t, cfg)
 	eventually(t, "the failed load logged", func() bool { return strings.Contains(sb.log.String(), "Image load failed") })
 	if log := sb.log.String(); !strings.Contains(log, "no such file") || strings.Contains(log, "Loading layer") {
 		t.Errorf("agent log = %q; want only the last line of docker's stderr", log)
@@ -466,8 +504,45 @@ func TestFailedLoadFailsBoot(t *testing.T) {
 	if err != nil || ready {
 		t.Errorf("Ready after a failed load = %v, %v; want false", ready, err)
 	}
-	if !strings.Contains(sb.log.String(), "no such file") {
-		t.Errorf("agent log = %q; want docker's reason", sb.log.String())
+	prepared, err := sb.client.Prepared(context.Background())
+	var load *agent.LoadError
+	if prepared || !errors.As(err, &load) || !strings.Contains(load.Error(), cfg.Spec.Image.Pull[1]) || !strings.HasSuffix(load.Error(), "no such file") || strings.Contains(load.Error(), "Loading layer") {
+		t.Errorf("Prepared after failed docker load = %v, %v; want false, second pull ref and last stderr line", prepared, err)
+	}
+	resp, err := http.Get(sb.base + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var h map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&h); err != nil || h["prepared"] != false || load == nil || h["load_error"] != load.Message || h["seed_error"] != nil {
+		t.Errorf("/healthz = %v, %v; want prepared false beside load_error only", h, err)
+	}
+}
+
+func TestFailedLoadNamesUnknownArchive(t *testing.T) {
+	t.Setenv("FAKE_DOCKER_FAIL_LOAD", "1")
+	cfg := pullingConfig(t)
+	cfg.Images = t.TempDir()
+	if err := os.WriteFile(filepath.Join(cfg.Images, "9.tar"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sb := boot(t, cfg)
+	eventually(t, "the failed load logged", func() bool { return strings.Contains(sb.log.String(), "Image load failed") })
+	var load *agent.LoadError
+	if prepared, err := sb.client.Prepared(context.Background()); prepared || !errors.As(err, &load) || !strings.Contains(load.Message, "9.tar") || strings.Contains(err.Error(), "sha256:") {
+		t.Errorf("Prepared error = %v; want archive and no guessed ref", err)
+	}
+}
+
+func TestFailedLoadReportsMissingDirectory(t *testing.T) {
+	cfg := pullingConfig(t)
+	cfg.Images = filepath.Join(cfg.Images, "missing")
+	sb := boot(t, cfg)
+	eventually(t, "the failed load logged", func() bool { return strings.Contains(sb.log.String(), "Image load failed") })
+	var load *agent.LoadError
+	if prepared, err := sb.client.Prepared(context.Background()); prepared || !errors.As(err, &load) || !strings.Contains(load.Message, cfg.Images) {
+		t.Errorf("Prepared error = %v; want missing directory", err)
 	}
 }
 

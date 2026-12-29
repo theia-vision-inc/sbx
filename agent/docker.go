@@ -85,13 +85,13 @@ func (a *Agent) loadImages(ctx context.Context) bool {
 	}
 	entries, err := os.ReadDir(a.cfg.Images)
 	if err != nil {
-		a.cfg.Log.Error("Image load failed", "error", err)
+		a.loadFailed("", err)
 		return false
 	}
 	for _, entry := range entries {
 		if err := docker(ctx, []string{"load", "-i", filepath.Join(a.cfg.Images, entry.Name())}, nil, io.Discard, io.Discard); err != nil {
 			if ctx.Err() == nil {
-				a.cfg.Log.Error("Image load failed", "error", err)
+				a.loadFailed(entry.Name(), err)
 			}
 			return false
 		}
