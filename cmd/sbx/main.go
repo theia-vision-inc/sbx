@@ -15,8 +15,11 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/theia-vision-inc/sbx/build"
 	"github.com/theia-vision-inc/sbx/provider"
@@ -92,8 +95,23 @@ func run(ctx context.Context, args []string, sys system) int {
 	case errors.As(err, &code):
 		return int(code)
 	}
-	fmt.Fprintln(sys.stderr, "sbx:", err)
+	fmt.Fprintln(sys.stderr, "sbx:", escapeControls(err.Error()))
 	return 1
+}
+
+func escapeControls(text string) string {
+	var b strings.Builder
+	start := 0
+	for i, r := range text {
+		if unicode.IsControl(r) {
+			b.WriteString(text[start:i])
+			quoted := strconv.QuoteRune(r)
+			b.WriteString(quoted[1 : len(quoted)-1])
+			start = i + utf8.RuneLen(r)
+		}
+	}
+	b.WriteString(text[start:])
+	return b.String()
 }
 
 func usage(w io.Writer) {
