@@ -557,6 +557,28 @@ func TestNewRefusesAMissingPin(t *testing.T) {
 	}
 }
 
+func TestNewReportsRegistryAccessDenied(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			w := newWorld(t, `archs = ["arm64"]`)
+			w.ok("publish")
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.Contains(r.URL.Path, "/manifests/") {
+					w.WriteHeader(status)
+				}
+			}))
+			t.Cleanup(server.Close)
+			host := strings.TrimPrefix(server.URL, "http://")
+			writeFile(t, w.config, regexp.MustCompile(`repo = "[^"]+"`).ReplaceAllString(mustRead(t, w.config), `repo = "`+host+`/sbx/demo"`))
+			stderr := w.fails("new")
+			if !strings.Contains(stderr, "log in to "+host) || !strings.Contains(stderr, "pull permissions") ||
+				strings.Contains(stderr, "never built") || strings.Contains(stderr, "sbx publish") {
+				t.Errorf("new = %q; want registry login and pull advice, not a missing build", stderr)
+			}
+		})
+	}
+}
+
 func TestNewRefusesAnArchitectureNobodyBuilt(t *testing.T) {
 	w := newWorld(t, "archs = [\"arm64\"]\n")
 	w.ok("publish")

@@ -26,6 +26,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/theia-vision-inc/sbx/build"
 	"github.com/theia-vision-inc/sbx/spec"
@@ -566,7 +567,7 @@ func TestBuildDevcontainerRunsTheDevcontainerCLI(t *testing.T) {
 	}
 }
 
-func TestBuildDeniedHeadOnANewRepositoryIsAMiss(t *testing.T) {
+func TestBuildDeniedHeadIsAMissOnlyBeforePush(t *testing.T) {
 	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			var created atomic.Bool
@@ -581,6 +582,16 @@ func TestBuildDeniedHeadOnANewRepositoryIsAMiss(t *testing.T) {
 			t.Cleanup(server.Close)
 			b, cli := builder(t)
 			b.Repo = strings.TrimPrefix(server.URL, "http://") + "/sbx/new"
+			_, err := b.Built(context.Background(), "demo", "arm64")
+			var regErr *build.RegistryError
+			var cause *transport.Error
+			if !errors.As(err, &regErr) || regErr.Ref != b.Repo+":demo-arm64" || !errors.As(err, &cause) || cause.StatusCode != status {
+				t.Errorf("Built = %v; want a RegistryError with status %d", err, status)
+			}
+			b.CLI = func(context.Context, []string) error { return nil }
+			if _, _, err := b.Build(context.Background(), specFile(demoProject(t)), demoSpec(), []string{"amd64"}); !errors.As(err, &regErr) {
+				t.Errorf("denied after push = %v; want a RegistryError", err)
+			}
 			b.CLI = func(ctx context.Context, args []string) error {
 				created.Store(true)
 				return cli.run(ctx, args)

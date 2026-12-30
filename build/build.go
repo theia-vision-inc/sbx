@@ -76,7 +76,7 @@ func (b Builder) Build(ctx context.Context, file string, s *spec.Spec, archs []s
 	built := []string{}
 	for _, arch := range archs {
 		tag := b.tag(key, arch)
-		ok, err := exists(ctx, tag)
+		ok, err := exists(ctx, tag, true)
 		if err != nil {
 			return "", nil, err
 		}
@@ -97,7 +97,7 @@ func (b Builder) Build(ctx context.Context, file string, s *spec.Spec, archs []s
 
 // buildBase builds and pushes the user's image to baseTag unless the registry holds it already.
 func (b Builder) buildBase(ctx context.Context, dir string, s *spec.Spec, arch, baseTag string) error {
-	built, err := exists(ctx, baseTag)
+	built, err := exists(ctx, baseTag, true)
 	if err != nil || built {
 		return err
 	}
@@ -105,7 +105,7 @@ func (b Builder) buildBase(ctx context.Context, dir string, s *spec.Spec, arch, 
 	if err := b.CLI(ctx, args); err != nil {
 		return err
 	}
-	if built, err = exists(ctx, baseTag); err != nil {
+	if built, err = exists(ctx, baseTag, false); err != nil {
 		return err
 	}
 	if !built {
@@ -116,28 +116,35 @@ func (b Builder) buildBase(ctx context.Context, dir string, s *spec.Spec, arch, 
 
 // Built reports whether the repository holds key's image for arch.
 func (b Builder) Built(ctx context.Context, key ImageKey, arch string) (bool, error) {
-	return exists(ctx, b.tag(key, arch))
+	return exists(ctx, b.tag(key, arch), false)
 }
 
 func (b Builder) tag(key ImageKey, arch string) string {
 	return fmt.Sprintf("%s:%s-%s", b.Repo, key, arch)
 }
 
-func exists(ctx context.Context, tag string) (bool, error) {
+func exists(ctx context.Context, tag string, beforePush bool) (bool, error) {
 	ref, err := name.NewTag(tag)
 	if err != nil {
 		return false, &RegistryError{Ref: tag, Err: err}
 	}
 	_, err = remote.Head(ref, remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain))
-	var status *transport.Error
-	switch {
-	case err == nil:
+	if err == nil {
 		return true, nil
-	case errors.As(err, &status) && (status.StatusCode == http.StatusNotFound || status.StatusCode == http.StatusUnauthorized || status.StatusCode == http.StatusForbidden):
-		return false, nil
-	default:
-		return false, &RegistryError{Ref: tag, Err: err}
 	}
+	var status *transport.Error
+	if errors.As(err, &status) {
+		switch status.StatusCode {
+		case http.StatusNotFound:
+			return false, nil
+		case http.StatusUnauthorized, http.StatusForbidden:
+			if beforePush {
+				return false, nil
+			}
+			err = fmt.Errorf("access denied; log in to %s and check pull permissions: %w", ref.RegistryStr(), err)
+		}
+	}
+	return false, &RegistryError{Ref: tag, Err: err}
 }
 
 func (b Builder) command(dir string, s *spec.Spec, arch, tag string) []string {
