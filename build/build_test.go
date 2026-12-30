@@ -570,8 +570,8 @@ func TestBuildDevcontainerRunsTheDevcontainerCLI(t *testing.T) {
 func TestRegistryErrorPositionalLiteral(t *testing.T) {
 	cause := &transport.Error{StatusCode: http.StatusForbidden}
 	err := &build.RegistryError{"registry.example.com/sbx/demo:latest", cause}
-	if err.Unwrap() != cause || !strings.Contains(err.Error(), "log in to registry.example.com") {
-		t.Errorf("RegistryError = %v; want the original cause and registry login advice", err)
+	if err.Unwrap() != cause || !strings.Contains(err.Error(), "log in to registry.example.com") || !strings.Contains(err.Error(), "push permissions for writes") {
+		t.Errorf("RegistryError = %v; want the original cause with registry login and push permission advice", err)
 	}
 }
 
@@ -612,6 +612,26 @@ func TestBuildDeniedHeadIsAMissOnlyBeforePush(t *testing.T) {
 				t.Errorf("calls = %q, want one build", cli.calls)
 			}
 		})
+	}
+}
+
+func TestBuildStopsWhenTheCacheCheckIsNotADenial(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/manifests/") {
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(server.Close)
+	b, cli := builder(t)
+	b.Repo = strings.TrimPrefix(server.URL, "http://") + "/sbx/demo"
+	_, _, err := b.Build(context.Background(), specFile(demoProject(t)), demoSpec(), []string{"amd64"})
+	var regErr *build.RegistryError
+	var cause *transport.Error
+	if !errors.As(err, &regErr) || !errors.As(err, &cause) || cause.StatusCode != http.StatusBadRequest || strings.Contains(err.Error(), "access denied") {
+		t.Errorf("Build = %v; want a RegistryError for status 400 without access advice", err)
+	}
+	if len(cli.calls) != 0 {
+		t.Errorf("calls = %q, want no build after a failed cache check", cli.calls)
 	}
 }
 
