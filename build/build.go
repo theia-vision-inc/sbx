@@ -36,14 +36,20 @@ type S3Cache struct {
 
 // RegistryError is a registry failure, or a repository that isn't a valid reference, while checking for a built image.
 type RegistryError struct {
-	Ref            string
-	Err            error
-	deniedRegistry string
+	Ref string
+	Err error
+}
+
+func accessDenied(status int) bool {
+	return status == http.StatusUnauthorized || status == http.StatusForbidden
 }
 
 func (e *RegistryError) Error() string {
-	if e.deniedRegistry != "" {
-		return fmt.Sprintf("registry %s: access denied; log in to %s and check pull permissions: %v", e.Ref, e.deniedRegistry, e.Err)
+	var status *transport.Error
+	if errors.As(e.Err, &status) && accessDenied(status.StatusCode) {
+		if ref, err := name.NewTag(e.Ref); err == nil {
+			return fmt.Sprintf("registry %s: access denied; log in to %s and check pull permissions for reads or push permissions for writes: %v", e.Ref, ref.RegistryStr(), e.Err)
+		}
 	}
 	return fmt.Sprintf("registry %s: %v", e.Ref, e.Err)
 }
@@ -139,16 +145,8 @@ func exists(ctx context.Context, tag string, beforePush bool) (bool, error) {
 		return true, nil
 	}
 	var status *transport.Error
-	if errors.As(err, &status) {
-		switch status.StatusCode {
-		case http.StatusNotFound:
-			return false, nil
-		case http.StatusUnauthorized, http.StatusForbidden:
-			if beforePush {
-				return false, nil
-			}
-			return false, &RegistryError{Ref: tag, Err: err, deniedRegistry: ref.RegistryStr()}
-		}
+	if errors.As(err, &status) && (status.StatusCode == http.StatusNotFound || beforePush && accessDenied(status.StatusCode)) {
+		return false, nil
 	}
 	return false, &RegistryError{Ref: tag, Err: err}
 }

@@ -567,6 +567,14 @@ func TestBuildDevcontainerRunsTheDevcontainerCLI(t *testing.T) {
 	}
 }
 
+func TestRegistryErrorPositionalLiteral(t *testing.T) {
+	cause := &transport.Error{StatusCode: http.StatusForbidden}
+	err := &build.RegistryError{"registry.example.com/sbx/demo:latest", cause}
+	if err.Unwrap() != cause || !strings.Contains(err.Error(), "log in to registry.example.com") {
+		t.Errorf("RegistryError = %v; want the original cause and registry login advice", err)
+	}
+}
+
 func TestBuildDeniedHeadIsAMissOnlyBeforePush(t *testing.T) {
 	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
