@@ -18,7 +18,7 @@ require (
 	github.com/moby/patternmatcher v0.6.1
 	github.com/modal-labs/modal-client/go v0.12.0
 	github.com/pelletier/go-toml/v2 v2.4.3
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	google.golang.org/grpc v1.85.0
 )
 
