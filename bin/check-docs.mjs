@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// check-docs — fail when a repo's docs drift: broken links, an unrouted folder or README, an
-// oversized INDEX.md, an ADR gap or undated History entry, wrapped prose, an edited rules block, or
-// a committed agent working file; in a pull request, also a History mistake or a named removed file.
+// check-docs — fail when a repo's docs drift: links, INDEX.md routing and size, ADR numbers and
+// History dates, wrapped prose, the shared rules block, committed agent working files; and, in a pull
+// request, its own History mistakes, mentions of files it removes, and READMEs it makes too long.
 // Run from a repo root; CI runs it through .github/actions/check-docs.
 
 import { execFileSync } from "node:child_process";
@@ -12,6 +12,8 @@ import { START, untouched } from "./shared-rules.mjs";
 
 const ADR_DIR = "docs/decisions";
 const INDEX_LIMIT = 16 * 1024;
+const README_WORDS = 1500;
+const PARAGRAPH_WORDS = 80;
 const ADR_FILE = /^(\d{4})-[a-z0-9][a-z0-9-]*\.md$/;
 const HISTORY = /^## History[ \t]*$/m;
 const ENTRY = /^### (\S+)/gm;
@@ -88,13 +90,15 @@ function resolve(file, target) {
 
 /** `text` with every line inside a code fence blanked to spaces, so offsets and line numbers hold. */
 function unfenced(text) {
-  let fence = false;
+  let open = null;
   return text
     .split("\n")
     .map((line) => {
-      const marker = /^\s*(```|~~~)/.test(line);
-      if (marker) fence = !fence;
-      return fence || marker ? " ".repeat(line.length) : line;
+      const marker = /^\s*(`{3,}(?=[^`]*$)|~{3,})/.exec(line)?.[1];
+      if (!open && !marker) return line;
+      if (!open) open = marker;
+      else if (marker?.startsWith(open) && line.trim() === marker) open = null;
+      return " ".repeat(line.length);
     })
     .join("\n");
 }
@@ -175,6 +179,39 @@ function spans(text) {
   return found;
 }
 
+const words = (text) => text.split(/\s+/).filter(Boolean).length;
+
+/** What a pull request made too long in one README, given its text on the base ("" when new) and now. */
+export function lengthGrowth(base, head) {
+  const found = [];
+  const [was, now] = [base, head].map((text) => words(unfenced(text)));
+  if (now > README_WORDS && now > was) {
+    found.push({
+      line: 0,
+      message: `is ${now} words, up from ${was}; a README over ${README_WORDS} words may only shrink, so cut it or move detail to a folder README, a doc or an ADR`,
+    });
+  }
+  const before = unfenced(base)
+    .split("\n")
+    .map((line) => line.trim());
+  unfenced(head)
+    .split("\n")
+    .forEach((raw, i) => {
+      const line = raw.trim();
+      if (line.startsWith("|") || words(line) <= PARAGRAPH_WORDS) return;
+      const kept = before.indexOf(line);
+      if (kept >= 0) {
+        before[kept] = "";
+        return;
+      }
+      found.push({
+        line: i + 1,
+        message: `this paragraph is ${words(line)} words; cut or split a new or edited one to ${PARAGRAPH_WORDS}`,
+      });
+    });
+  return found;
+}
+
 /** Every drift in the repo at `root`, as {file, line, message}; empty when the docs are sound.
  * With `base`, the commit a pull request merges into, the pull request's own change is judged too. */
 export function problems(root, base = null) {
@@ -223,11 +260,13 @@ export function problems(root, base = null) {
     const removed = (rel) => rel?.includes("/") && before.has(rel) && !exists(rel);
     for (const file of docs) {
       const adr = dirname(file) === ADR_DIR;
+      const readme = basename(file) === "README.md";
       const text = readFileSync(join(root, file), "utf8");
+      const was = (adr || readme) && before.has(file) ? git(root, "show", `${base}:${file}`) : "";
       if (adr) {
-        const was = before.has(file) ? git(root, "show", `${base}:${file}`) : "";
         for (const message of historyDrift(was, text)) out.push({ file, line: 0, message });
       }
+      if (readme) out.push(...lengthGrowth(was, text).map((p) => ({ file, ...p })));
       for (const { line, span } of spans(adr ? splitHistory(text)[0] : text)) {
         if (removed(normalize(span)) || removed(resolve(file, span)))
           out.push({
