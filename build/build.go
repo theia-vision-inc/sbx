@@ -36,11 +36,17 @@ type S3Cache struct {
 
 // RegistryError is a registry failure, or a repository that isn't a valid reference, while checking for a built image.
 type RegistryError struct {
-	Ref string
-	Err error
+	Ref            string
+	Err            error
+	deniedRegistry string
 }
 
-func (e *RegistryError) Error() string { return fmt.Sprintf("registry %s: %v", e.Ref, e.Err) }
+func (e *RegistryError) Error() string {
+	if e.deniedRegistry != "" {
+		return fmt.Sprintf("registry %s: access denied; log in to %s and check pull permissions: %v", e.Ref, e.deniedRegistry, e.Err)
+	}
+	return fmt.Sprintf("registry %s: %v", e.Ref, e.Err)
+}
 
 func (e *RegistryError) Unwrap() error { return e.Err }
 
@@ -141,7 +147,7 @@ func exists(ctx context.Context, tag string, beforePush bool) (bool, error) {
 			if beforePush {
 				return false, nil
 			}
-			err = fmt.Errorf("access denied; log in to %s and check pull permissions: %w", ref.RegistryStr(), err)
+			return false, &RegistryError{Ref: tag, Err: err, deniedRegistry: ref.RegistryStr()}
 		}
 	}
 	return false, &RegistryError{Ref: tag, Err: err}

@@ -585,12 +585,13 @@ func TestBuildDeniedHeadIsAMissOnlyBeforePush(t *testing.T) {
 			_, err := b.Built(context.Background(), "demo", "arm64")
 			var regErr *build.RegistryError
 			var cause *transport.Error
-			if !errors.As(err, &regErr) || regErr.Ref != b.Repo+":demo-arm64" || !errors.As(err, &cause) || cause.StatusCode != status {
-				t.Errorf("Built = %v; want a RegistryError with status %d", err, status)
+			if !errors.As(err, &regErr) || regErr.Ref != b.Repo+":demo-arm64" || !errors.As(err, &cause) || regErr.Unwrap() != cause || cause.StatusCode != status {
+				t.Errorf("Built = %v; want a RegistryError directly wrapping status %d", err, status)
 			}
 			b.CLI = func(context.Context, []string) error { return nil }
-			if _, _, err := b.Build(context.Background(), specFile(demoProject(t)), demoSpec(), []string{"amd64"}); !errors.As(err, &regErr) {
-				t.Errorf("denied after push = %v; want a RegistryError", err)
+			if _, _, err := b.Build(context.Background(), specFile(demoProject(t)), demoSpec(), []string{"amd64"}); !errors.As(err, &regErr) ||
+				!errors.As(err, &cause) || cause.StatusCode != status || cause.Request == nil || cause.Request.Method != http.MethodHead || !strings.HasSuffix(regErr.Ref, "-base") {
+				t.Errorf("denied after push = %v; want a RegistryError for HEAD on the base tag with status %d", err, status)
 			}
 			b.CLI = func(ctx context.Context, args []string) error {
 				created.Store(true)
