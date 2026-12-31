@@ -25,6 +25,8 @@ sbx turns a project spec (`sbx.toml`) into a sandbox image and runs it on any su
 - **Errors translate at a seam.** An adapter over a vendor SDK, CLI or parser returns its own error type, named for the seam, keeping the vendor's error as its cause (`spec.Error` over the TOML parser). Callers handle only that type; inside a package, never wrap.
 - **Every input that changes a build is named and pinned.** Images by digest, files by relative path inside the project.
 - **Provider differences live in the provider.** The spec and the CLI branch only on capabilities a provider declares, never on a provider's name.
+- **Start from the nearest existing path.** Name the closest thing already in the codebase that does this job, such as another provider, and list every place the new design differs from it, each with a reason. A difference with no reason goes.
+- **Planners don't write code.** A plan names tasks, interfaces, and the behaviour each test proves; implementers write the code and the tests.
 - **YAGNI.** Every new symbol, parameter or interface has a caller in the same PR.
 - **Prefer an established package** over hand-rolled parsing, transport or retry, and record the packages considered in the ADR.
 - **Comments:** zero by default; a doc comment on an exported identifier is one line, a package comment at most four. Rationale goes in an ADR.
@@ -37,6 +39,7 @@ sbx turns a project spec (`sbx.toml`) into a sandbox image and runs it on any su
 - **No stateful text.** Never write "for now", "currently", "will be", "deferred to …" or "TBD". Reference a follow-up by its ticket.
 - **No secrets in source.** `go.sum` is committed and in sync.
 - **Traceability.** Every PR body lists its Linear ticket(s) under `THE`. Never write a bare `TODO`; write `TODO(THE-123): …`.
+- **PRs carry product changes only.** Never commit an agent's working files: specs, plans, probe reports, or `.superpowers/` evidence. File moves and renames go in their own PR.
 - **Human consent gates `main`.** Never merge, push to `main`, force-push or change repo settings without an explicit same-turn "merge it" from a human.
 - **Review** runs on the open PR: `/theia-review` in Codex, then `/theia-resolve` in Claude. Never tag a review bot yourself.
 - **Worktrees** live only in `.worktrees/<slug>`, where the slug is the branch name after its last `/`.
